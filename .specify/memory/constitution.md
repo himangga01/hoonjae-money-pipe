@@ -1,0 +1,172 @@
+<!--
+동기화 영향 보고서
+- 버전 변경: 템플릿 -> 1.0.0
+- 원칙 변경: 자리표시자 원칙 -> 프로젝트 전용 안전 원칙 6개
+- 추가 섹션: 한국어 헌장, AI 구조화 영문, 거래 범위 제약, 개발 및 승격 워크플로
+- 제거 섹션: 없음
+- 갱신 템플릿: constitution-template.md, checklist-template.md, plan-template.md,
+  spec-template.md, tasks-template.md
+- 후속 항목: 없음
+-->
+
+# Hoonjae Money Pipe 프로젝트 헌장
+
+## 한국어 헌장
+
+### I. 자본 보존이 수익보다 우선한다
+
+서비스는 수익을 보장하거나 손실 가능성을 숨겨서는 안 된다. 모든 주문은 잔고, 최소 주문
+단위, 최대 노출, 손절, 예상 수수료, 슬리피지, 선물 펀딩비, 강제청산과 ADL 위험을 검사해야 한다.
+실거래는 기본적으로 잠겨 있어야 하며, 문서화된 검증 기준과 사용자의 명시적 승인을 모두
+통과하기 전에는 활성화할 수 없다. 수익 기회를 놓치는 것보다 잘못된 주문을 차단하는 것을
+우선한다. Kill Switch는 봇이 소유한 노출 증가 미체결 진입 주문만 취소하고 유효한 보호 주문과 재조정은
+유지해야 하며, 사건 정책이 요구할 때만 기존 노출을 긴급 종료한다.
+
+### II. AI와 주문 권한을 분리한다
+
+LLM과 기타 AI는 자연어 해석, 전략 후보 연구, 리포트 생성에 사용할 수 있지만 거래소 주문을
+직접 제출해서는 안 된다. 수동 자연어 시그널은 결정론적 구조화와 검증, 주문 미리보기,
+일회용 사용자 확인을 차례로 거쳐야 한다. 자동 전략은 승인된 불변 버전만 실행할 수 있으며,
+별도의 전역 활성화 스위치와 Kill Switch를 반드시 가져야 한다.
+
+### III. 증거가 있어야 다음 거래 단계로 승격한다
+
+전략은 동일한 규칙과 비용 모델로 백테스트, 최종 완전 미사용 검증 구간
+(untouched final holdout), 테스트넷, 제한된 실거래
+순서를 거쳐야 한다. 백테스트는 가능한 최근 7년의 BTC와 ETH 데이터를 기본 기준으로 사용하고,
+수수료, 슬리피지, 펀딩비, 부분체결과 선물 위험을 포함해야 한다. 워크포워드 검증과 과최적화
+검사를 통과하지 못한 전략은 수익률이 높아도 승격할 수 없다. 구체적인 합격 수치는 현재 기능
+명세에 기록하고 수동으로 우회할 수 없게 한다.
+
+### IV. 주문 상태와 계좌 상태를 정확히 재조정한다
+
+주문은 영속적인 주문 의도와 상태 머신을 통해 생성, 확인, 제출, 접수, 부분체결, 완료, 취소,
+실패를 추적해야 한다. 네트워크 타임아웃 뒤에 주문을 맹목적으로 재시도해서는 안 되며,
+거래소 주문·체결·잔고·포지션을 조회해 먼저 재조정해야 한다. 금액과 수량은 십진수 정밀도로
+계산하고, 모든 재시작과 WebSocket 재연결 뒤에도 중복 실행 없이 복구할 수 있어야 한다.
+주문 의도, 주문 구간, 거래소 주문과 체결은 각각 고유 식별자와 상태를 가지며, 보호 주문 제출은
+세대 번호, 종료 시도 순번과 단일 fenced owner로 중복을 방지해야 한다.
+
+### V. 최소 권한과 비밀 분리를 강제한다
+
+Telegram의 허용된 숫자 사용자 ID와 private chat만 제어 권한을 가진다. 사용자명은 인증에
+사용하지 않는다. Gate 실거래 현물, 실거래 선물, 테스트넷 자격 증명은 서로 분리하고,
+출금과 지갑 권한은 부여하지 않는다. API 키, 비밀키, 봇 토큰은 저장소·로그·Telegram 메시지에
+기록해서는 안 되며, 운영 키는 IP 허용 목록과 비밀 저장소를 사용해야 한다. v1 거래 계정은
+봇 전용 subaccount와 sole-writer 정책을 사용하고 외부·고아 주문을 자동으로 취소해서는 안 된다.
+
+### VI. 모든 거래 판단은 재현 가능하고 감사 가능해야 한다
+
+데이터 버전과 해시, 전략 버전, 파라미터, 비용 가정, 실행 모드, 메모리에서만 처리한 주문
+원문의 해시와 비밀 마스킹 canonical text, 파싱 결과,
+사용자 승인, 거래소 응답과 체결 결과를 추적할 수 있어야 한다. 라이브 전략이 스스로 코드를
+수정하거나 검증되지 않은 파라미터를 배포해서는 안 된다. 오류와 손실 한도 초과는 구조화된
+알림, Kill Switch, 재현 가능한 사건 기록으로 이어져야 한다.
+
+### 거래 범위와 문서 제약
+
+- v1은 한 명이 사용하는 개인 서비스이며 UX 포털을 만들지 않는다.
+- 모든 제어와 리포트는 Telegram에서 제공한다.
+- 거래소는 Gate이며, USDT 현물과 USDT 무기한 선물을 지원한다.
+- 한 주문 의도는 현물 또는 선물 중 하나만 선택할 수 있다.
+- 자연어 시그널의 `/원화` 블록은 주문 계산에서 완전히 제외한다.
+- 사용자는 각 수동 시그널의 총 USDT 금액을 입력한다.
+- 레버리지 범위는 낮은 값을 사용한다. `4-5배`는 `4배`다.
+- 목표가는 실제 체결 수량을 균등 배분하고 마지막 목표에서 반올림 잔량을 익절 처리한다.
+- 손절가는 미체결 진입·목표 주문을 취소한 뒤 남은 보유 수량을 전부 손절한다.
+- 선물은 isolated margin과 auto-add-margin off를 고정하고 계약별 활성 소유자를 하나만 허용한다.
+- 수동 실거래와 자동 전략 실거래는 서로 다른 승격 게이트와 사용자 승인을 가진다.
+- 새 Markdown 문서는 한국어 내용을 먼저 쓰고, 분리된 AI용 구조화 영문을 뒤에 둔다.
+
+### 개발 및 승격 워크플로
+
+1. Constitution과 기능 명세를 먼저 작성하고 사용자가 검토한다.
+2. 구현 계획은 명세 승인 뒤에만 작성한다.
+3. 주문, 위험, 파싱, 회계 로직은 테스트를 먼저 작성해 실패를 확인한 뒤 구현한다.
+4. 외부 API 경계는 계약 테스트와 재연결·타임아웃 통합 테스트를 포함한다.
+5. 모든 버그 수정은 재현 테스트를 추가하고 red-green 검증을 수행한다.
+6. 전략 변경은 데이터 누출, 비용 누락, 과최적화와 구간별 안정성을 다시 검증한다.
+7. 테스트넷에서 주문·체결·익절·손절·재시작 복구를 검증한 뒤에만 실거래 후보가 된다.
+8. 실거래 활성화와 위험 한도 상향은 사용자만 승인할 수 있다.
+
+### 거버넌스
+
+이 헌장은 다른 개발 관행과 임시 지시보다 우선한다. 원칙 변경은 이유, 영향을 받는 명세와
+마이그레이션 방법을 문서화하고 사용자의 승인을 받아야 한다. 버전은 SemVer를 사용한다.
+원칙 제거 또는 의미 변경은 MAJOR, 새 원칙이나 실질적 확장은 MINOR, 의미를 바꾸지 않는
+명확화는 PATCH로 올린다. 모든 계획과 코드 리뷰는 헌장 준수 여부를 확인해야 하며, 예외는
+기간, 위험, 보완 통제와 철회 조건을 기록하지 않으면 허용되지 않는다.
+
+**버전**: 1.0.0 | **비준일**: 2026-07-10 | **최종 개정일**: 2026-07-10
+
+---
+
+## AI-Structured English
+
+### Principles
+
+- **P1 CAPITAL_PRESERVATION**: Live trading MUST default to locked. Every intent MUST pass
+  balance, exposure, stop-loss, fee, slippage, funding, liquidation, and ADL-risk checks. Kill Switch
+  cancellation MUST be limited to bot-owned pending entries that increase exposure.
+- **P2 AI_ORDER_SEPARATION**: AI MAY extract and analyze information but MUST NOT submit an
+  exchange order directly. Deterministic validation and explicit authority are mandatory.
+- **P3 EVIDENCE_GATED_PROMOTION**: A strategy MUST progress through cost-complete backtesting,
+  an untouched final holdout, testnet, and bounded live stages. Gates MUST NOT be manually bypassed.
+- **P4 RECONCILABLE_EXECUTION**: Every order MUST have a persisted intent and state machine.
+  Intent, leg, exchange order, fill, protection generation, and exit-attempt sequence MUST have
+  distinct idempotent identity.
+  Ambiguous requests MUST be reconciled before retry; numeric accounting MUST use decimal precision.
+- **P5 LEAST_PRIVILEGE**: Telegram authorization MUST use immutable numeric IDs. Spot, futures,
+  live, and testnet credentials MUST be isolated. Wallet and withdrawal permissions are prohibited.
+  A dedicated bot subaccount, sole-writer policy, IP allowlist, and orphan-state halt are mandatory.
+- **P6 REPRODUCIBLE_AUDIT**: Every strategy decision and order MUST be reproducible from versioned
+  data, parameters, costs, execution mode, the pre-redaction source-text hash, redacted canonical text,
+  parse results, approvals, exchange events, and immutable audit records.
+
+### Scope Constraints
+
+- Actor count: one authorized private user.
+- Interaction surface: Telegram only; no web portal.
+- Exchange scope: Gate USDT spot and Gate USDT perpetual futures.
+- Market selection: exactly one of spot or futures per manual signal.
+- Unsupported input: KRW blocks are ignored and MUST NOT influence any order field.
+- Manual sizing: user supplies total USDT for each confirmed signal.
+- Leverage ranges: choose the lower bound.
+- Take profit: equal allocation over actually filled quantity; final target absorbs rounding residue.
+- Stop loss: cancel outstanding entry and take-profit orders, then exit all remaining exposure.
+- Perpetual mode: isolated margin, auto-add-margin off, and one active owner per contract.
+- Kill Switch: cancel only bot-owned pending entries that increase exposure, preserve protective exits
+  and reconciliation, and flatten only when the incident policy requires it.
+
+### Required Evidence
+
+- Unit, property, contract, integration, replay, and failure-recovery tests for trading-critical logic.
+- Dataset provenance and hashes; point-in-time inputs; walk-forward and untouched final holdout results.
+- Cost sensitivity including fees, slippage, funding, partial fills, and latency assumptions.
+- Testnet evidence for order lifecycle, reconnection, duplicate prevention, stop loss, and Kill Switch.
+- A manual-live engine gate separate from automated-strategy profitability promotion.
+- User approval record for any live unlock or risk-limit increase.
+
+### Development and Promotion Workflow
+
+1. The constitution and feature specification MUST be written and reviewed by the user first.
+2. An implementation plan MUST NOT be created before the specification is explicitly approved.
+3. Trading-critical parsing, order, risk, and accounting tests MUST be written and observed failing
+   before implementation.
+4. External boundaries MUST have contract, reconnect, and timeout integration tests.
+5. Every bug fix MUST add a reproducing test and complete the red-green cycle.
+6. Every strategy change MUST re-check leakage, omitted costs, overfitting, and segment stability.
+7. Order, fill, take-profit, stop-loss, and restart recovery evidence MUST pass on testnet before live
+   eligibility.
+8. Only the authorized user MAY approve live unlocks or higher risk limits.
+
+### Governance
+
+This constitution supersedes local convenience. Amendments require documented rationale, affected
+artifacts, migration steps, and user approval. Every plan and review MUST record a constitution
+check. Live-trading authority remains exclusively with the authorized user. Semantic versions use
+MAJOR for removed or meaningfully changed principles, MINOR for new principles or material expansion,
+and PATCH for non-semantic clarification. Any exception MUST record an expiry, risk, compensating
+controls, and withdrawal conditions; otherwise it is prohibited.
+
+**Version**: 1.0.0 | **Ratified**: 2026-07-10 | **Last Amended**: 2026-07-10

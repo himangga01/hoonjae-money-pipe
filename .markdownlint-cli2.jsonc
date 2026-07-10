@@ -1,0 +1,20 @@
+{
+  "config": {
+    "default": true,
+    "MD013": false,
+    "MD024": {
+      "siblings_only": true
+    },
+    "MD033": false
+  },
+  "globs": [
+    "README.md",
+    "AGENTS.md",
+    ".specify/memory/constitution.md",
+    "specs/**/*.md",
+    "docs/**/*.md",
+    "#.agents/**",
+    "#.superpowers/**",
+    "#.specify/templates/**"
+  ]
+}
