@@ -26,6 +26,7 @@ services:
   research-worker:
     image: "${MONEY_PIPE_RESEARCH_IMAGE:?set immutable research image repository}@sha256:${MONEY_PIPE_RESEARCH_IMAGE_DIGEST:?set 64-character image digest}"
     entrypoint: ["/bin/sh", "/opt/money-pipe/verify-research-artifact.sh"]
+    command: ["python", "-m", "money_pipe.research.worker"]
     restart: "no"
     user: "10002:10002"
     read_only: true

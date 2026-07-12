@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 
 import pytest
+import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 COMPOSE_FILES = (
@@ -15,6 +16,12 @@ COMPOSE_FILES = (
 
 def _read(relative_path: Path) -> str:
     return (ROOT / relative_path).read_text(encoding="utf-8")
+
+
+def _load_compose(relative_path: Path) -> dict[str, object]:
+    document = yaml.safe_load(_read(relative_path))
+    assert isinstance(document, dict)
+    return document
 
 
 @pytest.mark.security
@@ -47,7 +54,6 @@ def test_research_artifact_is_read_only_and_verified_before_worker_start() -> No
     """Artifact, signature, and trust root must be external and verified at entrypoint."""
     compose = _read(Path("deploy/compose.research.yaml"))
 
-    assert 'entrypoint: ["/bin/sh", "/opt/money-pipe/verify-research-artifact.sh"]' in compose
     assert "signed_strategy_artifact:/research/strategy:ro" in compose
     assert "MONEY_PIPE_RESEARCH_ARTIFACT_PATH: /research/strategy/strategy.tar.zst" in compose
     assert "MONEY_PIPE_RESEARCH_ARTIFACT_DIGEST_FILE:" in compose
@@ -67,6 +73,29 @@ def test_research_artifact_is_read_only_and_verified_before_worker_start() -> No
     assert 'MONEY_PIPE_PROMOTION_WRITE_ENABLED: "false"' in compose
     assert "internal: true" in compose
     assert "docker.sock" not in compose
+
+
+@pytest.mark.security
+def test_research_worker_passes_fixed_cli_argv_through_verifier() -> None:
+    """Compose must supply a non-empty exec-form command for the verifier to exec."""
+    compose = _load_compose(Path("deploy/compose.research.yaml"))
+    services = compose.get("services")
+    assert isinstance(services, dict)
+    worker = services.get("research-worker")
+    assert isinstance(worker, dict)
+
+    assert worker.get("entrypoint") == [
+        "/bin/sh",
+        "/opt/money-pipe/verify-research-artifact.sh",
+    ]
+    command = worker.get("command")
+    assert command == ["python", "-m", "money_pipe.research.worker"]
+    assert isinstance(command, list)
+    assert command
+    assert all(isinstance(argument, str) and argument for argument in command)
+
+    verifier = _read(Path("deploy/research/verify-research-artifact.sh"))
+    assert 'exec "$@"' in verifier
 
 
 @pytest.mark.security
