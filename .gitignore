@@ -17,7 +17,12 @@ __pycache__/
 .mypy_cache/
 .ruff_cache/
 .coverage
+coverage.xml
 htmlcov/
+.hypothesis/
+build/
+dist/
+*.egg-info/
 
 # Runtime and research data
 data/

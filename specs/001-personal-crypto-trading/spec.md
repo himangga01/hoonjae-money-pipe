@@ -1,12 +1,14 @@
 # 기능 명세: 개인용 Telegram Gate 자동거래 서비스
 
-**Feature Branch**: `N/A (명세 승인 후 생성)`
+**Feature Branch**: `001-personal-crypto-trading`
 
 **Created**: 2026-07-10
 
 **Last Reviewed**: 2026-07-12 — two-pass critical review
 
-**Status**: Draft — 사용자 검토 대기
+**Approved**: 2026-07-12 — [사용자 명시 승인 기록](../../docs/approvals/2026-07-12-personal-crypto-trading-spec-approval.md)
+
+**Status**: Approved — 사용자 명시 승인 완료
 
 **Input**: Gate의 USDT 현물·무기한 선물을 Telegram만으로 제어하고, 자연어 시그널과
 검증된 자동 전략을 백테스트·테스트넷·제한된 실거래 단계로 운영하는 개인용 서비스
@@ -994,6 +996,8 @@ kill_switch:
 
 ### Acceptance Definition
 
-The specification is ready for technical planning only after the user approves the Korean design and
-the requirement checklist confirms there are no unresolved placeholders, contradictions, or ambiguous
-trading behaviors.
+The user explicitly approved the Korean specification, design, and documented conservative defaults on
+2026-07-12. The approval is bound to commit `54f79c136fd6528458a41c53ca95c9e474fab006` and recorded in
+[`docs/approvals/2026-07-12-personal-crypto-trading-spec-approval.md`](../../docs/approvals/2026-07-12-personal-crypto-trading-spec-approval.md).
+The next permitted phase is technical planning. This approval does not create a live-trading unlock,
+promotion decision, implementation plan, task list, or product code.

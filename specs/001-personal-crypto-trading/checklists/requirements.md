@@ -52,7 +52,8 @@
 - 명세에는 사용자 스토리 4개, FR 30개, SR 15개, VR 13개, RR 10개, AR 6개, SC 13개가 있다.
 - 단일 동결 `SCORE_V1`의 계산 계약과 강등 전용 `ROLLING_SCORE_V1`을 재검증했다.
 - 수익 보장이 아니라 검증과 손실 통제가 성공 조건이다.
-- 현재 상태는 `Draft — 사용자 검토 대기`이며, 승인 전 구현 계획을 작성하지 않는다.
+- 현재 상태는 `Approved — 사용자 명시 승인 완료`이며, 다음 허용 단계는 구현 계획이다.
+- 승인 범위와 기준 커밋은 [사용자 명시 승인 기록](../../../docs/approvals/2026-07-12-personal-crypto-trading-spec-approval.md)에 고정했다.
 
 ---
 
@@ -61,7 +62,11 @@
 ```yaml
 artifact: specs/001-personal-crypto-trading/spec.md
 validation_date: 2026-07-10
-status: ready_for_user_review
+last_reviewed: 2026-07-12
+status: approved
+approval_date: 2026-07-12
+approval_evidence: docs/approvals/2026-07-12-personal-crypto-trading-spec-approval.md
+approved_baseline_commit: 54f79c136fd6528458a41c53ca95c9e474fab006
 checks:
   safety_critical_implementation_constraints_justified: pass
   stakeholder_focus: pass
@@ -85,5 +90,5 @@ counts:
   recovery_requirements: 10
   audit_requirements: 6
   success_criteria: 13
-next_gate: user_spec_review
+next_gate: implementation_planning
 ```

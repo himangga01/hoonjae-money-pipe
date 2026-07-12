@@ -4,7 +4,7 @@
 
 **대상**: 프로젝트 헌장, 기능 명세, 요구사항 체크리스트, 상세 설계
 
-**상태**: 명세 보강 완료 — 사용자 재검토 대기
+**상태**: 명세 보강 및 사용자 명시 승인 완료
 
 ## 한국어 검토 기록
 
@@ -76,9 +76,9 @@ Telegram”이라는 사용자 범위를 깨고 별도 거래 권한과 공격 �
 
 ### 현재 게이트
 
-- 명세 상태는 여전히 Draft이며 제품 코드, 구현 계획과 실거래 기능은 없다.
-- 다음 허용 단계는 사용자의 한국어 명세·설계 재검토와 명시적 승인이다.
-- 승인 뒤에만 구현 계획과 작업 목록을 작성할 수 있다.
+- 사용자는 2026-07-12 한국어 명세·설계와 문서화된 기본값을 명시적으로 승인했다.
+- 승인 범위는 [승인 기록](../approvals/2026-07-12-personal-crypto-trading-spec-approval.md)에 기준 커밋과 함께 고정했다.
+- 제품 코드와 구현 계획은 아직 없으며 다음 허용 단계는 구현 계획 작성이다.
 - 실거래는 백테스트 결과만으로 열리지 않으며 별도 테스트넷·attestation·사용자 승인이 필요하다.
 
 ### 메인 재검증에 사용한 1차 자료
@@ -139,8 +139,11 @@ local_operator_boundary:
   prohibited: [place_order, cancel_order, flatten_position, increase_risk]
   external_gate_ui_action: classify_external_or_orphaned_then_relock_and_reconcile
 current_gate:
-  specification: draft_user_review_required
-  implementation_plan: prohibited_before_user_approval
+  specification: approved_2026-07-12
+  approval_evidence: docs/approvals/2026-07-12-personal-crypto-trading-spec-approval.md
+  approved_baseline_commit: 54f79c136fd6528458a41c53ca95c9e474fab006
+  implementation_plan: permitted_not_created
+  next_gate: implementation_planning
   product_code: absent
   live_trading: locked_and_not_implemented
 ```

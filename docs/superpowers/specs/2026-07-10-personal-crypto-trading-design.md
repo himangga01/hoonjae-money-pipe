@@ -2,7 +2,9 @@
 
 **작성일**: 2026-07-10
 **최종 검토일**: 2026-07-12
-**상태**: Draft — 사용자 검토 대기
+**승인일**: 2026-07-12
+**상태**: Approved — 사용자 명시 승인 완료
+**승인 기록**: [2026-07-12 명세·설계 승인](../../approvals/2026-07-12-personal-crypto-trading-spec-approval.md)
 **기능 명세**: [spec.md](../../../specs/001-personal-crypto-trading/spec.md)
 **헌장**: [constitution.md](../../../.specify/memory/constitution.md)
 
@@ -645,7 +647,9 @@ research       거래 키 없음, 데이터·백테스트 전용
 - 자동 전략 실거래 후보: 테스트넷 진입 전 동결한 동일 `SCORE_V1` 80점
 - 선물 isolated margin, auto-add-margin off, 계약별 활성 Intent 하나
 
-이 값들은 승인 전까지 실거래 권한을 만들지 않는다.
+사용자는 2026-07-12 명세·설계 승인에서 위 기본값을 변경 없이 수용했다. 이 승인은 구현 계획
+단계 진입만 허용하며 실거래 권한을 만들지 않는다. 실거래 활성화에는 검증 증거와 별도의 사용자
+승인이 계속 필요하다.
 
 ### 21. 주요 근거 자료
 
@@ -949,5 +953,6 @@ else if manual_intent and manual_engine_gate passed:
 
 ### Next Workflow Gate
 
-The next permitted step is user review of this design and the feature specification. Only after approval
-may `$speckit-plan` or the Superpowers writing-plans workflow create an implementation plan.
+The user explicitly approved this design and the feature specification on 2026-07-12, bound to commit
+`54f79c136fd6528458a41c53ca95c9e474fab006`. The next permitted step is `$speckit-plan` or the
+Superpowers writing-plans workflow. Planning has not yet been created, and live trading remains locked.
