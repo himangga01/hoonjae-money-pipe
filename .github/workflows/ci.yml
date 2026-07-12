@@ -1,0 +1,126 @@
+name: ci
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MONEY_PIPE_EXECUTION_MODE: offline
+  MONEY_PIPE_LIVE_LOCKED: "true"
+  MONEY_PIPE_LIVE_CREDENTIALS_AVAILABLE: "false"
+  MONEY_PIPE_EXTERNAL_API_CALLS: "disabled"
+  HYPOTHESIS_PROFILE: ci
+
+jobs:
+  quality:
+    name: ${{ matrix.os }} / CPython ${{ matrix.python-version }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.14.3"]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.26"
+          enable-cache: true
+      - name: Install CPython
+        run: uv python install ${{ matrix.python-version }}
+      - name: Verify dependency lock
+        run: uv lock --check
+      - name: Synchronize environment
+        run: uv sync --all-groups --frozen
+      - name: Verify package import
+        run: uv run python -c "import money_pipe"
+      - name: Lint
+        run: uv run ruff check .
+      - name: Type check
+        run: uv run mypy src
+      - name: Offline unit, property, contract, and replay tests
+        run: >-
+          uv run pytest tests/unit tests/property tests/contract tests/replay
+          --disable-socket
+
+  postgres-18:
+    name: Linux / PostgreSQL 18 contract
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_DB: money_pipe_test
+          POSTGRES_USER: postgres
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres -d money_pipe_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    env:
+      MONEY_PIPE_DATABASE_URL: postgresql+asyncpg://postgres@127.0.0.1:5432/money_pipe_test
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.26"
+          enable-cache: true
+      - name: Install CPython
+        run: uv python install 3.14.3
+      - name: Synchronize environment
+        run: uv sync --all-groups --frozen
+      - name: Verify PostgreSQL 18 service
+        run: uv run pytest tests/integration/test_postgres_service.py --no-cov
+
+  supply-chain-evidence:
+    name: Build digest and SBOM
+    runs-on: ubuntu-latest
+    needs: [quality, postgres-18]
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+      - name: Install pinned uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.11.26"
+          enable-cache: true
+      - name: Install CPython
+        run: uv python install 3.14.3
+      - name: Verify dependency lock
+        run: uv lock --check
+      - name: Build wheel
+        run: uv build --wheel
+      - name: Create artifact directory
+        run: mkdir -p artifacts
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: artifacts/sbom.cdx.json
+          upload-artifact: false
+      - name: Generate SHA-256 digests
+        run: sha256sum uv.lock dist/*.whl artifacts/sbom.cdx.json > artifacts/build-digests.txt
+      - name: Upload immutable build evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: money-pipe-build-evidence-${{ github.sha }}
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 30

@@ -1,0 +1,89 @@
+name: money-pipe-research
+
+services:
+  postgres-research:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: money_pipe_research
+      POSTGRES_USER: money_pipe_research_only
+      POSTGRES_PASSWORD_FILE: /run/secrets/research_postgres_password
+    secrets:
+      - research_postgres_password
+    volumes:
+      - research_postgres:/var/lib/postgresql/data
+    networks:
+      - research_internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+
+  research-worker:
+    image: money-pipe-research:local
+    restart: "no"
+    user: "10002:10002"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    tmpfs:
+      - /tmp:size=256m,mode=1777
+    environment:
+      MONEY_PIPE_EXECUTION_MODE: research
+      MONEY_PIPE_LIVE_LOCKED: "true"
+      MONEY_PIPE_EXCHANGE_EGRESS_ENABLED: "false"
+      MONEY_PIPE_PROMOTION_WRITE_ENABLED: "false"
+      MONEY_PIPE_DATABASE_ROLE: research_only
+      MONEY_PIPE_DATABASE_URL_FILE: /run/secrets/research_database_url
+      MONEY_PIPE_DATASET_ROOT: /research/input
+      MONEY_PIPE_RESEARCH_OUTPUT: /research/output
+      MONEY_PIPE_PROMOTION_EVIDENCE_ROOT: /research/promotion-evidence
+    secrets:
+      - research_database_url
+    volumes:
+      - research_input:/research/input:ro
+      - research_output:/research/output
+      - promotion_evidence:/research/promotion-evidence:ro
+    networks:
+      - research_internal
+    depends_on:
+      postgres-research:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import money_pipe"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+networks:
+  research_internal:
+    internal: true
+    labels:
+      money-pipe.network-role: no-exchange-egress
+      money-pipe.promotion-write: denied
+
+volumes:
+  research_postgres:
+  research_output:
+  research_input:
+    external: true
+    name: money_pipe_research_input
+  promotion_evidence:
+    external: true
+    name: money_pipe_promotion_evidence_read_only
+
+secrets:
+  research_postgres_password:
+    external: true
+    name: money_pipe_research_postgres_password
+  research_database_url:
+    external: true
+    name: money_pipe_research_database_url

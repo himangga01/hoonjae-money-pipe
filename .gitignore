@@ -23,6 +23,8 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+*.whl
+.uv-cache/
 
 # Runtime and research data
 data/
@@ -36,3 +38,9 @@ logs/
 .vscode/
 .DS_Store
 Thumbs.db
+
+# Local container overrides and generated supply-chain evidence
+compose.override.yaml
+artifacts/
+sbom.*.json
+build-digests.txt

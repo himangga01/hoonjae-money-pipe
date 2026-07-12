@@ -1,0 +1,97 @@
+name: money-pipe-testnet
+
+services:
+  postgres-testnet:
+    image: postgres:18
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: money_pipe_testnet
+      POSTGRES_USER: money_pipe_testnet_runtime
+      POSTGRES_PASSWORD_FILE: /run/secrets/testnet_postgres_password
+    secrets:
+      - testnet_postgres_password
+    volumes:
+      - testnet_postgres:/var/lib/postgresql/data
+    networks:
+      - testnet_control
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+
+  testnet-executor:
+    image: money-pipe:local
+    restart: "no"
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+    environment:
+      MONEY_PIPE_EXECUTION_MODE: testnet
+      MONEY_PIPE_GATE_ENVIRONMENT: testnet
+      MONEY_PIPE_LIVE_LOCKED: "true"
+      MONEY_PIPE_LIVE_CREDENTIALS_AVAILABLE: "false"
+      MONEY_PIPE_DATABASE_URL_FILE: /run/secrets/testnet_database_url
+      MONEY_PIPE_GATE_READ_KEY_FILE: /run/secrets/gate_testnet_read_key
+      MONEY_PIPE_GATE_WRITE_KEY_FILE: /run/secrets/gate_testnet_write_key
+      MONEY_PIPE_TELEGRAM_TOKEN_FILE: /run/secrets/telegram_testnet_token
+      MONEY_PIPE_AUTHORIZED_USER_ID_FILE: /run/secrets/telegram_authorized_user_id
+    secrets:
+      - testnet_database_url
+      - gate_testnet_read_key
+      - gate_testnet_write_key
+      - telegram_testnet_token
+      - telegram_authorized_user_id
+    networks:
+      - testnet_control
+      - gate_testnet_egress
+    depends_on:
+      postgres-testnet:
+        condition: service_healthy
+        restart: true
+    healthcheck:
+      test: ["CMD", "python", "-c", "import money_pipe"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+networks:
+  testnet_control:
+    internal: true
+    labels:
+      money-pipe.network-role: testnet-control
+  gate_testnet_egress:
+    labels:
+      money-pipe.network-role: gate-testnet-only-egress
+
+volumes:
+  testnet_postgres:
+
+secrets:
+  testnet_postgres_password:
+    external: true
+    name: money_pipe_testnet_postgres_password
+  testnet_database_url:
+    external: true
+    name: money_pipe_testnet_database_url
+  gate_testnet_read_key:
+    external: true
+    name: money_pipe_gate_testnet_read_key
+  gate_testnet_write_key:
+    external: true
+    name: money_pipe_gate_testnet_write_key
+  telegram_testnet_token:
+    external: true
+    name: money_pipe_telegram_testnet_token
+  telegram_authorized_user_id:
+    external: true
+    name: money_pipe_telegram_authorized_user_id

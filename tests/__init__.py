@@ -1,0 +1,1 @@
+"""Money Pipe test package."""
