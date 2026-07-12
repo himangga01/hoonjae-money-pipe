@@ -11,7 +11,7 @@ services:
     secrets:
       - postgres_runtime_password
     volumes:
-      - runtime_postgres:/var/lib/postgresql/data
+      - runtime_postgres:/var/lib/postgresql
     networks:
       - runtime_data
     healthcheck:

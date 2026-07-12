@@ -11,7 +11,7 @@ services:
     secrets:
       - research_postgres_password
     volumes:
-      - research_postgres:/var/lib/postgresql/data
+      - research_postgres:/var/lib/postgresql
     networks:
       - research_internal
     healthcheck:
@@ -24,7 +24,8 @@ services:
       - no-new-privileges:true
 
   research-worker:
-    image: money-pipe-research:local
+    image: "${MONEY_PIPE_RESEARCH_IMAGE:?set immutable research image repository}@sha256:${MONEY_PIPE_RESEARCH_IMAGE_DIGEST:?set 64-character image digest}"
+    entrypoint: ["/bin/sh", "/opt/money-pipe/verify-research-artifact.sh"]
     restart: "no"
     user: "10002:10002"
     read_only: true
@@ -45,12 +46,24 @@ services:
       MONEY_PIPE_DATASET_ROOT: /research/input
       MONEY_PIPE_RESEARCH_OUTPUT: /research/output
       MONEY_PIPE_PROMOTION_EVIDENCE_ROOT: /research/promotion-evidence
+      MONEY_PIPE_RESEARCH_ARTIFACT_PATH: /research/strategy/strategy.tar.zst
+      MONEY_PIPE_RESEARCH_ARTIFACT_DIGEST_FILE: /run/secrets/research_artifact_digest
+      MONEY_PIPE_RESEARCH_ARTIFACT_SIGNATURE_FILE: /run/secrets/research_artifact_signature
+      MONEY_PIPE_RESEARCH_ARTIFACT_TRUST_FILE: /run/secrets/research_artifact_trust
     secrets:
       - research_database_url
+      - research_artifact_digest
+      - research_artifact_signature
+      - research_artifact_trust
+    configs:
+      - source: research_artifact_verifier
+        target: /opt/money-pipe/verify-research-artifact.sh
+        mode: 0444
     volumes:
       - research_input:/research/input:ro
       - research_output:/research/output
       - promotion_evidence:/research/promotion-evidence:ro
+      - signed_strategy_artifact:/research/strategy:ro
     networks:
       - research_internal
     depends_on:
@@ -79,6 +92,13 @@ volumes:
   promotion_evidence:
     external: true
     name: money_pipe_promotion_evidence_read_only
+  signed_strategy_artifact:
+    external: true
+    name: money_pipe_signed_strategy_artifact_read_only
+
+configs:
+  research_artifact_verifier:
+    file: ./research/verify-research-artifact.sh
 
 secrets:
   research_postgres_password:
@@ -87,3 +107,12 @@ secrets:
   research_database_url:
     external: true
     name: money_pipe_research_database_url
+  research_artifact_digest:
+    external: true
+    name: money_pipe_research_artifact_digest
+  research_artifact_signature:
+    external: true
+    name: money_pipe_research_artifact_signature
+  research_artifact_trust:
+    external: true
+    name: money_pipe_research_artifact_trust

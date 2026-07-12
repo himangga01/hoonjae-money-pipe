@@ -49,9 +49,12 @@ jobs:
         run: uv run ruff check .
       - name: Type check
         run: uv run mypy src
-      - name: Offline unit, property, contract, and replay tests
+      - name: Validate research startup verifier syntax
+        if: runner.os == 'Linux'
+        run: /bin/sh -n deploy/research/verify-research-artifact.sh
+      - name: Offline unit, property, contract, replay, and security tests
         run: >-
-          uv run pytest tests/unit tests/property tests/contract tests/replay
+          uv run pytest tests/unit tests/property tests/contract tests/replay tests/security
           --disable-socket
 
   postgres-18:

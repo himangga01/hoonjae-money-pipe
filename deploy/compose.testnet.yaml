@@ -11,7 +11,7 @@ services:
     secrets:
       - testnet_postgres_password
     volumes:
-      - testnet_postgres:/var/lib/postgresql/data
+      - testnet_postgres:/var/lib/postgresql
     networks:
       - testnet_control
     healthcheck:
