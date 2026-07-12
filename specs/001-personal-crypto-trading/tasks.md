@@ -11,12 +11,12 @@
 
 **목적**: 재현 가능한 Python 프로젝트, 디렉터리, 마이그레이션과 검증 명령을 만든다.
 
-- [ ] T001 `pyproject.toml`, `.python-version`, `uv.lock`에 CPython 3.14와 runtime/dev 의존성을 고정한다.
-- [ ] T002 [P] `src/money_pipe/`와 `tests/{unit,property,contract,integration,replay,chaos,security,backtest}/` 패키지 구조를 생성한다.
-- [ ] T003 `pyproject.toml`에 Ruff, mypy strict, pytest/pytest-asyncio/Hypothesis 설정과 core coverage 90% 기준을 추가한다.
-- [ ] T004 [P] `alembic.ini`, `alembic/env.py`, `alembic/script.py.mako`에 async PostgreSQL migration 기반을 만든다.
-- [ ] T005 [P] `compose.yaml`, `deploy/compose.testnet.yaml`, `deploy/compose.research.yaml`에 분리 OS/container/DB role·network·secret·healthcheck, Gate write egress/Docker socket/promotion write 차단과 live-lock 기본값을 정의한다. [SR-014]
-- [ ] T006 [P] `.github/workflows/ci.yml`에 Windows/Linux CPython 3.14 lock·lint·type·unit/property/contract/replay matrix, Linux PostgreSQL 18 service, digest/SBOM 산출과 실제 secret/API 호출 금지를 구성한다. [SR-014]
+- [x] T001 `pyproject.toml`, `.python-version`, `uv.lock`에 CPython 3.14와 runtime/dev 의존성을 고정한다.
+- [x] T002 [P] `src/money_pipe/`와 `tests/{unit,property,contract,integration,replay,chaos,security,backtest}/` 패키지 구조를 생성한다.
+- [x] T003 `pyproject.toml`에 Ruff, mypy strict, pytest/pytest-asyncio/Hypothesis 설정과 core coverage 90% 기준을 추가한다.
+- [x] T004 [P] `alembic.ini`, `alembic/env.py`, `alembic/script.py.mako`에 async PostgreSQL migration 기반을 만든다.
+- [x] T005 [P] `compose.yaml`, `deploy/compose.testnet.yaml`, `deploy/compose.research.yaml`에 분리 OS/container/DB role·network·secret·healthcheck, Gate write egress/Docker socket/promotion write 차단과 live-lock 기본값을 정의한다. [SR-014]
+- [x] T006 [P] `.github/workflows/ci.yml`에 Windows/Linux CPython 3.14 lock·lint·type·unit/property/contract/replay matrix, Linux PostgreSQL 18 service, digest/SBOM 산출과 실제 secret/API 호출 금지를 구성한다. [SR-014]
 
 ## 2단계: 공통 안전 기반과 차단 선행조건
 
