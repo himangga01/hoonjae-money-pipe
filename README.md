@@ -11,6 +11,7 @@ Gate의 USDT 현물과 무기한 선물을 Telegram에서 제어하는 개인용
 - [기능 명세](specs/001-personal-crypto-trading/spec.md)
 - [요구사항 품질 체크리스트](specs/001-personal-crypto-trading/checklists/requirements.md)
 - [상세 설계](docs/superpowers/specs/2026-07-10-personal-crypto-trading-design.md)
+- [2회 비판 검토 및 수용 기록](docs/reviews/2026-07-12-two-pass-critical-review.md)
 
 ### 워크플로
 
@@ -33,4 +34,5 @@ primary_docs:
   specification: specs/001-personal-crypto-trading/spec.md
   requirements_checklist: specs/001-personal-crypto-trading/checklists/requirements.md
   design: docs/superpowers/specs/2026-07-10-personal-crypto-trading-design.md
+  critical_review: docs/reviews/2026-07-12-two-pass-critical-review.md
 ```

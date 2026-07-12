@@ -4,6 +4,8 @@
 
 **Created**: 2026-07-10
 
+**Last Reviewed**: 2026-07-12 — two-pass critical review
+
 **Status**: Draft — 사용자 검토 대기
 
 **Input**: Gate의 USDT 현물·무기한 선물을 Telegram만으로 제어하고, 자연어 시그널과
@@ -135,22 +137,37 @@ Telegram 리포트와 사용 가능한 제어 동작을 검증한다.
 
 ### 기능 요구사항
 
-- **FR-001**: 서비스는 정확히 한 명의 허용된 Telegram 숫자 사용자 ID와 private chat만 인증해야 한다.
+- **FR-001**: 서비스는 webhook을 금지하고 outbound-only `getUpdates` long polling만 사용해야 한다.
+  정확히 한 명의 허용된 Telegram 숫자 사용자 ID와 private chat만 인증하고, update ID와 callback
+  nonce를 영속 중복 제거하며 edited·channel·business update를 거래 명령으로 처리해서는 안 된다.
 - **FR-002**: 서비스는 수신 원문과 `/USDT`, `/원화`, 설명 블록을 구분해야 한다.
 - **FR-003**: 서비스는 `/원화` 블록을 주문 필드와 계산에서 완전히 제외해야 한다.
 - **FR-004**: 서비스는 심볼, 방향, 시장 후보, 레버리지, 진입 구간·비중, 목표가, 손절가와
-  `현재가` 조건을 구조화해야 한다.
+  `현재가` 조건을 원문의 정확한 위치와 연결해 구조화해야 한다.
 - **FR-005**: 서비스는 모호하거나 이상한 필드를 추측 실행하지 않고 수정 가능한 오류로 반환해야 한다.
+  `PRICE_OUTLIER_V1`은 LONG target을 오름차순, SHORT target을 내림차순으로 요구한다. 인접 target
+  `p_i,p_(i+1)`의 상대 gap은 `g_i=abs(p_(i+1)-p_i)/min(p_i,p_(i+1))`다. `g_i>0.50`이거나,
+  해당 gap을 제외한 다른 gap이 둘 이상이고 `g_i>5*median(other_gaps)`이면 전체 의도를 거부한다.
+  0 이하 가격도 거부한다. ASTR의 마지막 `0.32`는 거부, VVV target들은 통과하는 golden test로 고정한다.
 - **FR-006**: 사용자는 한 주문 의도에 현물 또는 선물 중 하나만 선택할 수 있어야 한다.
 - **FR-007**: SHORT은 선물에서만 허용하고 현물은 long-only로 제한해야 한다.
-- **FR-008**: 레버리지 범위는 낮은 값을 선택하고 미리보기에 표시해야 한다.
+- **FR-008**: 레버리지 범위는 양수 오름차순일 때만 낮은 값을 선택하고 미리보기에 표시해야 한다.
+  선택값이 Gate `leverage_min`과 `leverage_max`, 현재 risk tier 최대값, RiskPolicy 최대값 범위를
+  벗어나면 자동 보정하지 않고 거부한다. isolated mode와 레버리지 설정 후 실제 값을 다시 조회한다.
 - **FR-009**: 사용자는 각 수동 시그널마다 총 USDT 예산을 입력해야 한다.
 - **FR-010**: 미리보기는 진입별 금액·수량, 목표별 익절 수량, 손절, 수수료·슬리피지 추정,
-  선물 증거금·명목 노출과 최악의 계획 손실을 표시해야 한다.
+  선물 증거금·명목 노출과 최악의 계획 손실을 표시해야 한다. 모든 미리보기와 확인에는 눈에 띄는
+  `LIVE/TESTNET`, `MANUAL/AUTOMATED`, `SPOT/PERPETUAL`, masked subaccount, live-lock 상태와
+  RiskPolicy 한도 사용량·잔여량을 표시하고 nonce에 결속한다.
 - **FR-011**: 사용자 확인은 일회용이어야 하고 60초 뒤 또는 관련 상태 변경 시 만료되어야 한다.
-- **FR-012**: 확인 후 가격이 미리보기보다 0.5% 넘게 불리해지면 새 미리보기를 요구해야 한다.
+- **FR-012**: 미리보기 생성부터 외부 제출 직전까지 확인 전후를 불문하고 LONG·현물은
+  `current_best_ask/preview_best_ask-1 > 0.005`, SHORT은 `1-current_best_bid/preview_best_bid > 0.005`이면
+  새 미리보기를 요구해야 한다. quote는 2초 이하여야 하고 선택 시장 metadata·risk state 변경도 만료시킨다.
 - **FR-013**: `제시가 혹은 현재가`에서 LONG은 제시가보다 비싼 추격 진입을, SHORT은 제시가보다
-  낮은 추격 진입을 기본적으로 금지해야 한다.
+  낮은 추격 진입을 기본적으로 금지해야 한다. 2초 이하 quote에서 LONG effective limit은
+  `min(quoted, best_ask)`, SHORT은 `max(quoted, best_bid)`다. LONG은 `entry1 > entry2 > ... > stop`,
+  SHORT은 반대 순서를 다시 만족해야 하며 현재가가 다음 구간·손절·목표를 통과했거나 순서를 깨면
+  병합·즉시체결하지 않고 전체 의도를 거부해 새 입력과 미리보기를 요구한다.
 - **FR-014**: 목표 비중이 없으면 실제 체결 수량을 목표 수로 균등 배분해야 한다.
 - **FR-015**: 손절이 발동하면 Intent를 EXITING으로 고정하고, 미체결 진입과 남은 목표 주문의
   취소·동시 체결을 재조정한 뒤 권위 계좌에서 의도 소유 잔량을 다시 계산해야 한다. 각 잔량
@@ -158,7 +175,9 @@ Telegram 리포트와 사용 가능한 제어 동작을 검증한다.
   fenced close만 열어야 한다. 늦은 체결에는 다음 attempt sequence를 발급해 잔량 0 또는 latched
   critical에 도달할 때까지 반복해야 한다.
 - **FR-016**: 서비스는 매수, 매도, SHORT 진입, 익절 종료, 손절, 주문 취소, 잔여 전량 종료와
-  긴급 정지를 지원해야 한다.
+  긴급 정지를 지원해야 한다. `/cancel`, `/exit`, `/resume`, 실거래 잠금과 위험 변경은 대상·수량·환경·
+  영향·권위 snapshot·incident epoch에 결속된 일회용 미리보기/확인을 요구한다. `/stop`의 신규 노출
+  즉시 중지는 확인 없이 실행하되 emergency flatten은 별도 TOTP 작업 확인을 요구한다.
 - **FR-017**: 서비스는 주문, 체결, 잔고, 포지션, 비용, 펀딩, 손익, 위험 한도와 건강 상태를
   Telegram에서 조회·보고해야 한다.
 - **FR-018**: 모든 주문은 제출 전에 영속적인 주문 의도와 고유 상관 식별자를 가져야 한다.
@@ -178,9 +197,27 @@ Telegram 리포트와 사용 가능한 제어 동작을 검증한다.
   구분해야 한다.
 - **FR-026**: 보호 손절 제출 권한은 한 시점에 하나의 fenced owner만 가져야 한다. 거래소 조건
   손절을 기본 소유자로 사용하고, 로컬 감시는 재조정으로 보호 주문 부재를 확인하고 lease를
-  인수한 경우에만 대체 손절을 제출해야 한다.
+  인수한 경우에만 대체 손절을 제출해야 한다. 단일 durable dispatcher는 전송 직전 DB fencing
+  epoch를 다시 검사한다. 외부 call 전에 outbox를 `UNKNOWN_IN_FLIGHT`로 commit하고 고정 request
+  expiry를 서명에 넣는다. 이전 요청 expiry와 open·finished·triggered parent·child fill 결과가
+  terminal로 확정되기 전에는 takeover·replacement를 금지한다.
 - **FR-027**: 시장 선택은 `quote=USDT` 현물 또는 `settle=USDT` 무기한 선물만 허용하고,
   USDC·인버스·만기형 계약을 같은 티커라는 이유로 선택해서는 안 된다.
+- **FR-028**: Gate 무기한 선물은 `/futures/usdt/contracts`의 정확한 계약명에서 `type=direct`,
+  `status=trading`, `in_delisting=false`를 모두 만족할 때만 선택해야 한다. `contract_type`은 상품
+  분류이므로 무기한 판정에 사용하지 않고 `/delivery` 시장은 항상 제외한다.
+- **FR-029**: 주문 직전 새로 조회한 현물·선물 시장 메타데이터로 수량 절댓값은 0 방향으로 내리고,
+  최소·최대 수량, `quanto_multiplier`, `enable_decimal`과 가격 tick을 검증해야 한다. 매수 진입은
+  가격을 내리고 매도 진입은 올려 추격을 만들지 않으며, LONG·현물 손절 trigger는 올리고 SHORT
+  손절 trigger는 내려 더 이른 보호 방향으로 맞춘다. 수수료 포함 예산을 초과하거나 dust가 되면 거부한다.
+- **FR-030**: ordinary Gate 주문 client ID는 `t-h1` 뒤에 `LOGICAL_SUBMISSION_V1`의 무패딩 lowercase
+  Base32 SHA-256 앞 26자를 붙여 `t-` 뒤 28바이트 제한을 지켜야 한다. tuple은 RFC 8785 canonical
+  JSON UTF-8의 `schema_version, environment, hashed_subaccount, intent_id, leg_type, leg_index,
+  protection_generation, exit_attempt_sequence, action, side, quantized_price, quantized_quantity` 순서와
+  explicit null을 사용하며 retry number는 포함하지 않는다. 전체 tuple과 ID의 충돌 검사 mapping을
+  보존하고 동일 제출에만 재사용한다. price-trigger parent는 반환 `id/id_string`, child는 `trade_id`를
+  별도로 사용하며 `initial.text` 조회를 가정하지 않는다. 생성 timeout 전 parent ID가 없으면 canonical
+  request fingerprint와 전송 시간창으로 open·finished parent를 조회하고 모호하면 replacement를 금지한다.
 
 ### 안전과 위험 요구사항
 
@@ -193,46 +230,79 @@ Telegram 리포트와 사용 가능한 제어 동작을 검증한다.
   열린 포지션 중 시장 또는 계좌 상태 데이터가 10초 넘게 오래됨, 시계 오차 5초 초과,
   주문 결과 불명 또는 계좌 상태 불일치가 30초 넘게 미해결됨, 중복 주문·비밀 유출 의심,
   손절 실패, 강제청산 또는 자동 디레버리징(ADL) 중 하나가 발생하면 즉시 신규 위험 주문을 차단해야 한다.
+  account-wide bot subaccount 기준으로 매일 00:00 UTC의 mark-to-market equity `E0`를 고정하고
+  `daily_loss=max(0,-(E_now-E0-net_external_cashflow)/E0)`로 계산한다. cash-flow-adjusted equity의
+  live high-water mark로 drawdown을 계산하며 실현·미실현 PnL, fee와 funding을 모두 포함하고
+  `>=` 경계에서 발동한다.
 - **SR-006**: Kill Switch는 신규 노출을 차단하고 봇 소유 미체결 노출 증가 주문만 취소·재조정하며,
   유효한 보호 목표·손절과 계좌 재조정은 유지해야 한다. 손절 실패, 예상 밖 반대 포지션,
   계정 침해 또는 사용자 명시 명령에서만 fenced 긴급 종료를 수행하고, 원인 해결·계좌 확인 전까지
   latched 상태를 유지해야 한다.
 - **SR-007**: 선물의 노출 감소와 손절은 반대 방향 신규 포지션을 만들지 않도록 보장해야 한다.
-- **SR-008**: 사용자의 위험 한도 상향과 실거래 잠금 해제는 Telegram에서 재인증·재확인해야 한다.
+- **SR-008**: 위험 한도 상향과 실거래 잠금 해제는 Telegram 세션과 독립된 vault-backed TOTP
+  step-up을 요구한다. 30초 challenge는 한 작업에만 사용하고 같은 time-step 재사용을 금지한다.
+  10분 내 5회 실패하면 15분 잠금과 신규 노출 중지를 적용하며 복구·재등록은 실거래를 다시 잠근다.
+  host-local 절차는 최초 TOTP 결속·재등록, 키 회전과 더 보수적인 재잠금만 허용하고 주문·flatten은 금지한다.
 - **SR-009**: 수량, 금액, 수수료와 손익은 거래소 정밀도를 보존해야 한다.
 - **SR-010**: 강제청산과 자동 디레버리징(ADL)은 정상 손절과 구분된 최상위 위험 사건으로 즉시
   보고하고 전략을 중지·강등해야 한다.
 - **SR-011**: v1 선물은 isolated margin, auto-add-margin off, 계약별 단일 활성 소유자를 강제해야
   한다. 미리보기는 유지증거금·강제청산 거리·gap 스트레스 손실을 표시하고 계획 손실이 보장값이
-  아님을 알려야 한다.
+  아님을 알려야 한다. 현재 risk tier와 mark price로 계산한 보수적 강제청산 경계보다 설정된
+  gap·slippage buffer만큼 먼저 손절되어야 하며 futures 보호 trigger는 mark price를 사용한다.
 - **SR-012**: v1은 봇 전용 subaccount와 sole-writer 정책을 사용해야 한다. 외부·고아 주문이나
   포지션은 자동 취소하지 않고 `EXTERNAL/ORPHANED`로 표시해 신규 위험을 차단하고 사용자 확인을
-  요구해야 한다.
+  요구해야 한다. 현물은 base asset별 활성 intent 소유자를 하나만 허용하며 account-wide 예약으로
+  열린 주문, triggered child와 체결 수량을 모두 포함한다. intent 소유 수량은 `base fills - base
+  denominated fees + base rebates - exits`이며 quote·third-token fee는 비용으로만 기록한다. 모든 종료는
+  이 ledger와 권위 attributable free+locked balance 중 작은 값을 넘을 수 없다.
 - **SR-013**: 주문 확인만으로 하드 위험 한도를 우회할 수 없다. 확인 시 계좌·심볼별 노출을
-  예약하고 제출 직전에 실제 거래소 상태와 하드 한도를 다시 검사해야 한다.
+  예약하고 제출 직전에 실제 거래소 상태와 하드 한도를 다시 검사해야 한다. `MANUAL_V1`은 intent당
+  planned loss <= equity 0.5%, aggregate open risk <=2%, spot budget <=10%, futures margin budget <=5%,
+  futures notional <=20%, leverage <=5, 동시 manual intent <=3으로 고정하고 daily loss 2%·drawdown 5%
+  trigger를 공유한다. 미리보기는 각 한도의 사용량과 잔여량을 표시한다.
+- **SR-014**: 연구 worker는 거래 runtime과 다른 OS·container·DB 역할, network와 volume을
+  사용해야 한다. live secret mount·environment, 거래 endpoint egress, Docker socket, 운영 outbox와
+  promotion write 권한을 금지하고 digest-pinned image와 서명된 read-only 전략 artifact만 사용해야 한다.
+- **SR-015**: 제한된 실거래의 노출 증가 경로는 부분체결 순간부터 DB 장애 중에도 유지되는 venue-atomic
+  attached 또는 position-bound 보호를 Gate contract test로 증명해야 한다. 반대 노출을 만들지 않는
+  atomic 보호가 검증되지 않은 spot·perpetual 경로는 testnet-only로 유지하고 실거래 승격할 수 없다.
 
 ### 검증과 승격 요구사항
 
 - **VR-001**: BTC와 ETH 현물은 최근 7년을 기본 평가 기간으로 사용해야 한다.
 - **VR-002**: 선물은 실제 계약 상장 이후의 최대 가용 기간만 사용하고 존재하지 않은 기간을
   합성해서는 안 된다.
-- **VR-003**: 모든 전략 평가는 수수료, 슬리피지, 펀딩비, 부분체결과 주문 지연의 보수적 가정을
-  포함해야 한다.
-- **VR-004**: 시간 순서를 지킨 워크포워드 구간과 최종 완전 미사용 검증 구간
-  (untouched final holdout)을 분리해야 한다. 전략·파라미터·RiskPolicy는 이 구간을 열기 전에
-  동결하며 결과를 본 뒤 변경하면 해당 구간을 다시 승격 판정에 사용해서는 안 된다.
+- **VR-003**: 모든 전략 평가는 point-in-time Gate 수수료·risk tier·contract metadata와 버전
+  `COST_STRESS_V1`을 사용해야 한다. 모든 배율은 base 대비 한 번만 적용한다. 시나리오 벡터는
+  `(fee, slippage, funding_debit, funding_credit, signal_delay_bar, new_order_delay_bar,
+  cancel_delay_bar, fill_depth_cap, stop_gap)` 순서로 A=`(1.5,1.5,1,1,0,0,0,base,1)`,
+  B=`(1,1,1.5,0,0,0,0,base,1)`, C=`(1,1,1,1,1,1,2,50%,1)`,
+  combined D=`(1.5,1.5,1.5,0,1,1,2,50%,1.5)`다. C·D maker는 한 tick trade-through와
+  같은 bar 불리한 손절 우선을 적용한다. 검증된 historical L2가 없으면 `OHLCV_FALLBACK_V1`을
+  사용한다. 신호로 생성된 주문은 다음 bar부터만 체결 가능하며, bar당 base 체결 상한은 point-in-time
+  multiplier로 환산한 base volume의 1%다. maker 매수는 low가 limit보다 한 tick 이상 낮고 maker
+  매도는 high가 limit보다 한 tick 이상 높을 때만 체결한다. spread proxy는
+  `max(one_tick, 0.10*(high-low))`이며 C·D의 50% cap은 이 base 상한에 한 번 적용한다. 거래량·tick·
+  multiplier를 검증할 수 없으면 평가는 실패하고, source·timeframe·모델 버전과 입력 해시를 보존한다.
+- **VR-004**: `RESEARCH_PROTOCOL_V1`은 최종 365일을 최종 완전 미사용 검증 구간으로 고정하고,
+  그 앞 구간에서 최소 730일 expanding train, 90일 OOS, 90일 step으로 최소 8개 walk-forward fold를
+  만든다. 선택 규칙은 각 OOS 전에 동결하고 lookback·최대 보유 기간만큼 purge·embargo한다.
+  전략·파라미터·RiskPolicy는 holdout을 열기 전에 동결하며 결과를 본 뒤 변경하면 해당 구간을 다시
+  승격 판정에 사용해서는 안 된다. holdout 거래 30회 미만은 승격 실패다.
 - **VR-005**: 전략 점수는 버전 `SCORE_V1`의 100점 공식을 사용해야 한다. 수익성 25점,
   위험 25점, 안정성 20점, 비용 내성 15점, 실행 현실성 10점, 단순성 5점으로 구성하고 아래
   정규화 공식을 적용해 소수 둘째 자리로 반올림해야 한다. RiskPolicy 버전은 점수 입력의 일부다.
 
 ```text
-clamp(x) = min(1, max(0, x))
-profitability = 12.5*clamp(CAGR/0.50) + 12.5*clamp((ProfitFactor-1.0)/1.0)
-risk = 12.5*clamp(1-MDD/0.20) + 12.5*clamp(Calmar/3.0)
-stability = 10*positive_walk_forward_ratio + 10*clamp(1-largest_positive_segment_share)
-cost_resilience = 15*clamp(stressed_net_return/base_net_return)
-execution_realism = 5*clamp(completed_trades/100) + 5*clamp(1-unfillable_order_ratio)
-simplicity = 5*clamp(1-free_parameter_count/10)
+clamp01(x) = min(1, max(0, x))
+clamp_range(x, lo, hi) = min(hi, max(lo, x))
+profitability = 12.5*clamp01(CAGR/0.50) + 12.5*clamp01((ProfitFactor-1.0)/1.0)
+risk = 12.5*clamp01(1-MDD/0.20) + 12.5*clamp01(Calmar/3.0)
+stability = 10*positive_walk_forward_ratio + 10*clamp01(1-largest_positive_segment_share)
+cost_resilience = 15*clamp01(stressed_net_return/base_net_return)
+execution_realism = 5*clamp01(completed_trades/100) + 5*clamp01(1-unfillable_order_ratio)
+simplicity = 5*clamp01(1-free_parameter_count/10)
 SCORE_V1 = round(sum(all_components), 2)
 ```
 
@@ -254,9 +324,10 @@ SCORE_V1 = round(sum(all_components), 2)
 - `positive_walk_forward_ratio`는 최종 검증 구간을 제외한 OOS 구간 중 순수익이 0보다 큰 구간 비율이다.
   `largest_positive_segment_share`는 동일 시작 자본 기준 양의 OOS 구간 순이익 합계에서 가장 큰
   양의 구간 순이익이 차지하는 비율이며 양의 구간이 없으면 1이다.
-- `base_net_return`은 점수 모집단의 기하 누적 순수익이다. `stressed_net_return`은 같은 manifest와
-  후보를 다시 실행하되 수수료율과 슬리피지 값만 각각 1.5배로 하고 펀딩비 등 다른 입력을 그대로 둔
-  기하 누적 순수익이다. `SCORE_V1`은 이 비율을 포함한 단 하나의 동결 점수이며 별도 스트레스 점수는 없다.
+- `base_net_return`은 점수 모집단의 기하 누적 순수익이다. `stressed_net_return`은 동일 후보의
+  `COST_STRESS_V1` 시나리오 중 가장 낮은 기하 누적 순수익이다. `base_net_return <= 0` 또는 어느
+  필수 stress return이든 0 이하이면 비용 내성 구성요소는 0점이다. `SCORE_V1`은 이 worst-case
+  비율을 포함한 단 하나의 동결 점수이며 별도 스트레스 점수는 없다.
 - `completed_trades`는 intent 소유 노출이 0에서 시작해 다시 0이 된 round trip 수다. 다중 진입·목표와
   부분체결도 한 intent면 한 거래다. `unfillable_order_ratio`는 결정론적 유효 기간 안에 체결량 0으로
   종료된 주문 구간 수를 제출 주문 구간 수로 나눈 값이며 제출이 없으면 1이다.
@@ -265,33 +336,67 @@ SCORE_V1 = round(sum(all_components), 2)
 - 계산은 최소 28자리 Decimal 정밀도로 중간 반올림 없이 수행하고 최종 합계만 decimal
   `ROUND_HALF_EVEN`으로 소수 둘째 자리까지 반올림한다. 계산 불가능한 구성요소는 0점이며,
   계산 불가능한 하드 게이트 지표는 승격 실패다.
-- multiple-testing은 모든 trial 수를 포함한 논문 방식의 버전 고정 `DSR_V1`과 `PBO_CSCV_V1`을
-  사용한다. PBO는 시간순 OOS trial 행렬을 10개 연속 구간으로 나누되 크기는 최대 1만 차이 나고
-  앞 구간부터 나머지 행을 하나씩 배정한 뒤 가능한 5/5 조합 252개를 평가한다. 알고리즘 버전과
-  입력 행렬 해시는 scorecard에 보존한다.
-- `ROLLING_SCORE_V1`은 승격에 사용하지 않는 강등 전용 지표다. 평가 시각 기준 최근 30일과 최근
-  완료 거래 30회를 모두 포함하도록 더 이른 시작점을 택하고 5개 동일 UTC 기간으로 나눠 같은 공식을
-  적용한다. 실제 체결을 base로, 수수료·슬리피지 1.5배 재생을 stressed로 사용하며 동결된
-  RiskPolicy와 `free_parameter_count`를 유지한다.
+- `DSR_V1`은 일별 비연율 Sharpe `SR`, 표본 수 `T`, bias-corrected Fisher-Pearson sample skewness,
+  unbiased Pearson non-excess kurtosis, trial Sharpe sample 분산과 정렬된 일별 수익률 Pearson
+  correlation eigenvalue의 아래 유효 trial 수를 사용한다. 후보 `SR`, moments, trial Sharpe와
+  correlation은 모두 holdout을 제외한 사전 등록 OOS 일별 행렬에서만 계산한다. `Phi`는 표준정규 CDF이고 결과는
+  `[0,1]` 확률이다. 분모가 0 이하이거나 값이 유한하지 않으면 승격 실패다.
 
-- **VR-006**: 실거래 후보는 비용 반영 후 최종 완전 미사용 검증 구간 순수익이 양수이고,
-  워크포워드 구간의 70% 이상이 양수이며, 이익계수 1.20 이상, Sharpe 1.0 이상, 최대 낙폭
-  20% 이하, Deflated Sharpe Ratio 0 초과, backtest-overfitting 확률 20% 이하,
-  강제청산과 자동 디레버리징(ADL) 0회를 만족해야 한다.
-- **VR-007**: 테스트넷은 최소 30일과 완료 거래 30회 중 더 늦은 시점까지 수행해야 한다.
+```text
+N_eff = clamp_range((sum(eigenvalues))^2 / sum(eigenvalues^2), 1, N)
+SR0 = sqrt(var(SR_trials)) * ((1-gamma)*Phi^-1(1-1/N_eff)
+      + gamma*Phi^-1(1-1/(N_eff*e)))
+DSR_V1 = Phi((SR-SR0)*sqrt(T-1)
+         / sqrt(1-skew*SR+((kurtosis-1)/4)*SR^2))
+```
+
+  `gamma`는 Euler-Mascheroni 상수이며 `N_eff <= 1`이면 `SR0=0`으로 정의한다.
+  `PBO_CSCV_V1` 행은 동일 UTC 일자의 비용 반영 OOS 수익률,
+  열은 동일 protocol family의 모든 trial이며 무포지션 날은 0, 데이터 누락은 전체 gate 실패다.
+  최소 10개 trial과 10개 partition별 20개 행이 필요하다. `T`행은 시간순 연속 10구간으로 나누고
+  각 크기는 `floor(T/10)`, 앞의 `T mod 10`개 구간에 한 행씩 더 배정한다. 각 split의 IS·OOS 행은
+  각각 시간순 연결해 같은 비연율 Sharpe를 계산한다. IS Sharpe 최고 열을 선택하고 동률은 가장
+  낮은 trial ID로 결정한다. 그 열의 OOS Sharpe는 오름차순 average rank `r`, `omega=r/(N+1)`,
+  `lambda=log(omega/(1-omega))`로 계산하며 252개 5/5 조합 중 `lambda<=0` 비율이 PBO다.
+
+- `ROLLING_SCORE_V1`은 승격에 사용하지 않는 강등 전용 지표다. 매일 00:05 UTC에 평가하며
+  mark-to-market 미실현 손익을 포함한다. 평가 시각 기준 최근 30일과 최근
+  완료 거래 30회를 모두 포함하도록 더 이른 시작점을 택하고 5개 동일 UTC 기간으로 나눠 같은 공식을
+  적용한다. 30회 미만이면 가용 전체를 사용하고 계산 불가능한 구성요소는 0점으로 둔다. live 시작
+  90일 안에 30회를 채우지 못하면 증거 부족으로 테스트넷에 강등한다. 실제 체결을 base로,
+  `COST_STRESS_V1` worst-case 재생을 stressed로 사용하며 동결 RiskPolicy를 유지한다.
+
+- **VR-006**: 실거래 후보는 워크포워드 구간의 70% 이상이 양수이고 `DSR_V1 >= 0.95`,
+  `PBO_CSCV_V1 <= 0.20`이어야 한다. 별도로 최종 holdout 365일·완료 거래 30회에서 base와 모든
+  `COST_STRESS_V1` 순수익 >0, Profit Factor >=1.20, Sharpe >=1.00, MDD <=20%, 강제청산·ADL
+  0회를 각각 만족해야 하며 집계 OOS 결과로 holdout 실패를 상쇄할 수 없다.
+- **VR-007**: 테스트넷은 최소 30일과 완료 거래 30회 중 더 늦은 시점까지 수행해야 한다. 증거는
+  실행 build hash, Gate adapter·API contract version, DB schema, RiskPolicy, 환경과 hashed
+  account/subaccount identity의 불변 tuple에 귀속하며 하나라도 변경되면 먼저 `live_epoch`을 증가시켜
+  실거래를 다시 잠근다. 모든 intent와 outbox는 `execution_attestation_id, live_epoch,
+  risk_policy_epoch`을 보존하고 dispatcher는 노출 증가 전송 직전에 current epoch와 모두 비교한다.
 - **VR-008**: 테스트넷 기간에는 순성과가 양수이고 중복 주문, 미해결 상태 불일치, 비밀 유출,
   강제청산과 자동 디레버리징(ADL)이 0건이어야 한다.
-- **VR-009**: 1.5배 비용 입력을 포함한 단일 동결 `SCORE_V1`이 70점 이상이고
-  `stressed_net_return`이 0보다 커야 테스트넷 후보가 된다.
+- **VR-009**: worst-case 비용 입력을 포함한 단일 동결 `SCORE_V1`이 70점 이상이고 모든
+  `COST_STRESS_V1` 순수익이 0보다 커야 테스트넷 후보가 된다.
 - **VR-010**: 실거래 첫 승격은 사용자가 지정한 제한된 노출로 시작하며 한도 증가는 별도 승격으로 본다.
 - **VR-011**: 제한된 자동 실거래 후보는 테스트넷 진입 전에 동결한 동일 `SCORE_V1`이 80점 이상이어야
   한다. 테스트넷 성과로 이 점수를 다시 계산하지 않는다. 실거래 중 SR-005 사건은
   즉시 중지하며, 최근 30일과 완료 거래 30회 중 더 늦은 관찰창에서 순성과가 0 이하이면서
-  이익계수가 1.0 미만이거나 `ROLLING_SCORE_V1`이 70점 미만이면 테스트넷 단계로 자동 강등해야 한다.
+  이익계수가 1.0 미만이거나 `ROLLING_SCORE_V1`이 70점 미만이면 테스트넷 단계로 자동 강등하고,
+  90일 내 30회 미달도 증거 부족으로 강등해야 한다.
 - **VR-012**: 수동 실거래는 전략 수익성 게이트와 분리된 실행 안전 게이트를 사용해야 한다.
-  현물 매수·매도, 선물 LONG·SHORT, 부분체결, cancel/fill 경합, 손절 전량 종료, 재연결, 재시작과
+  VR-007의 최소 30일과 완료 수동 intent 30건 중 더 늦은 시점까지 현물 매수·매도, 선물 LONG·SHORT,
+  부분체결, cancel/fill 경합, 손절 전량 종료, 재연결, 재시작과
   Kill Switch를 포함한 테스트넷 수동 주문 의도 30건을 완료하고, 중복 주문·미해결 불일치·비밀
-  노출·강제청산·자동 디레버리징(ADL)이 0건이며 사용자가 별도로 승인한 경우에만 활성화할 수 있다.
+  노출·강제청산·자동 디레버리징(ADL)이 0건이어야 한다. VR-007의 실행 artifact·계정 tuple과
+  사용자의 별도 승인을 함께 보유한 경우에만 활성화할 수 있다.
+- **VR-013**: 결과를 보기 전에 전략 family, 탐색 공간, 선택 규칙과 예상 trial을 등록해야 한다.
+  실행·실패·중단·수동 열람한 모든 variant와 attempt는 append-only registry에 기록한다. 실행 전
+  constraint 거부는 performance matrix에서 제외하되 사유를 보존한다. 결과가 한 번이라도 생성·열람된
+  trial의 infrastructure 실패·중단은 같은 immutable trial ID/attempt를 완결 재실행해야 하며 미완료가
+  하나라도 있으면 승격을 차단한다. 정상 완료 무거래 trial은 all-zero 열로 포함한다. registry
+  sequence·code/data hash와 전체 PBO matrix hash가 일치하지 않으면 승격을 실패시켜야 한다.
 
 ### 장애 복구와 감사 요구사항
 
@@ -301,20 +406,44 @@ SCORE_V1 = round(sum(all_components), 2)
   재구성하고, 완료 전에는 신규 위험 노출을 차단해야 한다.
 - **RR-003**: 부분체결, cancel/fill 경합과 late fill은 현재 protection generation에 반영하고
   exit attempt sequence만 증가시켜야 하며, intent 전체에서 한 번에 한 fenced close만 열어야 한다.
+  lease takeover 뒤 오래된 worker가 재개되어도 dispatcher가 전송을 거부해야 한다. 새 dispatcher는
+  이전 `UNKNOWN_IN_FLIGHT`의 서명 expiry 경과와 endpoint별 parent/child 재조정을 확인하기 전에는
+  claim할 수 없고, ordinary 주문은 venue client-ID idempotency contract를 통과해야 한다.
 - **RR-004**: 외부·고아 주문과 포지션은 자동 취소·귀속하지 않고 신규 위험을 차단한 채 사용자
   결정을 기다려야 한다.
 - **RR-005**: 손절이 0 잔량에 도달하지 못하면 latched critical 상태, 보호 owner와 재조정·종료
   재시도를 거래소가 복구되거나 사용자가 사건을 종결할 때까지 유지해야 한다.
 - **RR-006**: 거래소 스냅샷과 체결 기록을 계좌 상태의 권위 원본으로 사용하고, 내부 상태가 이를
   덮어써서는 안 된다.
+- **RR-007**: 거래 상태 변경과 `outbox_message` insert는 한 PostgreSQL transaction에서 commit해야
+  한다. outbox는 고유 idempotency key, claim lease·fencing token, exponential backoff, ack와 poison
+  상태를 가지며 in-memory queue는 wake-up hint일 뿐이다. dispatcher는 미ack 항목을 항상 polling한다.
+- **RR-008**: DB commit 전에는 외부 주문을 보내지 않는다. commit·send·ack 결과가 불명확하거나
+  DB outage, disk-full, corruption, stale replica가 감지되면 신규 위험을 중지하고 primary DB 복구 뒤
+  FR-030 client ID로 거래소를 재조정한다. replica나 메모리 상태는 제출 권위가 될 수 없다.
+- **RR-009**: Telegram long-poll 또는 critical 전송 성공 heartbeat가 60초 동안 없으면 자동으로
+  `PAUSE_NEW_EXPOSURE`를 고정하고 보호 종료·재조정은 유지한다. 알림은 outbox에 보존해 복구 후
+  순서대로 재전송한다. replay와 거래소 재조정이 끝난 뒤 monotonic `incident_epoch`을 발급하고
+  audit head·event watermark에 결속된 새 일회용 TOTP 확인만 재개를 허용한다. challenge 발급 전
+  생성된 `/resume` 명령·callback은 모두 거부한다.
+- **RR-010**: 운영 DB는 암호화 daily base backup과 continuous WAL로 RPO 5분·RTO 60분을 충족하고
+  PITR 자료를 35일 보존한다. 7년 월간 audit archive는 TTL payload를 포함하지 않는다. restore는
+  독립 WORM anchor·tombstone catalog와 대조해 tombstone을 먼저 적용한다. anchor mismatch는 영구
+  `AUDIT_GAP` latch를 만들며 실거래 잠금, 감사 검증과 권위 거래소 재조정 뒤에도 사용자 사건 종결
+  없이는 재개하지 않는다.
 - **AR-001**: 감사 이벤트는 append-only이고 순서·내용 무결성을 검증할 수 있어야 한다. 이벤트에는
-  불변 해시와 참조만 두며 TTL 대상 payload를 이벤트 행 안에 저장해서는 안 된다.
+  불변 해시와 참조만 두며 TTL 대상 payload를 이벤트 행 안에 저장해서는 안 된다. live 외부 상태
+  변경과 TTL 삭제 전에 최신 chain head와 tombstone catalog를 off-host WORM 저장소에 동기 확정해
+  해당 사건의 zero-loss anchor로 사용해야 한다.
 - **AR-002**: 감사 기록은 별도 TTL 저장소의 마스킹 canonical text 참조와 원문 해시, 파싱, 검증, 확인, RiskPolicy,
   전략·데이터·점수 버전, 주문, 체결, 재조정, 승격과 사건을 인과관계로 연결해야 한다.
 - **AR-003**: 마스킹 전 Telegram 원문과 비밀값은 감사 저장소에 기록해서는 안 된다.
 - **AR-004**: 주문·체결·잔고·위험·승격 감사 기록은 7년 보존해야 한다. 별도 TTL 저장소의 마스킹
   canonical text payload는 1년 뒤 삭제하고, 감사 이벤트는 수정하지 않은 채 삭제 사건과 tombstone을
-  append해야 한다. 원문 해시·구조화 결정·거래 증거는 7년 동안 유지해야 한다.
+  append해야 한다. 첫 1년은 canonical text부터 full-input replay가 가능해야 하고, 이후에는 원문
+  해시·구조화 결정·수치 provenance·거래 증거의 integrity/causal replay만 7년 동안 보장한다.
+  Dataset Snapshot, 전략 artifact·실행 image digest, RiskPolicy·cost model, evaluation manifest,
+  trial registry·PBO matrix, scorecard와 schema version은 content-addressed 형태로 7년 보존한다.
 - **AR-005**: 사용자는 기간별 감사 내역과 무결성 검증 결과를 내보내고 Telegram에서 요약을
   확인할 수 있어야 한다.
 - **AR-006**: 감사 데이터 조회·내보내기·보존 정책 변경 자체도 감사 이벤트로 기록해야 한다.
@@ -339,6 +468,11 @@ SCORE_V1 = round(sum(all_components), 2)
 - **Promotion Decision**: 백테스트·테스트넷·실거래 단계, 증거와 사용자 승인.
 - **Audit Event**: 원문 해시, TTL payload의 불변 참조와 체결·설정 변경까지의 append-only 시간순 사건.
   TTL payload 삭제 뒤에도 이벤트는 tombstone과 삭제 사건으로 무결성을 유지한다.
+- **Outbox Message**: 도메인 transaction과 함께 생성되는 외부 부작용 명령, idempotency key,
+  claim fencing, retry, ack와 poison 상태.
+- **Trial Registry**: 사전 등록 search protocol과 모든 실행·실패·중단·열람 variant의 append-only 기록.
+- **Execution Attestation**: build, adapter/API, schema, RiskPolicy, environment와 hashed subaccount tuple.
+- **Step-up Challenge**: 작업별 TOTP challenge, consumed time-step, 실패 횟수와 잠금 상태.
 
 ### 측정 가능한 성공 기준
 
@@ -355,12 +489,18 @@ SCORE_V1 = round(sum(all_components), 2)
   지연 상태로 표시된다.
 - **SC-007**: 모든 백테스트 결과는 동일 데이터·전략·비용 입력으로 반복 실행했을 때 동일한
   거래 목록과 판정을 생성한다.
-- **SC-008**: 자동 실거래 전략은 VR-006부터 VR-011까지, 수동 실거래 엔진은 VR-012의 증거와
-  사용자 승인 기록을 100% 보유한다.
+- **SC-008**: 자동 실거래 전략은 VR-006부터 VR-011과 VR-013, 수동 실거래 엔진은 VR-007과
+  VR-012의 증거 및 사용자 승인 기록을 100% 보유한다.
 - **SC-009**: 손절 테스트의 100%에서 거래소가 응답 가능한 경우 미체결 진입·목표 주문이
   정리되고 의도 소유 잔여 노출이 0이 된다. 거래소가 응답하지 않으면 latched critical 상태를
   유지하고 재조정·손절 재시도를 계속하며 잔량을 매번 보고한다.
 - **SC-010**: 어떤 리포트·오류·감사 이벤트에도 API 비밀키 또는 Telegram 봇 토큰이 나타나지 않는다.
+- **SC-011**: forged update, edited·channel update, callback replay, stale·replayed TOTP와 brute-force
+  보안 테스트에서 승인된 상태 변경은 0건이어야 한다.
+- **SC-012**: commit·send·ack 각 경계, DB partition과 stale-owner 재개를 포함한 10,000개 replay에서
+  중복 주문, 초과 현물 매도와 복수 fenced close는 0건이어야 한다.
+- **SC-013**: 복구 훈련은 측정 RPO 5분 이하·RTO 60분 이하, TTL payload 비복원, 감사 무결성 통과,
+  실거래 잠금과 거래소 재조정 완료를 모두 증명해야 한다.
 
 ### 가정과 범위 제외
 
@@ -422,28 +562,47 @@ opportunity capture. No profitability guarantee is permitted.
 
 #### Functional Requirements
 
-- **FR-001**: The service MUST authorize exactly one numeric Telegram user ID in one private chat.
+- **FR-001**: Webhooks are prohibited; the service MUST use outbound-only `getUpdates` long polling,
+  authorize exactly one numeric Telegram user ID in one private chat, persistently deduplicate update IDs
+  and callback nonces, and reject edited, channel, and business updates as trading commands.
 - **FR-002**: The service MUST segment raw text into USDT, KRW, and explanatory blocks.
 - **FR-003**: KRW blocks MUST have zero influence on every order field and calculation.
 - **FR-004**: The service MUST extract symbol, side, market candidates, leverage, entries, targets,
   stop loss, and current-price conditions with source provenance.
 - **FR-005**: Ambiguous or anomalous fields MUST be returned as correctable errors, never guessed and executed.
+  `PRICE_OUTLIER_V1` requires increasing LONG and decreasing SHORT targets. For adjacent targets
+  `p_i,p_(i+1)`, define `g_i=abs(p_(i+1)-p_i)/min(p_i,p_(i+1))`. Reject the full intent when `g_i>0.50`,
+  or when at least two other gaps exist and `g_i>5*median(other_gaps)`; non-positive prices also reject.
+  ASTR final `0.32` rejection and VVV target acceptance are frozen golden tests.
 - **FR-006**: A manual intent MUST select exactly one of spot or perpetual.
 - **FR-007**: SHORT MUST be perpetual-only; spot MUST remain long-only.
-- **FR-008**: A leverage range MUST resolve to its lower bound and appear in the preview.
+- **FR-008**: Only a positive ascending leverage range MAY resolve to its lower bound. The value MUST be
+  within Gate `leverage_min`, contract/risk-tier maximum, and RiskPolicy maximum or be rejected without
+  clamping. Isolated mode and effective leverage MUST be read back after configuration.
 - **FR-009**: The user MUST enter a total USDT budget for every manual signal.
 - **FR-010**: The preview MUST show entry amounts, target quantities, stop loss, estimated costs,
-  perpetual margin/notional exposure, and worst planned loss.
+  perpetual margin/notional exposure, and worst planned loss. Every preview/confirmation MUST prominently
+  bind `LIVE/TESTNET`, `MANUAL/AUTOMATED`, `SPOT/PERPETUAL`, masked subaccount, live-lock state, and
+  RiskPolicy utilization/remaining limits into its nonce.
 - **FR-011**: Confirmation MUST be single-use and expire after 60 seconds or material state change.
-- **FR-012**: Adverse price movement beyond 0.5% after preview MUST require a refreshed preview.
-- **FR-013**: “Quoted price or current price” MUST NOT permit adverse chasing beyond the quoted price.
+- **FR-012**: From preview creation until immediately before external send, regardless of confirmation,
+  refresh when LONG/spot has `current_best_ask/preview_best_ask-1 >0.005` or SHORT has
+  `1-current_best_bid/preview_best_bid >0.005`. Quotes MUST be <=2 seconds old; market-metadata or risk-state
+  change also expires the preview.
+- **FR-013**: For “quoted or current price” with a <=2-second quote, LONG effective limit is
+  `min(quoted,best_ask)` and SHORT is `max(quoted,best_bid)`. LONG MUST retain
+  `entry1 > entry2 > ... > stop`, with reversed ordering for SHORT. Crossing a later entry, stop, or target,
+  or breaking order, rejects the whole intent for new input/preview rather than merging or immediate execution.
 - **FR-014**: Missing target allocation MUST resolve to equal allocation over actually filled quantity.
 - **FR-015**: Stop loss MUST latch the intent in EXITING, cancel and reconcile entries/targets and
   concurrent fills, and recompute intent-owned remaining quantity. Each residual close MUST use a
   unique `(intent, protection generation, exit attempt sequence)` identity with at most one fenced
   close open at once; late fills MUST receive the next sequence until zero or latched critical state.
 - **FR-016**: The user MUST be able to buy, sell, enter SHORT, take profit, stop loss, cancel,
-  exit remaining exposure, and trigger emergency stop.
+  exit remaining exposure, and trigger emergency stop. `/cancel`, `/exit`, `/resume`, live unlock, and risk
+  change require a single-use preview bound to target, quantity, environment, impact, authoritative snapshot,
+  and incident epoch. `/stop` pauses new exposure immediately without confirmation; emergency flatten requires
+  a separate operation-bound TOTP confirmation.
 - **FR-017**: Telegram MUST expose orders, fills, balances, positions, costs, funding, PnL, risk, and health.
 - **FR-018**: Every submission MUST originate from a persisted order intent with a unique correlation ID.
 - **FR-019**: Unknown outcomes MUST be reconciled against the venue before any resubmission.
@@ -458,8 +617,26 @@ opportunity capture. No profitability guarantee is permitted.
   and version-aware deduplication; order ID alone MUST NOT discard legitimate later updates.
 - **FR-026**: Exactly one fenced owner MAY submit a protective stop. The venue stop is primary;
   local recovery MAY submit only after reconciliation proves protection missing and acquires the lease.
+  One durable dispatcher MUST recheck DB fencing, commit `UNKNOWN_IN_FLIGHT` before the external call,
+  and bind a fixed request expiry into its signature. Takeover/replacement is prohibited until expiry and
+  terminal reconciliation of endpoint-specific open/finished parent, child-order, and fill state.
 - **FR-027**: Allowed venues are USDT-quoted spot and USDT-settled perpetual only; USDC, inverse,
   and dated futures MUST be rejected even when the base ticker matches.
+- **FR-028**: A Gate perpetual MUST be the exact contract from `/futures/usdt/contracts` with
+  `type=direct`, `status=trading`, and `in_delisting=false`. `contract_type` MUST NOT identify a
+  perpetual and every `/delivery` market MUST be excluded.
+- **FR-029**: Fresh spot/futures metadata MUST drive deterministic quantization. Absolute quantity rounds
+  toward zero and MUST satisfy min/max size, `quanto_multiplier`, `enable_decimal`, and tick constraints.
+  Buy entry rounds down and sell entry rounds up to prevent chasing; LONG/spot stop triggers round up and
+  SHORT stop triggers round down toward earlier protection. All-in budget excess or dust MUST be rejected.
+- **FR-030**: Ordinary Gate client ID MUST be `t-h1` plus the first 26 unpadded lowercase Base32 SHA-256
+  characters of `LOGICAL_SUBMISSION_V1`, within the 28 bytes after `t-`. The tuple is RFC 8785 canonical
+  JSON UTF-8 with ordered fields `schema_version, environment, hashed_subaccount, intent_id, leg_type,
+  leg_index, protection_generation, exit_attempt_sequence, action, side, quantized_price,
+  quantized_quantity` and explicit nulls; retry number is excluded. Persist a collision-checked full mapping
+  and reuse only for identical submission. Price-trigger parent uses returned `id/id_string` and child uses
+  `trade_id`; do not assume `initial.text` lookup. If creation times out before parent ID, scan open/finished
+  parents by canonical request fingerprint and send window, and prohibit replacement while ambiguous.
 
 #### Safety and Risk Requirements
 
@@ -469,42 +646,76 @@ opportunity capture. No profitability guarantee is permitted.
 - **SR-004**: Trading credentials MUST NOT have withdrawal or wallet permission and MUST use an IP allowlist.
 - **SR-005**: New risk MUST halt at daily loss >=2%, live drawdown >=5%, active-state data age >10s,
   clock skew >5s, unknown order/account mismatch >30s, suspected duplicate or secret exposure,
-  stop-loss failure, forced liquidation, or auto-deleveraging.
+  stop-loss failure, forced liquidation, or auto-deleveraging. At 00:00 UTC freeze account-wide bot
+  subaccount mark-to-market equity `E0`; compute
+  `daily_loss=max(0,-(E_now-E0-net_external_cashflow)/E0)`. Drawdown uses cash-flow-adjusted live HWM.
+  Realized/unrealized PnL, fees, and funding are included and `>=` triggers the boundary.
 - **SR-006**: Kill Switch MUST block new exposure, cancel and reconcile bot-owned pending exposure-increasing
   orders, and preserve valid protective exits and account reconciliation. Emergency flatten is allowed
   only for stop failure, unexpected reverse exposure, account compromise, or explicit user command;
   the switch MUST remain latched until cause and authoritative account state are verified.
 - **SR-007**: Perpetual reductions and stop losses MUST NOT create reverse exposure.
-- **SR-008**: Live unlock and risk-limit increases MUST require renewed user authentication and confirmation.
+- **SR-008**: Live unlock and risk-limit increases MUST require vault-backed TOTP independent of the
+  Telegram session. A 30-second challenge is one-operation-only and a consumed time-step cannot replay.
+  Five failures in ten minutes lock step-up for 15 minutes and pause new exposure; recovery/rebinding relocks live.
+  Host-local actions are limited to initial/rebound TOTP provisioning, key rotation, and stricter relock;
+  local order submission or flatten is prohibited.
 - **SR-009**: All quantity, price, fee, and PnL calculations MUST preserve venue precision.
 - **SR-010**: Forced liquidation and auto-deleveraging MUST be reported as critical incidents distinct
   from planned stop loss and MUST stop and demote the strategy.
 - **SR-011**: Perpetual v1 MUST enforce isolated margin, auto-add-margin off, and one active owner per
   contract. Preview MUST show maintenance margin, liquidation distance, gap-stressed loss, and state
-  that planned loss is not guaranteed.
+  that planned loss is not guaranteed. The stop MUST precede the conservative current-tier liquidation
+  boundary by the configured gap/slippage buffer and futures protective triggers MUST use mark price.
 - **SR-012**: A dedicated bot subaccount and sole-writer policy are mandatory. External or orphaned
-  state MUST block new risk and require user review; it MUST NOT be auto-cancelled.
+  state MUST block new risk and require user review; it MUST NOT be auto-cancelled. Spot MUST have one
+  active intent owner per base asset with account-wide reservation of open, triggered-child, and filled sells.
+  Owned quantity is `base fills - base-denominated fees + base rebates - exits`; quote/third-token fee is cost
+  only. Exits MUST cap at the smaller of this ledger and authoritative attributable free-plus-locked balance.
 - **SR-013**: Order confirmation MUST NOT bypass hard risk limits. Exposure MUST be reserved at
-  confirmation and rechecked against authoritative venue state immediately before submission.
+  confirmation and rechecked against authoritative venue state immediately before submission. `MANUAL_V1`
+  fixes per-intent planned loss <=0.5% equity, aggregate open risk <=2%, spot budget <=10%, futures margin
+  budget <=5%, futures notional <=20%, leverage <=5, and <=3 concurrent manual intents, sharing daily-loss
+  2% and drawdown 5% triggers. Preview shows used and remaining limits.
+- **SR-014**: Research workers MUST use separate OS/container/DB identities, networks, and volumes.
+  Live secret mounts/environment, trading-endpoint egress, Docker socket, operational outbox access, and
+  promotion writes are prohibited; only digest-pinned images and signed read-only strategy artifacts are allowed.
+- **SR-015**: Every bounded-live exposure-increasing path MUST prove by Gate contract test that venue-atomic
+  attached or position-bound protection remains active from the first partial fill through DB outage. A spot or
+  perpetual path without verified non-reversing atomic protection MUST remain testnet-only.
 
 #### Validation and Promotion Requirements
 
 - **VR-001**: BTC and ETH spot evaluation MUST use the latest seven years.
 - **VR-002**: Perpetual evaluation MUST use only real history since contract listing and never synthesize history.
-- **VR-003**: Evaluation MUST include conservative fees, slippage, funding, partial fills, and latency.
-- **VR-004**: Chronological walk-forward segments and an untouched final holdout MUST be separated.
-  Strategy, parameters, and RiskPolicy MUST freeze before reveal; post-reveal changes consume the holdout.
+- **VR-003**: Evaluation MUST use point-in-time Gate fee, risk-tier, and contract metadata plus
+  `COST_STRESS_V1`. Multipliers apply once relative to base. Vectors ordered as `(fee, slippage,
+  funding_debit, funding_credit, signal_delay_bar, new_order_delay_bar, cancel_delay_bar,
+  fill_depth_cap, stop_gap)` are A=`(1.5,1.5,1,1,0,0,0,base,1)`, B=`(1,1,1.5,0,0,0,0,base,1)`,
+  C=`(1,1,1,1,1,1,2,50%,1)`, and combined D=`(1.5,1.5,1.5,0,1,1,2,50%,1.5)`.
+  C/D require one-tick maker trade-through and adverse stop-first same-bar ordering. When verified historical
+  L2 is unavailable, `OHLCV_FALLBACK_V1` makes signal-generated orders eligible no earlier than the next bar,
+  caps base fill per bar at 1% of base-equivalent volume converted with point-in-time multipliers, and fills a
+  maker buy/sell only when low/high trades through its limit by at least one tick. Spread proxy is
+  `max(one_tick, 0.10*(high-low))`; the C/D 50% cap applies once to this base cap. Unverifiable volume, tick, or
+  multiplier fails evaluation. Source, timeframe, model version, and input hashes MUST be retained.
+- **VR-004**: `RESEARCH_PROTOCOL_V1` fixes the final 365 days as untouched holdout and uses the prior
+  period for at least eight folds with 730-day minimum expanding train, 90-day OOS, and 90-day step.
+  Selection freezes before each OOS and boundaries purge/embargo the lookback and maximum holding period.
+  Strategy, parameters, and RiskPolicy freeze before holdout reveal; post-reveal changes consume it.
+  Fewer than 30 completed holdout trades fails promotion.
 - **VR-005**: Score formula `SCORE_V1` MUST be versioned, include RiskPolicy version, use the exact
   25/25/20/15/10/5 component formula defined in the Korean normative section, and round to two decimals.
 
 ```text
-clamp(x) = min(1, max(0, x))
-P = 12.5*clamp(CAGR/0.50) + 12.5*clamp((ProfitFactor-1.0)/1.0)
-R = 12.5*clamp(1-MDD/0.20) + 12.5*clamp(Calmar/3.0)
-S = 10*positive_walk_forward_ratio + 10*clamp(1-largest_positive_segment_share)
-C = 15*clamp(stressed_net_return/base_net_return)
-E = 5*clamp(completed_trades/100) + 5*clamp(1-unfillable_order_ratio)
-Y = 5*clamp(1-free_parameter_count/10)
+clamp01(x) = min(1, max(0, x))
+clamp_range(x, lo, hi) = min(hi, max(lo, x))
+P = 12.5*clamp01(CAGR/0.50) + 12.5*clamp01((ProfitFactor-1.0)/1.0)
+R = 12.5*clamp01(1-MDD/0.20) + 12.5*clamp01(Calmar/3.0)
+S = 10*positive_walk_forward_ratio + 10*clamp01(1-largest_positive_segment_share)
+C = 15*clamp01(stressed_net_return/base_net_return)
+E = 5*clamp01(completed_trades/100) + 5*clamp01(1-unfillable_order_ratio)
+Y = 5*clamp01(1-free_parameter_count/10)
 SCORE_V1 = round(P+R+S+C+E+Y, 2)
 ```
 
@@ -527,10 +738,10 @@ SCORE_V1 = round(P+R+S+C+E+Y, 2)
 - `positive_walk_forward_ratio` is the fraction of OOS segments, excluding final holdout, with net
   return above zero. `largest_positive_segment_share` is the largest positive OOS segment net profit
   divided by total positive OOS segment net profit using equal starting capital; it is 1 with no positive segment.
-- `base_net_return` is geometric net return over the scoring population. `stressed_net_return` reruns
-  the identical manifest and candidate with fee rates and slippage values each multiplied by 1.5 while
-  funding and every other input remain fixed. `SCORE_V1` is the one frozen score containing this ratio;
-  there is no separate stressed score.
+- `base_net_return` is geometric net return over the scoring population. `stressed_net_return` is the
+  lowest geometric return across required `COST_STRESS_V1` scenarios. If base or any required stress
+  return is <=0, cost resilience scores zero. `SCORE_V1` is the one frozen score containing this
+  worst-case ratio; no separate stressed score exists.
 - `completed_trades` counts intent-owned round trips from zero exposure back to zero; multiple entries,
   targets, and partial fills within one intent still count once. `unfillable_order_ratio` is submitted
   order legs ending with zero fill within deterministic lifetime divided by all submitted legs; it is 1
@@ -541,33 +752,67 @@ SCORE_V1 = round(P+R+S+C+E+Y, 2)
 - Intermediate computation uses Decimal precision of at least 28 digits without rounding. Only the final
   sum is quantized to two decimals with decimal `ROUND_HALF_EVEN`. An undefined component scores zero;
   an undefined hard-gate metric fails promotion.
-- Multiple-testing uses paper-defined, version-pinned `DSR_V1` over all recorded trials and
-  `PBO_CSCV_V1` over the chronological OOS trial matrix. Ten consecutive partitions differ in size by
-  at most one; earliest partitions receive remainder rows, then all 252 possible 5/5 combinations run.
-  Algorithm versions and the input-matrix hash are retained in the scorecard.
-- `ROLLING_SCORE_V1` is demotion-only and cannot promote a strategy. Its window starts at the earlier of
-  30 days before evaluation and the start needed to include the 30 most recent completed trades, then
-  splits into five equal UTC-duration segments. Observed fills are base, a 1.5x fee/slippage replay is
-  stressed, and frozen RiskPolicy plus `free_parameter_count` remain unchanged.
+- `DSR_V1` uses daily non-annualized Sharpe `SR`, sample count `T`, bias-corrected Fisher-Pearson sample
+  skewness, unbiased Pearson non-excess kurtosis, sample variance of trial Sharpes, and eigenvalues of
+  the aligned-daily-return Pearson correlation matrix. Candidate `SR`, moments, trial Sharpes, and
+  correlations use only the preregistered pre-holdout OOS daily matrix. `Phi` is the
+  standard-normal CDF and output is a `[0,1]` probability; a non-positive denominator or non-finite value fails.
 
-- **VR-006**: A research candidate MUST have positive untouched-final-holdout net return, >=70%
-  positive walk-forward segments, profit factor >=1.20, Sharpe >=1.00, max drawdown <=20%,
-  Deflated Sharpe Ratio >0, backtest-overfitting probability <=20%, and zero forced-liquidation or
-  auto-deleveraging events.
-- **VR-007**: Testnet validation MUST last at least 30 days and 30 completed trades, whichever is later.
+```text
+N_eff = clamp_range((sum(eigenvalues))^2 / sum(eigenvalues^2), 1, N)
+SR0 = sqrt(var(SR_trials)) * ((1-gamma)*Phi^-1(1-1/N_eff)
+      + gamma*Phi^-1(1-1/(N_eff*e)))
+DSR_V1 = Phi((SR-SR0)*sqrt(T-1)
+         / sqrt(1-skew*SR+((kurtosis-1)/4)*SR^2))
+```
+
+  `gamma` is Euler-Mascheroni; when `N_eff <=1`, `SR0=0`. `PBO_CSCV_V1` rows are same-UTC-date
+  cost-complete OOS returns and
+  columns are every trial in one protocol family; no-position days are zero and missing data fails.
+  At least 10 trials and 20 rows per each of 10 partitions are required. Split `T` chronological rows
+  into sizes `floor(T/10)` and give one remainder row to each earliest partition. For every split,
+  concatenate IS and OOS rows separately in time order and compute the same non-annualized Sharpe.
+  Highest IS Sharpe wins, with lowest trial ID breaking a tie. Its OOS Sharpe uses ascending average rank
+  `r`, `omega=r/(N+1)`, and
+  `lambda=log(omega/(1-omega))`; PBO is the fraction of 252 symmetric 5/5 combinations with `lambda<=0`.
+
+- `ROLLING_SCORE_V1` is demotion-only, evaluated daily at 00:05 UTC with mark-to-market open PnL.
+  Its window starts at the earlier of
+  30 days before evaluation and the start needed to include the 30 most recent completed trades, then
+  splits into five equal UTC-duration segments. Before 30 trades it uses all available evidence and
+  undefined components score zero; fewer than 30 trades after 90 live days demotes for insufficient
+  evidence. Observed fills are base, `COST_STRESS_V1` worst-case is stressed, and RiskPolicy remains frozen.
+
+- **VR-006**: A candidate MUST have >=70% positive walk-forward segments, `DSR_V1 >=0.95`, and
+  `PBO_CSCV_V1 <=0.20`. Independently, its 365-day/30-trade final holdout MUST have base and every
+  `COST_STRESS_V1` net return >0, profit factor >=1.20, Sharpe >=1.00, MDD <=20%, and zero liquidation
+  or ADL; aggregate OOS results MUST NOT offset holdout failure.
+- **VR-007**: Testnet MUST last at least 30 days and 30 completed trades, whichever is later. Evidence
+  MUST bind immutably to execution build hash, Gate adapter/API-contract version, DB schema, RiskPolicy,
+  environment, and hashed account/subaccount identity. Any change increments `live_epoch` before activation
+  and relocks live. Every intent/outbox stores `execution_attestation_id, live_epoch, risk_policy_epoch`;
+  dispatcher compares all three to current epochs immediately before exposure-increasing send.
 - **VR-008**: Testnet net result MUST be positive and have zero duplicates, unresolved reconciliation
   mismatches, secret exposures, forced liquidations, and auto-deleveraging events.
-- **VR-009**: The single frozen `SCORE_V1`, whose cost-resilience input uses the 1.5x fee/slippage run,
-  MUST be >=70 and `stressed_net_return` MUST be >0 before testnet.
+- **VR-009**: The single frozen `SCORE_V1` using worst-case cost resilience MUST be >=70 and every
+  `COST_STRESS_V1` net return MUST be >0 before testnet.
 - **VR-010**: First live promotion MUST use a user-defined bounded exposure; increases are new promotions.
 - **VR-011**: Bounded automated live requires the same pre-testnet frozen `SCORE_V1` to be >=80;
   testnet results MUST NOT recompute it. Any SR-005 event halts immediately. The strategy MUST
   demote when the later of 30 days or 30 closed trades has net result <=0 with profit factor <1.0,
-  or when `ROLLING_SCORE_V1` falls below 70.
+  or when `ROLLING_SCORE_V1` falls below 70; fewer than 30 trades within 90 live days also demotes.
 - **VR-012**: Manual live MUST use a separate execution-safety gate: 30 completed testnet manual
-  intents covering spot buy/sell, perpetual LONG/SHORT, partial fill, cancel/fill race, full stop loss,
+  intents and at least 30 days, whichever completes later, covering spot buy/sell, perpetual LONG/SHORT,
+  partial fill, cancel/fill race, full stop loss,
   reconnect, restart, and Kill Switch; zero duplicate, unresolved mismatch, secret exposure, forced
-  liquidation, or auto-deleveraging event; and explicit user approval.
+  liquidation, or auto-deleveraging event. Activation additionally requires the VR-007 artifact/account
+  tuple and explicit user approval.
+- **VR-013**: Before seeing results, the strategy family, search space, selection rule, and expected trials
+  MUST be registered. Every executed, failed, abandoned, or manually inspected variant and attempt appends
+  immutably. Pre-execution constraint rejection is excluded from performance matrix with reason retained.
+  Any trial whose result was generated/viewed and then failed/aborted MUST rerun the same immutable trial
+  ID/attempt to completion; any incomplete trial blocks promotion. Completed no-trade trials are all-zero
+  columns. Registry sequence, code/data hashes, and full PBO matrix hash MUST match or promotion fails.
 
 #### Failure Recovery Requirements
 
@@ -576,24 +821,47 @@ SCORE_V1 = round(P+R+S+C+E+Y, 2)
 - **RR-002**: Restart or stream reconnect MUST rebuild snapshot and event watermark within two minutes
   and block new risk until complete.
 - **RR-003**: Partial fills, cancel/fill races, and late fills MUST be reflected in the current protection
-  generation and advance its exit-attempt sequence, with at most one fenced close open per intent.
+  generation and advance its exit-attempt sequence, with at most one fenced close open per intent. The
+  dispatcher MUST reject a stale worker that resumes after lease takeover. A new dispatcher cannot claim
+  prior `UNKNOWN_IN_FLIGHT` until signed-request expiry and endpoint-specific parent/child reconciliation;
+  ordinary orders additionally require a passing venue client-ID idempotency contract.
 - **RR-004**: External or orphaned orders/positions MUST NOT be auto-cancelled or adopted; they MUST
   block new risk pending user decision.
 - **RR-005**: A stop that does not reach zero MUST remain latched critical with protection ownership
   and reconcile/exit retries until venue recovery or explicit incident closure.
 - **RR-006**: Venue snapshots and fills are authoritative account state and MUST NOT be overwritten by
   conflicting internal state.
+- **RR-007**: Domain mutation and `outbox_message` insert MUST commit in one PostgreSQL transaction.
+  Outbox records require unique idempotency key, claim lease/fencing token, exponential backoff, ack, and
+  poison state. In-memory queues are wake-up hints only; the dispatcher MUST poll all unacked records.
+- **RR-008**: No external order MAY precede DB commit. Unknown commit/send/ack, DB outage, disk-full,
+  corruption, or stale replica MUST pause new risk; after primary recovery, reconcile by FR-030 client ID.
+  Replica or memory state MUST NOT authorize submission.
+- **RR-009**: Sixty seconds without successful Telegram long-poll or critical-delivery heartbeat MUST
+  latch `PAUSE_NEW_EXPOSURE` while protective exits/reconciliation continue. Notifications persist in the
+  outbox and replay in order. After replay and venue reconciliation, issue a monotonic `incident_epoch` and
+  accept only a fresh one-time TOTP acknowledgement bound to audit head and event watermark. Reject every
+  `/resume` command/callback created before challenge issuance.
+- **RR-010**: Encrypted daily base backup plus continuous WAL MUST achieve RPO <=5 minutes and RTO <=60
+  minutes with 35-day PITR retention. Seven-year monthly audit archives exclude TTL payload. Restore MUST
+  compare an independent WORM anchor/tombstone catalog and apply tombstones first. Anchor mismatch creates
+  permanent `AUDIT_GAP`; live stays locked through audit verification, venue reconciliation, and user closure.
 
 #### Audit Requirements
 
 - **AR-001**: Audit events MUST be append-only with verifiable ordering and content integrity. Events
-  MUST contain immutable hashes/references and MUST NOT embed payloads governed by a shorter TTL.
+  MUST contain immutable hashes/references and MUST NOT embed payloads governed by a shorter TTL. Before
+  any live external state change or TTL deletion, synchronously commit current chain head and tombstone
+  catalog to off-host WORM storage as a zero-loss anchor.
 - **AR-002**: Audit causality MUST link the separate TTL redacted-canonical payload reference and source hash, parse, validation,
   confirmation, RiskPolicy, strategy/data/score versions, orders, fills, reconciliation, promotion, and incidents.
 - **AR-003**: Unredacted Telegram text and secrets MUST NOT enter audit persistence.
 - **AR-004**: Order, fill, balance, risk, and promotion evidence MUST be retained seven years. The
   separate redacted-canonical payload MUST be deleted after one year; deletion MUST append an event and
-  tombstone without mutating prior audit events. Source hash, structured decision, and trade evidence remain.
+  tombstone without mutating prior audit events. Full-input replay is guaranteed for one year; thereafter
+  source hash, structured decision, numeric provenance, and trade evidence guarantee integrity/causal replay.
+  Content-addressed Dataset Snapshot, strategy artifact/execution image digest, RiskPolicy/cost model,
+  evaluation manifest, trial registry/PBO matrix, scorecard, and schema version MUST remain seven years.
 - **AR-005**: The user MUST be able to export period audit evidence and verify its integrity, with a
   Telegram summary.
 - **AR-006**: Audit reads, exports, and retention-policy changes MUST themselves create audit events.
@@ -608,23 +876,29 @@ SCORE_V1 = round(P+R+S+C+E+Y, 2)
 - **SC-005**: Post-recovery mismatches are identified within two minutes and block new risk until resolved.
 - **SC-006**: 95% of confirmed trading events appear in Telegram within five seconds; delays are labeled.
 - **SC-007**: Identical dataset, strategy, and cost inputs reproduce identical trades and decisions.
-- **SC-008**: 100% of automated live strategies retain VR-006..VR-011 evidence; 100% of manual live
-  engines retain VR-012 evidence; both retain explicit user approval.
+- **SC-008**: 100% of automated live strategies retain VR-006..VR-011 and VR-013 evidence; 100% of
+  manual live engines retain VR-007 and VR-012 evidence; both retain explicit user approval.
 - **SC-009**: 100% of stop-loss tests reach zero intent-owned exposure when the venue is available.
   Venue unavailability MUST leave a latched critical state with continuous reconcile/exit retries and reports.
 - **SC-010**: API secrets and bot tokens appear in zero reports, errors, and audit records.
+- **SC-011**: Forged, edited/channel, callback-replay, stale/replayed-TOTP, and brute-force tests produce
+  zero authorized state changes.
+- **SC-012**: 10,000 commit/send/ack, DB-partition, and stale-owner replays produce zero duplicate order,
+  excess spot sale, or concurrent fenced close.
+- **SC-013**: Restore drills prove RPO <=5 minutes, RTO <=60 minutes, no resurrected TTL payload, valid
+  audit integrity, live lock, and completed venue reconciliation.
 
 ### Requirement Index
 
 - **Input and UX**: FR-001..FR-017
-- **Execution and recovery**: FR-018..FR-019, FR-025..FR-027
+- **Execution and recovery**: FR-018..FR-019, FR-025..FR-030
 - **Automation and evidence**: FR-020..FR-023
 - **Secret handling**: FR-024, SR-003, SR-004
-- **Risk and authority**: SR-001..SR-013
-- **Validation and promotion**: VR-001..VR-012
-- **Failure recovery**: RR-001..RR-006
+- **Risk and authority**: SR-001..SR-015
+- **Validation and promotion**: VR-001..VR-013
+- **Failure recovery**: RR-001..RR-010
 - **Audit and retention**: AR-001..AR-006
-- **Measurable outcomes**: SC-001..SC-010
+- **Measurable outcomes**: SC-001..SC-013
 
 ### Promotion Gate Summary
 
@@ -632,12 +906,19 @@ SCORE_V1 = round(P+R+S+C+E+Y, 2)
 backtest:
   spot_history: "latest 7 years for BTC and ETH"
   perpetual_history: "maximum real history since listing; never synthesize"
+  protocol: RESEARCH_PROTOCOL_V1
+  expanding_train_min_days: 730
+  oos_days: 90
+  step_days: 90
+  walk_forward_folds_min: 8
+  final_holdout_days: 365
+  final_holdout_trades_min: 30
   positive_walk_forward_segments_min: 0.70
-  untouched_final_holdout_net_return: "> 0"
+  untouched_final_holdout_base_and_all_stress_returns: "> 0"
   profit_factor_min: 1.20
   sharpe_min: 1.00
   max_drawdown_max: 0.20
-  deflated_sharpe_min_exclusive: 0
+  deflated_sharpe_probability_min: 0.95
   backtest_overfitting_probability_max: 0.20
   forced_liquidations_max: 0
   auto_deleveraging_events_max: 0
@@ -645,10 +926,14 @@ backtest:
   risk_policy_version_required: true
   candidate_freeze_before_holdout: true
   multiple_testing_adjustment_required: true
-  stressed_cost_multiplier: 1.50
-  stressed_net_return: "> 0"
-  score_v1_semantics: "single frozen score containing cost-resilience ratio; no stressed score"
+  cost_stress_version: COST_STRESS_V1
+  historical_l2_absent_model: OHLCV_FALLBACK_V1
+  fallback_fill_cap_per_bar_base_volume: 0.01
+  stressed_fill_cap_multiplier: 0.50
+  every_required_stress_net_return: "> 0"
+  score_v1_semantics: "single frozen score containing worst-case cost resilience; no stressed score"
   testnet_candidate_score_v1_min: 70
+  append_only_trial_registry_required: true
 testnet:
   duration_min_days: 30
   completed_trades_min: 30
@@ -659,28 +944,49 @@ testnet:
   auto_deleveraging_events_max: 0
   required_scenarios: [partial_fill, cancel_fill_race, stop_to_zero, reconnect, restart, kill_switch]
   net_result: "> 0"
+  attestation_tuple: [build_hash, gate_adapter_api_contract, db_schema, risk_policy,
+                      environment, hashed_subaccount]
+  per_intent_outbox_epochs: [execution_attestation_id, live_epoch, risk_policy_epoch]
 live:
   default_state: locked
   frozen_pre_testnet_score_v1_min: 80
   rolling_score_v1_use: demotion_only
+  insufficient_trade_evidence_demotion_days: 90
   user_approval_required: true
   bounded_exposure_required: true
   automatic_demotion_required: true
 manual_live:
   strategy_profitability_gate_required: false
+  duration_min_days: 30
   testnet_manual_intents_min: 30
   execution_safety_gate_required: true
+  risk_policy: MANUAL_V1
   per_intent_preview_and_confirmation_required: true
   forced_liquidations_max: 0
   auto_deleveraging_events_max: 0
+  attestation_tuple_required: true
+  atomic_protection_contract_required_for_live_path: true
+telegram_v1:
+  transport: outbound_long_polling_only
+  webhook_allowed: false
+  high_risk_step_up: vault_backed_totp
+recovery:
+  database_rpo_minutes_max: 5
+  database_rto_minutes_max: 60
+  pitr_retention_days: 35
+  restore_starts_live_locked: true
 perpetual_v1:
   margin_mode: isolated
   auto_add_margin: false
   active_owner_per_contract_max: 1
   dedicated_bot_subaccount: true
 kill_switch:
-  daily_loss_max: 0.02
-  live_drawdown_max: 0.05
+  reset_utc: "00:00"
+  scope: bot_subaccount_account_wide
+  external_cashflows_removed: true
+  includes: [realized_pnl, unrealized_pnl, fees, funding]
+  daily_loss_trigger_gte: 0.02
+  live_drawdown_trigger_gte: 0.05
   active_data_age_max_seconds: 10
   clock_skew_max_seconds: 5
   unresolved_mismatch_max_seconds: 30

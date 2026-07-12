@@ -1,6 +1,7 @@
 # 개인용 Telegram Gate AI 보조 자동거래 서비스 설계
 
 **작성일**: 2026-07-10
+**최종 검토일**: 2026-07-12
 **상태**: Draft — 사용자 검토 대기
 **기능 명세**: [spec.md](../../../specs/001-personal-crypto-trading/spec.md)
 **헌장**: [constitution.md](../../../.specify/memory/constitution.md)
@@ -102,8 +103,10 @@ Raw Market Data -> Normalization -> Dataset Snapshot -> Backtest/Walk-forward
 - **Trading Runtime**: Telegram, 위험 검사, 주문, 조정, 알림만 수행한다.
 - **Research Worker**: 데이터 수집, 파라미터 탐색, 백테스트와 리포트만 수행한다.
 
-Research Worker는 실거래 키를 읽을 수 없어야 한다. Strategy Registry에는 코드 해시와 승인된
-파라미터만 등록한다. Trading Runtime은 등록된 불변 버전만 불러온다. 이 분리는 과도한 연구 작업이
+Research Worker는 별도 OS·container·DB 역할, network와 volume을 사용한다. live secret mount와
+환경변수, 거래 endpoint egress, Docker socket, 운영 outbox와 promotion write를 모두 금지한다.
+Strategy Registry에는 전용 promotion writer만 digest-pinned image, 코드 해시와 서명된 read-only
+artifact를 등록한다. Trading Runtime은 등록된 불변 버전만 불러온다. 이 분리는 과도한 연구 작업이
 주문 처리를 지연시키거나 AI 실험이 실거래 권한을 얻는 것을 방지한다.
 
 Strategy Version은 코드·파라미터뿐 아니라 데이터 정제, 비용 모델과 RiskPolicy 버전을 함께
@@ -131,11 +134,21 @@ Redis는 v1에 넣지 않는다. 한 명이 사용하는 서비스에서 Postgre
 
 #### 6.1 인증
 
+- v1은 webhook을 금지하고 TLS outbound `getUpdates` long polling만 사용한다. 시작할 때
+  `getWebhookInfo.url`이 비어 있지 않으면 거래 runtime을 fail-closed로 중지한다.
 - 정확한 숫자 `User ID`와 `Chat ID`를 모두 검사한다.
 - `private` 채팅만 허용하고 사용자명은 인증에 사용하지 않는다.
 - 중복 `update_id`는 처리 결과와 함께 기록해 다시 실행하지 않는다.
+- edited·channel·business update는 거래 명령으로 처리하지 않는다.
 - 버튼에는 주문 내용 대신 서버가 보관한 일회용 난수 식별자만 넣는다.
-- 확인 식별자는 60초 만료, 단일 사용, 소비 시각과 요청 버전을 가진다.
+- 확인 식별자는 60초 만료, 단일 사용, 소비 시각·요청 버전·callback nonce를 가진다.
+- `/unlock_live`와 위험 한도 상향은 offline provisioning한 vault-backed TOTP를 추가로 요구한다.
+  `/approve <challenge> <totp>` challenge는 30초·한 작업에만 유효하고 소비한 time-step을 재사용하지
+  않는다. 10분 내 5회 실패하면 15분 step-up 잠금과 신규 노출 중지를 적용한다. TOTP 메시지는
+  메모리에서 즉시 마스킹하고 영속화하지 않으며 복구·재등록은 실거래를 다시 잠근다.
+- host-local operator CLI는 최초·복구 TOTP 결속, API key 회전과 `RELOCK`만 허용한다. 주문, 취소,
+  position flatten과 위험 상향은 지원하지 않는다. Telegram 계정 상실 중 사용자가 Gate UI에서
+  긴급 종료한 거래는 sole-writer 사고로 기록하고 `EXTERNAL/ORPHANED` 재조정·재승인 전 재개하지 않는다.
 
 #### 6.2 명령 표면
 
@@ -158,6 +171,11 @@ Redis는 v1에 넣지 않는다. 한 명이 사용하는 서비스에서 Postgre
 각 상태 변화는 메시지를 계속 추가하기보다 하나의 상태 메시지를 갱신하고, 체결·손절·장애처럼
 중요한 사건은 별도 알림으로 보낸다. 비밀값과 전체 API 응답은 절대 전송하지 않는다.
 
+`/cancel`, `/exit`, `/resume`, live unlock과 위험 변경은 대상, 수량, `LIVE/TESTNET`,
+`MANUAL/AUTOMATED`, `SPOT/PERPETUAL`, masked subaccount, 권위 snapshot과 incident epoch를 보여 주는
+미리보기와 일회용 확인을 사용한다. `/stop`의 신규 노출 pause만 즉시 실행하고 emergency flatten은
+별도 TOTP challenge를 요구한다. 모든 preview 상단에 환경과 live-lock 상태를 큰 표식으로 표시한다.
+
 ### 7. 자연어 시그널 파이프라인
 
 #### 7.1 블록과 숫자 추출
@@ -178,18 +196,24 @@ Redis는 v1에 넣지 않는다. 한 명이 사용하는 서비스에서 Postgre
 - SHORT은 위 조건을 반대로 검사한다.
 - SHORT에서 현물을 선택할 수 없다.
 - 현물에는 레버리지를 적용하지 않는다.
-- `4-5배` 같은 범위는 낮은 값인 4배로 고정한다.
-- 인접 가격과 지나치게 다른 `0.32` 같은 이상치는 차단한다.
-- `제시가 혹은 현재가`는 LONG에서 더 비싼 추격, SHORT에서 더 낮은 추격을 허용하지 않는다.
+- 양수 오름차순 `4-5배`는 4배로 고정하되 Gate·risk tier·RiskPolicy 범위 밖이면 보정하지 않고 거부한다.
+- `PRICE_OUTLIER_V1`은 LONG target 오름차순·SHORT 내림차순을 강제한다. 인접 target
+  `p_i,p_(i+1)`에 `g_i=abs(p_(i+1)-p_i)/min(p_i,p_(i+1))`를 사용한다. `g_i>0.50`이거나 다른
+  gap이 둘 이상이고 `g_i>5*median(other_gaps)`이면 전체 intent를 거부한다. 0 이하 가격도 거부하며,
+  ASTR 마지막 `0.32` 거부와 VVV target 통과를 golden test로 고정한다.
+- `제시가 혹은 현재가`는 2초 이하 best quote에서 LONG `min(quoted,best_ask)`, SHORT
+  `max(quoted,best_bid)` limit으로 정한다. effective price가 다음 진입·손절·목표를 통과하거나 strict
+  ladder 순서를 깨면 즉시체결·병합하지 않고 전체를 거부해 새 입력을 요구한다.
 - 거래소 가격 단위, 최소 수량, 최소 금액과 선물 계약 승수를 검사한다.
 
 #### 7.3 미리보기
 
 미리보기는 원문 해석, 무시한 블록, 경고, 시장 하나, 입력 USDT, 진입별 주문량, 목표별 익절량,
 손절 가격과 수량, 수수료·슬리피지 추정, 선물 증거금·명목 노출, 정상 손절 체결을 가정한 계획
-손실과 gap 스트레스 손실을 표시하며 손실 상한 보장이 아님을 명시한다.
-확인 전 가격이 0.5% 넘게 불리하게 변하거나 잔고·포지션 모드·위험 정책이 바뀌면 미리보기를
-폐기하고 새 계산을 요구한다.
+손실과 gap 스트레스 손실, `MANUAL_V1` 한도 사용·잔여량을 표시하며 손실 상한 보장이 아님을 명시한다.
+미리보기 생성부터 외부 제출 직전까지 LONG·현물은 best ask 상승률, SHORT은 best bid 하락률이
+0.5%를 넘거나 quote가 2초보다 오래됨, 잔고·시장 metadata·포지션 모드·위험 정책이 바뀌면
+확인 전후와 무관하게 폐기하고 새 계산을 요구한다.
 
 ### 8. 주문 의도와 상태 머신
 
@@ -228,8 +252,22 @@ exit attempt sequence만 증가시킨다. generation 전환 중에도 intent 전
 항상 `의도 소유 누적 체결량 - 이미 종료된 수량`과 같아야 한다. 재연결 때 REST 스냅샷과 이벤트
 watermark를 권위 기준으로 차이를 복구한다.
 
-금액과 수량은 이진 부동소수점이 아닌 십진수로 계산한다. 거래소가 가격·수량을 반올림한 결과도
-원래 주문 의도와 함께 보존한다.
+`LOGICAL_SUBMISSION_V1`은 기능 명세 FR-030의 RFC 8785 field set으로 고정하고 ordinary Gate client
+ID를 `t-h1` + 무패딩 lowercase Base32 SHA-256 앞 26자로 만든다. 전체 tuple mapping을 충돌 검사하고
+retry에서도 바꾸지 않는다. price-trigger parent는 `id/id_string`, child는 `trade_id`를 사용한다.
+parent ID 전 timeout은 canonical request fingerprint와 시간창으로 open·finished parent를 조회하고,
+모호한 동안 replacement와 owner release를 금지한다.
+
+금액과 수량은 이진 부동소수점이 아닌 십진수로 계산한다. 새 시장 metadata를 주문 직전에 읽고 수량
+절댓값은 0 방향으로 내린다. 매수 진입 가격은 내리고 매도 진입 가격은 올려 추격을 만들지 않으며,
+LONG·현물 손절 trigger는 올리고 SHORT 손절 trigger는 내려 더 이른 보호 쪽으로 맞춘다. 수수료 포함
+예산 초과, 최소 수량 미달과 dust는 거부한다. 거래소가 정규화한 결과와 metadata hash도 의도에 보존한다.
+
+도메인 상태 변경과 `outbox_message` 생성은 한 PostgreSQL transaction이다. 모든 intent/outbox는
+`execution_attestation_id, live_epoch, risk_policy_epoch`을 가진다. 단일 durable dispatcher가 세 epoch와
+claim fencing을 비교하고 `UNKNOWN_IN_FLIGHT`를 commit한 뒤 고정 expiry를 넣어 서명한다. in-memory
+queue는 wake-up hint일 뿐이다. 이전 요청 expiry와 endpoint별 parent·child 상태가 terminal이 될 때까지
+takeover·replacement를 금지한다. 오래된 worker와 다른 attestation·epoch의 전송은 거부한다.
 
 ### 9. 분할 진입, 익절과 손절
 
@@ -241,12 +279,19 @@ watermark를 권위 기준으로 차이를 복구한다.
 - 첫 체결이 발생하는 즉시 거래소 조건 손절을 기본 보호 소유자로 설치한다. 로컬 감시는 같은 손절을
   동시에 제출하지 않으며, 재조정으로 거래소 보호 주문 부재를 확인하고 더 높은 fencing token의
   lease를 획득한 장애 복구 상황에서만 대체 손절을 제출한다.
+- 제한된 live entry는 첫 부분체결부터 DB 장애 동안에도 venue-atomic attached 또는 position-bound
+  보호가 유지됨을 Gate endpoint contract test로 증명해야 한다. non-reversing atomic protection을
+  입증하지 못한 spot·perpetual adapter 경로는 testnet-only다.
 - 손절 발동 시 Intent를 `EXITING`으로 고정하고 protection generation을 증가시킨다. 그다음 미체결
   진입과 목표에 취소 요청을 보내고, 취소·동시 체결을 재조정한 뒤 거래소 실잔량을 다시 읽는다.
   해당 세대의 새 exit attempt sequence와 고유 close ID로 의도 소유 잔량을 손절한다. 늦은 체결로
   잔량이 다시 생기면 기존 close 종료를 확인한 뒤 다음 sequence를 발급하고, 잔량이 0이 될 때까지
   같은 protection generation 안에서 반복한다.
-- 현물 손절은 지갑 전체가 아니라 해당 Intent가 소유한 `누적 체결 - 누적 종료` 수량만 매도한다.
+- 현물은 base asset별 활성 Intent owner 하나만 허용한다. account-wide 예약은 열린 매도, triggered
+  child와 체결 수량을 모두 포함한다. 현물 손절은 지갑 전체가 아니라 해당 Intent가 소유한
+  `base fills - base fee + base rebate - exits` 수량만 매도한다. quote·third-token fee는 비용으로만
+  기록하고 ledger와 권위 attributable free+locked balance 중 작은 값으로 모든 종료를 제한한다.
+  외부 잔고가 불명확하면 사용자 판정 전 신규 종료를 차단한다.
 - 손절이 부분체결·거절되면 신규 주문을 차단하고 잔량을 반복 재조정하며 최상위 경고를 보낸다.
 - 증거금 부족에 의한 거래소 종료는 `강제청산`으로 분류하고 정상 손절과 구분한다.
 
@@ -260,18 +305,27 @@ WebSocket을 사용한다.
 - 별도 read/write 키를 사용하고 wallet·출금 권한을 모두 금지하며 IP 허용 목록을 강제한다.
 - `quote=USDT`인 현물만 허용한다.
 - 시장가 매수의 금액 단위와 시장가 매도의 수량 단위가 다른 점을 어댑터에서 통일한다.
+- 최소 수량·금액, 가격 tick과 거래 상태를 매 preview와 제출 직전에 새로 읽고 metadata hash를 묶는다.
 - 주문, 사용자 체결과 잔고 스트림을 구독한다.
 
 #### USDT 무기한 선물
 
 - 현물과 다른 read/write 키를 사용하고 wallet·출금 권한을 금지하며 IP 허용 목록을 강제한다.
-- 계약 수량과 기초자산 수량을 혼동하지 않고 계약 승수를 매번 확인한다.
+- 계약 수량과 기초자산 수량을 혼동하지 않고 `quanto_multiplier`, `order_price_round`,
+  `order_size_min/max`, `enable_decimal`을 매번 확인한다.
 - 포지션 감소·익절·손절은 reduce-only 의미를 강제한다.
-- `settle=USDT`, `contract_type=perpetual`만 허용하고 USDC·인버스·만기형 계약을 거부한다.
+- `/futures/usdt/contracts`의 exact name, `type=direct`, `status=trading`, `in_delisting=false`만
+  허용한다. `contract_type`은 상품 분류이므로 무기한 판정에 쓰지 않으며 `/delivery`, USDC와
+  inverse 계약을 거부한다.
 - v1은 isolated margin, auto-add-margin off, one-way mode를 고정한다. 같은 계약에는 수동·자동을
   합쳐 하나의 활성 Intent owner만 허용하며 모드 전환은 열린 주문·포지션이 없을 때만 허용한다.
+  양수 오름차순 레버리지 범위의 하한이 contract·현재 risk tier·RiskPolicy 범위 안인지 검사하고,
+  보정 없이 거부한다. isolated 설정 후 `pos_margin_mode`와 실제 leverage를 다시 조회한다.
 - 미리보기는 입력 USDT가 증거금 예산임을 표시하고, 명목 노출·유지증거금·강제청산 거리·gap
   스트레스 손실을 보여준다. 계획 손실은 정상 손절 체결 가정값이지 손실 상한 보장이 아니다.
+  현재 tier 유지증거금과 mark price로 보수적 청산 경계를 계산하고 stop이 gap·slippage buffer보다
+  먼저 오지 않으면 주문을 거부한다. 보호 price-trigger는 Gate mark price type을 사용하고 부분체결,
+  leverage·tier 변경과 제출 직전에 다시 검사한다. 거래소 `liq_price`는 참고값으로만 표시한다.
 - 주문, 체결, 잔고, 포지션과 조건 주문 스트림을 구독한다.
 
 #### 공통 복구
@@ -331,17 +385,21 @@ WebSocket을 사용한다.
 
 #### 시간 분할
 
-- 시간 순서를 유지한다.
-- 반복 워크포워드 구간에서 파라미터를 선택하고 다음 구간에서 평가한다.
-- 마지막 구간은 전략·파라미터 선택에 전혀 사용하지 않는 최종 완전 미사용 검증 구간
-  (untouched final holdout)으로 고정한다.
+- `RESEARCH_PROTOCOL_V1`은 마지막 365일을 최종 완전 미사용 검증 구간으로 고정한다.
+- 그 앞 구간은 최소 730일 expanding train, 90일 OOS, 90일 step으로 최소 8개 fold를 만든다.
+- 각 OOS 전에 탐색 공간과 선택 규칙을 동결하고 lookback·최대 보유 기간만큼 purge·embargo한다.
+- holdout은 완료 거래 30회 미만이면 승격 실패하며 OOS 집계 성과로 실패를 상쇄하지 않는다.
 - 최종 완전 미사용 검증 구간을 열기 전에 전략 코드, 파라미터, 데이터 정제와 운영 RiskPolicy
   버전을 함께 동결한다. 결과를 본 뒤 하나라도 바꾸면 그 구간은 소진된 것으로 보고 다시
   holdout으로 사용하지 않는다. 다음 판정은 새로 쌓인 forward data 또는 사전에 정의한 nested
   walk-forward 외부 구간에서만 수행한다.
 - 서로 겹치는 라벨이나 보유 기간이 있으면 학습·검증 경계에서 제거·격리한다.
-- 여러 전략과 파라미터를 시험한 횟수를 기록하고 버전 고정 `DSR_V1`과 `PBO_CSCV_V1`을 계산한다.
-  Deflated Sharpe Ratio > 0과 backtest-overfitting 확률 <= 20%는 대체 불가능한 하드 게이트다.
+- 결과를 보기 전에 family, 탐색 공간, 선택 규칙과 예상 trial을 등록하고 실행·실패·중단·수동 열람한
+  모든 variant를 append-only trial registry에 기록한다. 버전 고정 `DSR_V1 >= 0.95`와
+  `PBO_CSCV_V1 <= 0.20`은 대체 불가능한 하드 게이트다.
+- 실행 전 constraint 거부는 matrix에서 제외하고 사유를 남긴다. 결과가 생성·열람된 trial이 실패·중단되면
+  같은 immutable trial ID/attempt로 완결 재실행하며, 하나라도 미완료면 승격을 차단한다. 정상 무거래
+  완료는 all-zero 열이다. DSR과 PBO는 holdout을 제외한 사전 등록 OOS 일별 행렬만 사용한다.
 
 #### 비용·실행 모델
 
@@ -353,18 +411,35 @@ WebSocket을 사용한다.
 - 손절 gap과 시장 충격
 - 강제청산·자동 디레버리징 가능성
 
+`COST_STRESS_V1`의 모든 배율은 base 대비 한 번만 적용한다.
+
+| 시나리오 | fee | slippage | funding debit/credit | signal/order/cancel delay | fill cap | stop gap |
+| --- | ---: | ---: | --- | --- | ---: | ---: |
+| A | 1.5 | 1.5 | 1 / 1 | 0 / 0 / 0 bar | base | 1 |
+| B | 1 | 1 | 1.5 / 0 | 0 / 0 / 0 bar | base | 1 |
+| C | 1 | 1 | 1 / 1 | 1 / 1 / 2 bar | 50% | 1 |
+| Combined D | 1.5 | 1.5 | 1.5 / 0 | 1 / 1 / 2 bar | 50% | 1.5 |
+
+C와 D는 maker 한 tick trade-through와 같은 bar에서 불리한 손절 우선을 함께 적용한다.
+
+검증된 historical L2 호가가 없는 기간은 `OHLCV_FALLBACK_V1`로 고정한다. 신호가 만든 주문은
+다음 bar부터만 체결 가능하고, bar당 base 체결 상한은 point-in-time 계약 승수로 환산한 base
+volume의 1%다. maker 매수는 low가 limit보다 한 tick 이상 낮고 maker 매도는 high가 limit보다
+한 tick 이상 높아야 한다. spread proxy는 `max(one_tick, 0.10*(high-low))`이며 C·D의 50% cap은
+이 base 상한에 한 번만 적용한다. volume, tick 또는 multiplier를 검증할 수 없으면 해당 평가는
+실패한다. 데이터 source·timeframe·모델 버전과 입력 해시는 evaluation manifest에 보존한다.
+
+point-in-time Gate fee tier, risk tier와 contract metadata를 입력 해시로 보존한다. 모든 시나리오
+순수익이 양수여야 하며 가장 낮은 수익을 `stressed_net_return`으로 사용한다.
+
 #### 백테스트 → 테스트넷 게이트
 
-- 최종 완전 미사용 검증 구간 순수익 > 0
 - 양의 워크포워드 구간 비율 >= 70%
-- Profit Factor >= 1.20
-- Sharpe >= 1.00
-- 최대 낙폭 <= 20%
-- Deflated Sharpe Ratio > 0
+- DSR 확률 >= 95%
 - backtest-overfitting 확률 <= 20%
-- 강제청산·ADL = 0
-- 수수료율·슬리피지 값을 각각 1.5배로 재실행한 `stressed_net_return` > 0
-- 해당 비용 내성 비율을 포함한 단일 동결 `SCORE_V1` >= 70점
+- holdout 365일·30회에서 base와 모든 stress 순수익 > 0, Profit Factor >=1.20, Sharpe >=1.00,
+  MDD <=20%, 강제청산·ADL = 0
+- worst-case 비용 내성을 포함한 단일 동결 `SCORE_V1` >= 70점
 
 #### 테스트넷 → 제한된 자동 실거래 게이트
 
@@ -372,26 +447,28 @@ WebSocket을 사용한다.
 - 테스트넷 순성과 > 0, 테스트넷 진입 전에 동결한 동일 `SCORE_V1` >= 80점
 - 부분체결, cancel/fill 경합, 재연결, 재시작, 손절 후 잔여 노출 0과 Kill Switch 증거 보유
 - 중복 주문, 미해결 상태 불일치, 비밀 노출, 강제청산·ADL = 0
-- 사용자가 고정 전략 버전과 제한 노출을 별도로 승인
+- build hash, Gate adapter/API contract, DB schema, RiskPolicy, 환경과 hashed subaccount가 testnet
+  증거와 동일하고 사용자가 고정 전략 버전과 제한 노출을 별도로 승인
 
 #### 수동 실거래 엔진 게이트
 
 - 전략 수익성 게이트를 적용하지 않고 실행 안전성만 판정한다.
-- 현물 매수·매도, 선물 LONG·SHORT, 부분체결, cancel/fill 경합, 전량 손절, 재연결, 재시작과
-  Kill Switch를 포함한 테스트넷 수동 주문 의도 30건 완료
+- 최소 30일과 수동 intent 30건 중 더 늦은 시점까지 현물 매수·매도, 선물 LONG·SHORT, 부분체결,
+  cancel/fill 경합, 전량 손절, 재연결, 재시작과 Kill Switch 경로 완료
 - 중복 주문, 미해결 상태 불일치, 비밀 노출, 강제청산·ADL = 0
-- 사용자가 수동 시그널 수익성이 검증된다는 뜻이 아님을 확인하고 수동 실거래를 별도로 잠금 해제
+- 자동 gate와 동일한 execution artifact·계정 tuple을 보유하고, 사용자가 수동 시그널 수익성이
+  검증된다는 뜻이 아님을 확인한 뒤 수동 실거래를 별도로 잠금 해제
 
 #### 100점 점수
 
 ```text
-clamp(x) = min(1, max(0, x))
-profitability = 12.5*clamp(CAGR/0.50) + 12.5*clamp((ProfitFactor-1.0)/1.0)
-risk = 12.5*clamp(1-MDD/0.20) + 12.5*clamp(Calmar/3.0)
-stability = 10*positive_walk_forward_ratio + 10*clamp(1-largest_positive_segment_share)
-cost_resilience = 15*clamp(stressed_net_return/base_net_return)
-execution_realism = 5*clamp(completed_trades/100) + 5*clamp(1-unfillable_order_ratio)
-simplicity = 5*clamp(1-free_parameter_count/10)
+clamp01(x) = min(1, max(0, x))
+profitability = 12.5*clamp01(CAGR/0.50) + 12.5*clamp01((ProfitFactor-1.0)/1.0)
+risk = 12.5*clamp01(1-MDD/0.20) + 12.5*clamp01(Calmar/3.0)
+stability = 10*positive_walk_forward_ratio + 10*clamp01(1-largest_positive_segment_share)
+cost_resilience = 15*clamp01(stressed_net_return/base_net_return)
+execution_realism = 5*clamp01(completed_trades/100) + 5*clamp01(1-unfillable_order_ratio)
+simplicity = 5*clamp01(1-free_parameter_count/10)
 SCORE_V1 = round(sum(all_components), 2)
 ```
 
@@ -407,19 +484,23 @@ SCORE_V1 = round(sum(all_components), 2)
   입력은 2.0, 완료 거래가 없으면 0이다. `Calmar=CAGR/MDD`이며 MDD 0·CAGR 양수면 입력은 3.0이다.
 - `positive_walk_forward_ratio`와 `largest_positive_segment_share`는 최종 검증 구간을 제외한
   동일 시작 자본 OOS 구간으로 계산하며, 양의 구간이 없으면 후자는 1이다.
-- `base_net_return`은 전체 점수 모집단의 기하 누적 순수익이다. `stressed_net_return`은 같은 후보와
-  manifest에서 수수료율·슬리피지 값만 각각 1.5배로 재실행한 기하 누적 순수익이다.
+- `base_net_return`은 전체 점수 모집단의 기하 누적 순수익이다. `stressed_net_return`은 동일 후보의
+  `COST_STRESS_V1` 중 가장 낮은 기하 누적 순수익이다. base 또는 어느 필수 stress든 0 이하면
+  비용 내성은 0점이다.
 - `completed_trades`는 intent 소유 노출 0→0 round trip 수다. `unfillable_order_ratio`는 유효 기간
   안에 체결 0으로 종료된 주문 구간/전체 제출 구간이며 제출이 없으면 1이다.
 - `free_parameter_count`는 전체 trial에서 둘 이상의 값을 시험한 전략·RiskPolicy 독립 차원 수다.
 - 최소 28자리 Decimal로 중간 반올림 없이 계산하고 최종 합계만 `ROUND_HALF_EVEN` 소수 둘째 자리로
   반올림한다. 계산 불가능한 구성요소는 0점, 계산 불가능한 하드 게이트는 승격 실패다.
 
-`SCORE_V1`은 1.5배 비용 내성 입력을 포함하는 하나의 동결 점수이며 별도 스트레스 점수는 없다.
+`DSR_V1`과 `PBO_CSCV_V1`의 정확한 수식·matrix·tie·missing-data 계약은 기능 명세 VR-005와
+VR-013을 따른다. `SCORE_V1`은 worst-case 비용 내성 입력을 포함하는 하나의 동결 점수이며 별도
+스트레스 점수는 없다.
 70점은 테스트넷 후보, 같은 테스트넷 진입 전 동결 점수 80점은 제한된 자동 실거래 후보 기준이다.
 테스트넷 성과로 이 점수를 다시 계산하지 않는다. `ROLLING_SCORE_V1`은 승격이 아닌 강등 전용으로,
-최근 30일과 최근 완료 거래 30회를 모두 포함하는 관찰창을 5개 동일 UTC 기간으로 나누고 같은 공식,
-동결 RiskPolicy와 1.5배 비용 재생을 사용한다. 세부 정의와 hard gate 입력은 기능 명세 VR-005..VR-011을
+매일 00:05 UTC에 미실현 손익을 포함해 최근 30일과 최근 완료 거래 30회를 모두 포함하는 관찰창을
+5개 동일 UTC 기간으로 나누고 같은 공식과 worst-case 비용 재생을 사용한다. 90일 안에 30회를
+채우지 못하면 증거 부족으로 강등한다. 세부 정의와 hard gate 입력은 기능 명세 VR-005..VR-013을
 규범 원본으로 사용한다.
 
 백테스트 게이트를 하나라도 실패하면 총점과 관계없이 탈락한다. 백테스트 게이트와 70점을
@@ -436,10 +517,19 @@ SCORE_V1 = round(sum(all_components), 2)
 - 선물 최대 레버리지: 5배 이하
 - 동시 자동 전략 포지션: 최대 3개
 
+수동 `MANUAL_V1`은 intent당 planned loss <= equity 0.5%, aggregate open risk <=2%, spot budget
+<=10%, futures margin budget <=5%, futures notional <=20%, leverage <=5와 동시 manual intent <=3을
+고정한다. 미리보기는 사용량과 잔여량을 모두 표시한다.
+
+일일 손실은 bot subaccount 전체를 대상으로 00:00 UTC mark-to-market equity `E0`에서 시작한다.
+`daily_loss=max(0,-(E_now-E0-net_external_cashflow)/E0)`이며 realized/unrealized PnL, fee와 funding을
+포함한다. live drawdown은 외부 현금 흐름을 제거한 equity high-water mark를 분모로 하고 두 한도 모두
+`>=` 경계에서 Kill Switch를 고정한다.
+
 수동 주문은 사용자가 USDT를 직접 입력하지만 하드 한도를 초과하면 반드시 차단한다. 주문 확인만으로
 우회할 수 없다. 확인할 때 계좌·심볼별 노출을 트랜잭션으로 예약하고, 제출 직전 거래소의 권위 상태로
 잔고·노출·모드를 다시 검사한다. 한도를 낮추는 변경은 즉시 적용하고, 높이는 변경은 주문 흐름과
-분리된 위험 정책 변경, 영향 미리보기와 별도 재인증·확인이 필요하다.
+분리된 위험 정책 변경, 영향 미리보기, 작업별 vault-backed TOTP step-up과 확인이 필요하다.
 
 Kill Switch는 네 동작을 구분한다.
 
@@ -465,17 +555,19 @@ latched 상태로 유지한다. 다음 조건은 즉시 Kill Switch를 고정한
 
 ### 15. 저장과 감사
 
-주요 테이블은 authorized_user, redacted_signal_payload, raw_signal, parsed_signal, confirmation, exposure_reservation,
-order_intent, order_leg, protection_generation, exchange_order, fill, position_snapshot, external_state,
-risk_policy, strategy_version, dataset_snapshot, backtest_run, scorecard, promotion_decision, audit_event다.
+주요 테이블은 authorized_user, step_up_challenge, redacted_signal_payload, raw_signal, parsed_signal,
+confirmation, exposure_reservation, order_intent, order_leg, protection_generation, exchange_order, fill,
+position_snapshot, external_state, outbox_message, risk_policy, strategy_version, trial_registry,
+dataset_snapshot, backtest_run, scorecard, execution_attestation, promotion_decision, audit_event다.
 
 감사 이벤트는 append-only로 기록하고 불변 해시와 참조만 가진다. 비밀 탐지·마스킹을 거친 canonical
 원문 payload는 별도 TTL 저장소에 두고 감사 이벤트가 이를 참조한다. 원문 해시, 해석, 검증, 승인,
 제출, 거래소 응답, 체결, 취소, 재조정, 위험 정책 변경, 전략 승격과 Kill Switch를 인과관계로 연결한다.
 마스킹 전 원문은 암호화 여부와 관계없이 디스크에 쓰지 않으며 예외 모드를 두지 않는다.
 주문·체결·잔고·위험·승격 증거는 7년 보존한다. 마스킹 canonical text payload는 1년 뒤 삭제하지만
-기존 감사 이벤트는 수정하지 않고 삭제 사건과 tombstone을 append한다. 원문 해시, 구조화 결정과
-거래 증거는 7년 유지한다. 감사 조회·내보내기·보존 정책 변경도 감사 이벤트로 남긴다.
+기존 감사 이벤트는 수정하지 않고 삭제 사건과 tombstone을 append한다. 첫 1년은 canonical text부터
+full-input replay를 보장하고 이후에는 원문 해시, 구조화 결정, 수치 provenance와 거래 증거의
+integrity/causal replay만 7년 유지한다. 감사 조회·내보내기·보존 정책 변경도 감사 이벤트로 남긴다.
 
 ### 16. 오류 처리와 운영 복구
 
@@ -488,7 +580,9 @@ risk_policy, strategy_version, dataset_snapshot, backtest_run, scorecard, promot
 | 부분체결 | 체결 수량만 목표·손절 보호, 잔량 상태 보고 |
 | 손절 실패 | latched critical, 봇 소유 노출 증가 주문 취소, fenced 긴급 종료와 잔량 재조정 반복 |
 | 프로세스 재시작 | 미완료 의도 검색, 실제 계좌와 조정 후 재개 |
-| Telegram 장애 | 자동 전략은 기존 정책 유지, 새 수동 명령 거절 |
+| Telegram 60초 단절 | `PAUSE_NEW_EXPOSURE`, 보호 종료·재조정 유지, 알림 outbox 재전송과 사용자 확인 대기 |
+| DB outage·disk-full·commit 불명 | 신규 위험 중지, primary 복구, Gate client ID 재조정 전 제출 금지 |
+| stale worker 재개 | dispatcher가 fencing epoch 불일치로 외부 전송 거부 |
 | 데이터 무결성 실패 | 해당 데이터·전략 점수 무효화, 승격 차단 |
 | 강제청산·ADL | Critical 사건, 전략 즉시 중지·강등, 사용자 재승인 전 잠금 |
 
@@ -499,13 +593,15 @@ risk_policy, strategy_version, dataset_snapshot, backtest_run, scorecard, promot
 - **상태 머신 테스트**: 가능한 전이만 허용하고 재생 결과가 동일함을 검증
 - **계약 테스트**: Gate 요청·응답·오류·정밀도와 Telegram callback 계약
 - **통합 테스트**: 테스트넷 주문, 부분체결, cancel/fill 경합, 목표, 손절 잔량 0과 잔고 반영
-- **장애 주입**: 타임아웃, 중복 업데이트, 순서 뒤바뀜, 재연결, 재시작, 시계 오차,
-  보호 owner lease 인수와 늦은 체결
+- **장애 주입**: 타임아웃, 중복 업데이트, 순서 뒤바뀜, 재연결, 재시작, 시계 오차, commit·send·ack
+  모든 경계, DB partition·disk-full, 보호 owner lease 인수 뒤 stale worker 재개와 늦은 체결
 - **재조정 테스트**: Intent·Leg·ExchangeOrder 상태, fill ID 중복 제거, protection generation,
   외부·고아 주문과 snapshot/event watermark
 - **Golden backtest**: 고정 데이터·전략·비용의 거래 목록과 점수 해시
-- **보안 테스트**: 다른 사용자·그룹 채팅·오래된 버튼·비밀 마스킹·wallet/출금 권한·IP 허용 목록 검사
-- **운영 리허설**: Kill Switch, 키 폐기·교체, 백업 복구와 실거래 재잠금
+- **보안 테스트**: forged·edited·channel update, callback replay, stale·replayed TOTP, brute force,
+  비밀 마스킹, wallet/출금 권한, IP allowlist와 research 권한·egress 거부
+- **운영 리허설**: Kill Switch, Telegram 60초 단절, 키 폐기·교체, RPO/RTO 백업 복구,
+  tombstone 적용, 감사 검증, 거래소 재조정과 실거래 재잠금
 
 거래 핵심 로직은 테스트를 먼저 작성하고 예상 실패를 확인한 뒤 구현한다. 버그 수정은 원래 실패를
 재현하는 테스트가 없으면 완료로 보지 않는다.
@@ -519,8 +615,12 @@ live           Gate 실거래 키, 별도 Telegram bot, 기본 잠금, 자동 �
 research       거래 키 없음, 데이터·백테스트 전용
 ```
 
-각 환경은 별도 설정과 자격 증명을 가진다. 운영 데이터는 자동 백업하며 복원 리허설을 수행한다.
-프로세스는 비정상 종료 뒤 자동 시작하되, 재조정 완료 전에는 신규 주문을 받지 않는다.
+각 환경은 별도 설정, OS·DB identity, network, volume과 자격 증명을 가진다. research에는 live secret,
+거래 endpoint egress, Docker socket과 promotion write가 없다. 이미지는 digest로 고정하고 전략 artifact는
+서명을 검증한다. 운영 DB는 encrypted daily base backup과 continuous WAL로 RPO 5분, RTO 60분,
+35일 PITR을 제공한다. 7년 monthly audit archive는 TTL payload를 포함하지 않는다. 복원은 tombstone을
+먼저 적용하고 live-locked 상태에서 감사 무결성과 거래소 재조정을 통과해야 한다. 프로세스는 비정상
+종료 뒤 자동 시작하되 재조정 완료 전에는 신규 주문을 받지 않는다.
 
 ### 19. 채택하지 않은 설계
 
@@ -604,13 +704,19 @@ ai_authority:
 
 ```yaml
 trading_runtime:
+  identity: dedicated_os_container_and_db_role
   may_read_live_secrets: only_in_live_environment
   may_submit_orders: through_validated_order_intent_only
 research_worker:
+  identity: separate_os_container_and_read_only_db_role
   may_read_live_secrets: false
   may_submit_orders: false
+  trading_endpoint_egress: denied
+  docker_socket: absent
+  operational_outbox_access: denied
+  promotion_write: denied
 strategy_registry:
-  accepts: immutable_version_plus_evidence
+  accepts: signed_read_only_artifact_plus_digest_pinned_build_and_evidence
   rejects: mutable_or_unscored_candidate
 ```
 
@@ -624,38 +730,48 @@ strategy_registry:
 - Every numeric order field has source provenance or a deterministic derivation.
 - AI output cannot cross the execution boundary without deterministic validation.
 - A confirmed intent is single-use and expires on time or material state change.
+- Telegram uses outbound-only long polling; forged/edited/channel/business updates are non-authoritative.
+- Live unlock and higher risk require one-operation, non-replayable vault-backed TOTP step-up.
 - Unknown submission outcome triggers reconciliation, never blind retry.
 - Intent, leg, exchange order, fill, and protection generation have separate idempotent identities.
 - Residual stop closes use monotonic exit-attempt sequences with one fenced close open at a time.
 - Take-profit quantity never exceeds actual filled quantity.
-- Exactly one fenced protection owner can submit a stop-loss close for a generation.
+- Exactly one fenced close can be in flight per intent; a durable dispatcher rechecks DB fencing before send.
 - Stop loss exits all intent-owned remaining exposure; venue outage leaves a latched critical retry loop.
 - Futures exits cannot create reverse exposure.
 - Perpetual v1 uses isolated margin, auto-add-margin off, and one active owner per contract.
+- Perpetual selection uses exact `/futures/usdt/contracts` name, `type=direct`, `status=trading`, and
+  `in_delisting=false`; `contract_type` is never a perpetual discriminator.
+- Gate client IDs use the collision-checked `t-h1` plus 26-character Base32 SHA-256 mapping.
+- Quantity rounds toward zero; side/role-specific price rounding preserves budget, no-chase, and earlier stops.
+- Planned futures stops must precede the conservative current-tier liquidation boundary and use mark trigger.
+- Spot has one active intent owner per base asset with account-wide sell reservation.
+- Domain state and outbox insertion are atomic; in-memory queues never authorize an external side effect.
 - A dedicated bot subaccount is sole writer; external/orphaned state blocks new risk and is not auto-cancelled.
 - Hard risk limits cannot be bypassed by confirming an order.
 - Kill Switch cancels bot-owned exposure-increasing orders only; external/orphaned state awaits user decision.
 - Automated live requires immutable strategy evidence; manual live requires separate engine-safety evidence
   and per-intent preview/confirmation.
+- Testnet evidence is bound to build, adapter/API contract, schema, policy, environment, and hashed subaccount.
 - Every state-changing event is audit-linked and secret-redacted.
 - SCORE_V1, RiskPolicy, strategy, and dataset versions are immutable promotion inputs.
 
 ### Reproducible Scoring and Promotion
 
 ```text
-clamp(x) = min(1, max(0, x))
-profitability = 12.5*clamp(CAGR/0.50) + 12.5*clamp((ProfitFactor-1.0)/1.0)
-risk = 12.5*clamp(1-MDD/0.20) + 12.5*clamp(Calmar/3.0)
-stability = 10*positive_walk_forward_ratio + 10*clamp(1-largest_positive_segment_share)
-cost_resilience = 15*clamp(stressed_net_return/base_net_return)
-execution_realism = 5*clamp(completed_trades/100) + 5*clamp(1-unfillable_order_ratio)
-simplicity = 5*clamp(1-free_parameter_count/10)
+clamp01(x) = min(1, max(0, x))
+profitability = 12.5*clamp01(CAGR/0.50) + 12.5*clamp01((ProfitFactor-1.0)/1.0)
+risk = 12.5*clamp01(1-MDD/0.20) + 12.5*clamp01(Calmar/3.0)
+stability = 10*positive_walk_forward_ratio + 10*clamp01(1-largest_positive_segment_share)
+cost_resilience = 15*clamp01(stressed_net_return/base_net_return)
+execution_realism = 5*clamp01(completed_trades/100) + 5*clamp01(1-unfillable_order_ratio)
+simplicity = 5*clamp01(1-free_parameter_count/10)
 SCORE_V1 = round(sum(all_components), 2)
 ```
 
-- A frozen `evaluation_manifest` identifies non-overlapping UTC OOS and once-revealed final-holdout
-  ranges plus dataset, strategy, RiskPolicy, and cost-model hashes. Each scored segment uses equal
-  normalized capital, starts/ends flat with boundary costs, and excludes indicator warm-up.
+- `RESEARCH_PROTOCOL_V1` freezes a 365-day/30-trade final holdout and at least eight prior folds using
+  730-day minimum expanding train, 90-day OOS, 90-day step, and lookback/holding-period purge/embargo.
+  The `evaluation_manifest` binds UTC ranges plus dataset, strategy, RiskPolicy, and cost-model hashes.
 - The scoring population concatenates every scored segment's net daily returns, mark-to-market execution
   events, and intent-level zero-to-zero round trips in timestamp order.
 - `scored_calendar_days` is scored `[start,end)` seconds divided by 86,400. `CAGR` is
@@ -666,34 +782,54 @@ SCORE_V1 = round(sum(all_components), 2)
   net returns, zero risk-free rate, sample standard deviation, and `sqrt(365)` annualization.
 - Stability fields use equal-capital OOS walk-forward segments and exclude final holdout. The largest
   positive share is 1 when there is no positive segment.
-- `base_net_return` is geometric net return over the scoring population. `stressed_net_return` reruns the
-  same manifest and candidate with fee rates and slippage values each at 1.5x; every other input is fixed.
+- `COST_STRESS_V1` vectors `(fee, slippage, funding_debit, funding_credit, signal_delay, order_delay,
+  cancel_delay, fill_cap, stop_gap)` are A `(1.5,1.5,1,1,0,0,0,base,1)`, B
+  `(1,1,1.5,0,0,0,0,base,1)`, C `(1,1,1,1,1,1,2,50%,1)`, and combined D
+  `(1.5,1.5,1.5,0,1,1,2,50%,1.5)`; all multipliers apply once relative to base. Every scenario return
+  must be positive.
+  `stressed_net_return` is the worst scenario; base <=0 or any required stress <=0 makes resilience zero.
+- Without verified historical L2, `OHLCV_FALLBACK_V1` delays signal orders to the next bar, caps each bar at
+  1% of point-in-time base-equivalent volume, requires one-tick maker trade-through, uses spread proxy
+  `max(one_tick, 0.10*(high-low))`, and applies the C/D 50% cap once. Missing volume/tick/multiplier provenance
+  fails evaluation; source, timeframe, model version, and hashes are immutable manifest inputs.
 - One intent-owned exposure round trip is one completed trade despite multiple entries, targets, or partial
   fills. Zero-fill expired order legs divided by submitted legs is the unfillable ratio; no submission is 1.
 - Free parameters are all strategy or RiskPolicy dimensions assigned multiple values across recorded trials,
   including conditional dimensions; immutable venue metadata is excluded.
 - Computation uses at least 28-digit Decimal precision without intermediate rounding. The final sum alone
   uses decimal `ROUND_HALF_EVEN` to two places. Undefined components score zero; undefined hard gates fail.
-- `DSR_V1` covers every recorded trial. `PBO_CSCV_V1` splits the chronological OOS trial matrix into
-  10 consecutive partitions differing in size by at most one, assigns remainder rows to earliest partitions,
-  and evaluates all 252 possible 5/5 combinations. Version and input hash are retained;
-  DSR >0 and PBO <=20% are mandatory hard gates, not replaceable penalties.
+- Before result access, family/search/selection protocol is registered. Every executed, failed, abandoned,
+  or manually viewed variant appends to `trial_registry`. `DSR_V1` is the `[0,1]` probability formula in
+  specification VR-005 and must be >=0.95. `PBO_CSCV_V1` uses daily OOS-return rows, every trial as columns,
+  deterministic tie/rank/logit rules, 10 partitions and all 252 5/5 combinations; it must be <=0.20.
+  Pre-execution constraint rejection is registry-only. Any result-accessed failed/aborted trial must rerun
+  the same immutable trial ID/attempt to completion; any incomplete trial blocks promotion and completed
+  no-trade is an all-zero column. DSR/PBO use preregistered pre-holdout OOS daily rows only. Missing matrix
+  data, insufficient samples, or hash/sequence mismatch fails promotion.
 
-There is one frozen `SCORE_V1`; 1.5x costs are its cost-resilience input, not a second score. Testnet eligibility
-requires `SCORE_V1 >=70` and `stressed_net_return >0`. Bounded automated live requires that same pre-testnet
+There is one frozen `SCORE_V1`; worst-case stress is its cost-resilience input, not a second score. Testnet eligibility
+requires `SCORE_V1 >=70` and every required stress return >0. Bounded automated live requires that same pre-testnet
 frozen score to be at least 80 plus a passing testnet gate and explicit bounded-exposure approval. Testnet
-performance never recomputes the research score. `ROLLING_SCORE_V1` uses the same formula on a five-segment
-window containing both the latest 30 days and 30 completed trades and is demotion-only.
+performance never recomputes it. `ROLLING_SCORE_V1` is evaluated daily with open PnL, uses worst-case stress,
+and is demotion-only; fewer than 30 completed trades within 90 live days also demotes.
 
 ### Risk, Kill Switch, and Manual-Live Gate
 
 ```yaml
 initial_automated_live_limits:
   planned_loss_per_trade_max: 0.005
-  daily_realized_plus_unrealized_loss_max: 0.02
-  live_peak_drawdown_max: 0.05
+  daily_loss_trigger_gte: 0.02
+  live_drawdown_trigger_gte: 0.05
   futures_leverage_max: 5
   simultaneous_automated_positions_max: 3
+manual_v1_limits:
+  planned_loss_per_intent_max: 0.005
+  aggregate_open_risk_max: 0.02
+  spot_budget_max: 0.10
+  futures_margin_budget_max: 0.05
+  futures_notional_max: 0.20
+  futures_leverage_max: 5
+  concurrent_intents_max: 3
 kill_switch:
   actions:
     - PAUSE_NEW_EXPOSURE
@@ -710,7 +846,13 @@ manual_live_gate:
   secret_exposures_max: 0
   forced_liquidations_max: 0
   auto_deleveraging_events_max: 0
+  execution_attestation_tuple: required
   separate_user_unlock: required
+high_risk_step_up:
+  factor: vault_backed_totp
+  challenge_seconds: 30
+  one_operation_and_time_step: true
+  five_failures_lock_minutes: 15
 ```
 
 Manual USDT sizing and confirmation cannot bypass hard risk limits. Limit decreases apply immediately;
@@ -721,12 +863,46 @@ account compromise, or explicit user command; data loss alone first pauses, reco
 ### Audit and Retention Model
 
 - Append-only `audit_event` records contain immutable hashes and causal references, never a short-TTL payload.
+- Before live external mutation or TTL deletion, chain head and tombstone catalog synchronously commit to
+  independent off-host WORM storage. Anchor mismatch creates permanent `AUDIT_GAP` and keeps live locked.
 - Secret-scanned redacted canonical text lives in a separate `redacted_signal_payload` TTL store; unredacted
   Telegram text never reaches disk, logs, audit persistence, or error responses.
 - Redacted canonical payload is deleted after one year. Deletion appends a tombstone and deletion event and
   does not mutate prior audit events.
-- Source hashes, structured decisions, order/fill/balance/risk evidence, promotion evidence, and audit events
-  remain for seven years. Reads, exports, and retention-policy changes are themselves audited.
+- Full-input replay is guaranteed for the first year. Source hashes, structured decisions, numeric provenance,
+  order/fill/balance/risk evidence, promotion evidence, and audit events then support integrity/causal replay
+  for seven years. Reads, exports, and retention-policy changes are themselves audited.
+- Dataset snapshots, strategy artifacts/execution image digests, RiskPolicy/cost models, evaluation manifests,
+  trial registry/PBO matrices, scorecards, and schema versions are content-addressed and retained seven years.
+
+### Transport, Outbox, and Recovery Contract
+
+```yaml
+telegram:
+  mode: outbound_getUpdates_only
+  webhook: prohibited
+  outage_pause_seconds: 60
+outbox:
+  domain_mutation_and_insert: one_postgresql_transaction
+  fields: [idempotency_key, claim_lease, fencing_token, attempt, next_retry_at, ack, poison]
+  in_memory_queue: wakeup_hint_only
+database_failure:
+  before_commit_external_send: prohibited
+  uncertain_commit_send_ack: pause_and_reconcile_by_gate_client_id
+backup:
+  encrypted_daily_base_plus_continuous_wal: true
+  rpo_minutes_max: 5
+  rto_minutes_max: 60
+  pitr_retention_days: 35
+  audit_anchor: independent_off_host_worm_zero_loss
+  restore: [compare_anchor, apply_tombstones, latch_audit_gap_on_mismatch,
+            live_locked, verify_audit, reconcile_gate]
+```
+
+The dispatcher is the only exchange side-effect writer and rechecks the current fencing epoch immediately
+before each send. It polls unacked rows even if no in-memory notification exists. Telegram outage preserves
+protective exits and reconciliation, durably queues alerts, and requires user acknowledgement before automation
+resumes. A second user-control channel is intentionally excluded to preserve the Telegram-only product boundary.
 
 ### Proposed Module Map
 
@@ -754,18 +930,20 @@ the user approves the specification and design.
 ```text
 if automated_intent and any backtest_gate fails:
     REJECT
-else if automated_intent and (frozen_score_v1 < 70 or stressed_net_return <= 0):
+else if automated_intent and (frozen_score_v1 < 70 or any_required_stress_return <= 0):
     REJECT
 else if automated_intent and automated_testnet_evidence missing:
     TESTNET_CANDIDATE
-else if automated_intent and (frozen_score_v1 < 80 or automated_testnet_gate fails):
+else if automated_intent and (frozen_score_v1 < 80 or automated_testnet_gate fails
+                              or execution_attestation_tuple changed):
     HOLD_OR_RETIRE
 else if automated_intent:
     BOUNDED_LIVE_CANDIDATE_REQUIRING_USER_APPROVAL
 
-if manual_intent and manual_engine_gate missing:
+if manual_intent and (manual_engine_gate missing or manual_engine_gate fails
+                      or execution_attestation_tuple changed):
     TESTNET_ONLY
-else if manual_intent:
+else if manual_intent and manual_engine_gate passed:
     BOUNDED_MANUAL_LIVE_CANDIDATE_REQUIRING_USER_APPROVAL_AND_PER_INTENT_CONFIRMATION
 ```
 
