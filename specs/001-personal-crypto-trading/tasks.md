@@ -60,7 +60,7 @@
 
 - [x] T029 [P] [US1] `src/money_pipe/signals/models.py`, `src/money_pipe/signals/blocks.py`에 source span과 USDT/KRW block 분리를 구현한다. [FR-002, FR-003]
 - [x] T030 [US1] `src/money_pipe/signals/parser.py`, `src/money_pipe/signals/validation.py`에 symbol/direction/leverage/entry/target/stop 파싱과 PRICE_OUTLIER_V1을 구현한다. [FR-004..FR-008]
-- [ ] T031 [P] [US1] `src/money_pipe/risk/policy.py`, `src/money_pipe/risk/reservation.py`에 MANUAL_V1, account-wide open/triggered/fill 예약과 base asset/contract 단일 owner를 구현한다. [SR-012, SR-013]
+- [x] T031 [P] [US1] `src/money_pipe/risk/policy.py`, `src/money_pipe/risk/reservation.py`에 MANUAL_V1, account-wide open/triggered/fill 예약과 base asset/contract 단일 owner를 구현한다. [SR-012, SR-013]
 - [ ] T032 [US1] `src/money_pipe/risk/preview.py`, `src/money_pipe/control/confirmation.py`에 fee/slippage/planned-loss preview, 60초 nonce와 0.5%·state invalidation을 구현한다. [FR-009..FR-013]
 - [ ] T033 [P] [US1] `src/money_pipe/execution/models.py`, `src/money_pipe/execution/state_machine.py`에 intent/leg/order/fill 상태와 dedupe를 구현한다. [FR-018, FR-025]
 - [ ] T034 [US1] `src/money_pipe/execution/protection.py`, `src/money_pipe/execution/accounting.py`에 target allocation, base fee/rebate ledger, `min(ledger,authoritative free+locked)` 종료 상한, non-reversing protection generation과 exit sequence를 구현한다. [FR-014, FR-015, SR-007, SR-012]
