@@ -1,12 +1,12 @@
-"""Immutable execution artifact tuples and live-epoch transitions."""
+"""Immutable execution artifact tuples and atomic live-epoch transitions."""
 
 import hashlib
 import json
 from dataclasses import asdict, dataclass
-from typing import Protocol
 
 from money_pipe.config import is_canonical_sha256_reference
 from money_pipe.promotion.live_lock import LiveLock
+from money_pipe.promotion.state import PromotionSecurityState, relock_promotion_state
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,72 +43,87 @@ class AttestationDecision:
     changed: bool
 
 
-class AttestationStateStore(Protocol):
-    """Durable port for the current immutable execution attestation."""
-
-    def load_current(self) -> ExecutionAttestation | None:
-        """Load the tuple bound before this process instance started."""
-        ...
-
-    def save_current(self, attestation: ExecutionAttestation) -> None:
-        """Persist the current tuple and epoch before promotion continues."""
-        ...
-
-
-class InMemoryAttestationStateStore:
-    """Deterministic shared state-store adapter for unit tests."""
-
-    __slots__ = ("_current",)
-
-    def __init__(self) -> None:
-        self._current: ExecutionAttestation | None = None
-
-    def load_current(self) -> ExecutionAttestation | None:
-        return self._current
-
-    def save_current(self, attestation: ExecutionAttestation) -> None:
-        self._current = attestation
-
-
-def _attestation_id(artifacts: ExecutionArtifactTuple) -> str:
-    canonical = json.dumps(
+def _canonical_artifacts_json(artifacts: ExecutionArtifactTuple) -> str:
+    return json.dumps(
         asdict(artifacts),
         ensure_ascii=True,
         separators=(",", ":"),
         sort_keys=True,
-    ).encode("utf-8")
-    return f"sha256:{hashlib.sha256(canonical).hexdigest()}"
+    )
+
+
+def _attestation_id(canonical_artifacts_json: str) -> str:
+    digest = hashlib.sha256(canonical_artifacts_json.encode("utf-8")).hexdigest()
+    return f"sha256:{digest}"
+
+
+def _artifacts_from_json(canonical_artifacts_json: str) -> ExecutionArtifactTuple:
+    payload: object = json.loads(canonical_artifacts_json)
+    if not isinstance(payload, dict):
+        raise ValueError("invalid_persisted_attestation")
+
+    def required_string(key: str) -> str:
+        value = payload.get(key)
+        if not isinstance(value, str):
+            raise ValueError("invalid_persisted_attestation")
+        return value
+
+    return ExecutionArtifactTuple(
+        build_hash=required_string("build_hash"),
+        gate_adapter_contract_version=required_string("gate_adapter_contract_version"),
+        db_schema_revision=required_string("db_schema_revision"),
+        risk_policy_hash=required_string("risk_policy_hash"),
+        environment=required_string("environment"),
+        hashed_subaccount=required_string("hashed_subaccount"),
+    )
+
+
+def _current_attestation(state: PromotionSecurityState) -> ExecutionAttestation | None:
+    if (
+        state.execution_attestation_id is None
+        or state.execution_artifacts_json is None
+        or state.execution_attestation_epoch is None
+    ):
+        return None
+    return ExecutionAttestation(
+        attestation_id=state.execution_attestation_id,
+        artifacts=_artifacts_from_json(state.execution_artifacts_json),
+        live_epoch=state.execution_attestation_epoch,
+    )
 
 
 class AttestationTracker:
-    """Compare artifact tuples and relock before accepting a changed tuple."""
+    """Compare and bind tuples inside the same transaction as durable relocking."""
 
-    __slots__ = ("_live_lock", "_state_store")
+    __slots__ = ("_live_lock",)
 
-    def __init__(self, live_lock: LiveLock, state_store: AttestationStateStore) -> None:
+    def __init__(self, live_lock: LiveLock) -> None:
         self._live_lock = live_lock
-        self._state_store = state_store
 
     @property
     def current(self) -> ExecutionAttestation | None:
-        return self._state_store.load_current()
+        with self._live_lock._transaction() as state:
+            return _current_attestation(state)
 
     def observe(self, artifacts: ExecutionArtifactTuple) -> AttestationDecision:
-        """Bind the initial tuple or increment and relock when content changes."""
-        current = self._state_store.load_current()
-        if current is not None and self._live_lock.live_epoch < current.live_epoch:
-            raise ValueError("stale_live_epoch_projection")
-        changed = current is not None and current.artifacts != artifacts
-        if changed:
-            self._live_lock.relock("execution_attestation_changed")
+        """Serialize tuple comparison, epoch increment, relock, and binding."""
+        canonical_json = _canonical_artifacts_json(artifacts)
+        attestation_id = _attestation_id(canonical_json)
 
-        if current is None or changed or current.live_epoch != self._live_lock.live_epoch:
-            current = ExecutionAttestation(
-                attestation_id=_attestation_id(artifacts),
-                artifacts=artifacts,
-                live_epoch=self._live_lock.live_epoch,
-            )
-            self._state_store.save_current(current)
+        with self._live_lock._transaction() as state:
+            current = _current_attestation(state)
+            changed = current is not None and state.execution_artifacts_json != canonical_json
+            if changed:
+                relock_promotion_state(state, "execution_attestation_changed")
 
-        self._live_lock.bind_attestation(current.attestation_id)
-        return AttestationDecision(attestation=current, changed=changed)
+            if current is None or changed or current.live_epoch != state.live_epoch:
+                current = ExecutionAttestation(
+                    attestation_id=attestation_id,
+                    artifacts=artifacts,
+                    live_epoch=state.live_epoch,
+                )
+                state.execution_attestation_id = attestation_id
+                state.execution_artifacts_json = canonical_json
+                state.execution_attestation_epoch = state.live_epoch
+
+            return AttestationDecision(attestation=current, changed=changed)

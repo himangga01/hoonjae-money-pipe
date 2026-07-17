@@ -22,8 +22,8 @@
 
 **목적**: 모든 사용자 스토리가 공유하는 fail-closed 설정, Decimal 도메인, 감사, DB와 outbox를 완성한다.
 
-- [ ] T007 [P] `tests/unit/test_config.py`에 testnet URL 허용, live URL 혼입 거부, secret repr 마스킹, withdrawal/wallet 권한 금지·IP allowlist attestation·dedicated subaccount/sole-writer와 evidence 없는 live 거부 테스트를 먼저 작성한다. [SR-001, SR-003, SR-004, SR-012]
-- [ ] T008 `src/money_pipe/config.py`, `src/money_pipe/security/credentials.py`에 Pydantic settings, secret-file 참조, Gate permission/IP/subaccount preflight와 fail-closed live lock을 구현해 T007을 통과시킨다. [SR-004, SR-012]
+- [x] T007 [P] `tests/unit/test_config.py`에 testnet URL 허용, live URL 혼입 거부, secret repr 마스킹, withdrawal/wallet 권한 금지·IP allowlist attestation·dedicated subaccount/sole-writer와 evidence 없는 live 거부 테스트를 먼저 작성한다. [SR-001, SR-003, SR-004, SR-012]
+- [x] T008 `src/money_pipe/config.py`, `src/money_pipe/security/credentials.py`에 Pydantic settings, secret-file 참조, Gate permission/IP/subaccount preflight와 fail-closed live lock을 구현해 T007을 통과시킨다. [SR-004, SR-012]
 - [ ] T009 [P] `tests/unit/domain/test_values.py`에 문자열 기반 Decimal, UTC datetime, 가격·수량 방향별 quantization 속성 테스트를 먼저 작성한다. [FR-029, SR-009]
 - [ ] T010 `src/money_pipe/domain/values.py`, `src/money_pipe/domain/enums.py`, `src/money_pipe/domain/errors.py`에 공통 값·enum·안전 오류를 구현한다.
 - [ ] T011 [P] `tests/security/test_redaction.py`와 `tests/unit/audit/test_chain.py`에 secret 마스킹, 원문 비영속, hash-chain/tombstone 변조 탐지 테스트를 먼저 작성한다. [FR-024, AR-001..AR-004, SC-010]
@@ -34,8 +34,8 @@
 - [ ] T016 `src/money_pipe/persistence/models.py`, `src/money_pipe/persistence/base.py`, `alembic/versions/0001_core_schema.py`에 핵심 SQLAlchemy schema와 active-owner/owned-ledger 제약을 구현한다. [SR-012]
 - [ ] T017 [P] `tests/unit/execution/test_outbox.py`와 `tests/chaos/test_outbox_crash_boundaries.py`에 claim lease, fencing, UNKNOWN_IN_FLIGHT, commit/send/ack 장애와 모든 intent/outbox의 attestation/live/risk epoch 보존·노출 증가 직전 current 재검사 테스트를 먼저 작성한다. [FR-026, VR-007, RR-007, RR-008, SC-012]
 - [ ] T018 `src/money_pipe/execution/outbox.py`, `src/money_pipe/execution/dispatcher.py`, `src/money_pipe/persistence/repository.py`에 transactional outbox, 단일 fenced dispatcher와 attestation/live/risk epoch pre-send 비교를 구현한다. [VR-007]
-- [ ] T019 [P] `tests/unit/promotion/test_attestation.py`, `tests/security/test_step_up_core.py`에 build/adapter/schema/policy/environment/account tuple 변경 시 epoch 증가·relock과 30초·one-operation·time-step replay·lockout 테스트를 먼저 작성한다. [SR-008, VR-007]
-- [ ] T020 `src/money_pipe/promotion/attestation.py`, `src/money_pipe/promotion/live_lock.py`, `src/money_pipe/promotion/step_up.py`에 execution attestation, TOTP provider port와 evidence 없는 unlock 거부를 구현한다. [SR-008]
+- [x] T019 [P] `tests/unit/promotion/test_attestation.py`, `tests/security/test_step_up_core.py`에 build/adapter/schema/policy/environment/account tuple 변경 시 epoch 증가·relock과 30초·one-operation·time-step replay·lockout 테스트를 먼저 작성한다. [SR-008, VR-007]
+- [x] T020 `src/money_pipe/promotion/attestation.py`, `src/money_pipe/promotion/live_lock.py`, `src/money_pipe/promotion/step_up.py`에 execution attestation, TOTP provider port와 evidence 없는 unlock 거부를 구현한다. [SR-008]
 - [ ] T021 [P] `src/money_pipe/observability/logging.py`와 `tests/security/test_logging_secrets.py`에 allowlisted ID만 포함하는 structlog JSON processor와 비밀 누출 검사를 구현한다. [SC-010]
 
 **검문점**: `uv run pytest tests/unit tests/property tests/security -q`가 통과하고 live unlock은 항상 거부된다.

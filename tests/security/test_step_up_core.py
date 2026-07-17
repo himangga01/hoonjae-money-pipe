@@ -1,15 +1,21 @@
 """Vault-backed step-up boundary, expiry, replay, and lockout tests."""
 
+from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
-from threading import Barrier
+from datetime import UTC, datetime, timedelta, timezone
+from threading import Barrier, Event
 
 import pytest
 
 from money_pipe.promotion.live_lock import LiveLock, LiveState
+from money_pipe.promotion.state import (
+    InMemoryPromotionStateStore,
+    PromotionSecurityState,
+    PromotionStateStore,
+)
 from money_pipe.promotion.step_up import (
-    InMemoryStepUpStateStore,
     NewExposurePausedError,
     StepUpChallenge,
     StepUpExpiredError,
@@ -19,6 +25,7 @@ from money_pipe.promotion.step_up import (
     StepUpRecoveryAction,
     StepUpReplayError,
     StepUpService,
+    StepUpTimeError,
     StepUpVerificationError,
     TotpVerification,
 )
@@ -64,15 +71,54 @@ class BarrierTotpProvider:
         return TotpVerification(accepted=True, time_step_hash=TIME_STEP_HASH)
 
 
+@dataclass(slots=True)
+class ControlledRejectProvider:
+    """Hold one rejected verification until a later one has committed."""
+
+    early_entered: Event
+    release_early: Event
+
+    def verify(self, one_time_code: str, *, at: datetime) -> TotpVerification:
+        del at
+        if one_time_code == "synthetic-early-rejection":
+            self.early_entered.set()
+            if not self.release_early.wait(timeout=5):
+                raise RuntimeError("synthetic-coordination-timeout")
+        return TotpVerification(accepted=False, time_step_hash=None)
+
+
+class SyntheticCommitError(RuntimeError):
+    """Represent a transaction commit failure after domain mutation."""
+
+
+@dataclass(slots=True)
+class FailingCommitPromotionStateStore:
+    """Inject one commit failure while preserving the real store transaction."""
+
+    delegate: InMemoryPromotionStateStore
+    fail_next_commit: bool = False
+
+    @contextmanager
+    def transaction(self) -> Iterator[PromotionSecurityState]:
+        with self.delegate.transaction() as state:
+            yield state
+            if self.fail_next_commit:
+                self.fail_next_commit = False
+                raise SyntheticCommitError("synthetic_commit_failure")
+
+
 def _service(
     provider: FakeTotpProvider | None = None,
     lock: LiveLock | None = None,
-    state_store: InMemoryStepUpStateStore | None = None,
+    state_store: PromotionStateStore | None = None,
 ) -> StepUpService:
+    if lock is None:
+        lock = (
+            LiveLock.from_state_store(state_store) if state_store is not None else LiveLock.locked()
+        )
     return StepUpService(
         provider or FakeTotpProvider(),
-        lock or LiveLock.locked(),
-        state_store=state_store or InMemoryStepUpStateStore(),
+        lock,
     )
 
 
@@ -116,6 +162,30 @@ def test_step_up_challenge_expires_at_thirty_seconds() -> None:
         )
 
 
+@pytest.mark.parametrize(
+    "invalid_now",
+    [
+        NOW.replace(tzinfo=None),
+        datetime(2026, 7, 12, 21, 0, tzinfo=timezone(timedelta(hours=9))),
+    ],
+)
+def test_step_up_rejects_non_utc_time(invalid_now: datetime) -> None:
+    service = _service()
+
+    with pytest.raises(StepUpTimeError, match="utc_time_required"):
+        _challenge(service, now=invalid_now)
+
+
+def test_step_up_rejects_time_regression_across_service_instances() -> None:
+    state_store = InMemoryPromotionStateStore.locked()
+    first = _service(state_store=state_store)
+    second = _service(state_store=state_store)
+    _challenge(first, now=NOW + timedelta(seconds=1))
+
+    with pytest.raises(StepUpTimeError, match="time_regression"):
+        _challenge(second, now=NOW)
+
+
 def test_step_up_rejects_an_operation_other_than_the_challenge_operation() -> None:
     service = _service()
     challenge = _challenge(service)
@@ -151,16 +221,16 @@ def test_consumed_challenge_cannot_be_reused() -> None:
 def test_consumed_totp_time_step_cannot_authorize_a_second_challenge() -> None:
     service = _service()
     first = _challenge(service)
-    second = _challenge(
-        service,
-        now=NOW + timedelta(seconds=1),
-        operation=StepUpOperation.RISK_LIMIT_INCREASE,
-    )
     service.verify_and_consume(
         first,
         operation=StepUpOperation.LIVE_UNLOCK,
         one_time_code="synthetic-valid-code",
         now=NOW,
+    )
+    second = _challenge(
+        service,
+        now=NOW + timedelta(seconds=1),
+        operation=StepUpOperation.RISK_LIMIT_INCREASE,
     )
 
     with pytest.raises(StepUpReplayError, match="time_step_replayed"):
@@ -238,19 +308,92 @@ def test_lockout_and_new_exposure_pause_expire_after_fifteen_minutes() -> None:
     assert service.new_exposure_paused(lockout_end) is False
 
 
+def test_out_of_order_failure_completion_cannot_shorten_lockout() -> None:
+    early_entered = Event()
+    release_early = Event()
+    provider = ControlledRejectProvider(early_entered, release_early)
+    service = _service(provider=provider)
+
+    for second in range(4):
+        attempt_at = NOW + timedelta(milliseconds=second)
+        with pytest.raises(StepUpVerificationError, match="verification_failed"):
+            service.verify_and_consume(
+                _challenge(service, now=attempt_at),
+                operation=StepUpOperation.LIVE_UNLOCK,
+                one_time_code="synthetic-rejected-code",
+                now=attempt_at,
+            )
+
+    early_challenge = _challenge(service, now=NOW + timedelta(seconds=1))
+
+    def finish_early_request() -> None:
+        with pytest.raises(StepUpTimeError, match="time_regression"):
+            service.verify_and_consume(
+                early_challenge,
+                operation=StepUpOperation.LIVE_UNLOCK,
+                one_time_code="synthetic-early-rejection",
+                now=NOW + timedelta(seconds=1),
+            )
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        early_future = executor.submit(finish_early_request)
+        assert early_entered.wait(timeout=5)
+        late_at = NOW + timedelta(seconds=20)
+        late_challenge = _challenge(service, now=late_at)
+        with pytest.raises(StepUpLockedError, match="step_up_locked"):
+            service.verify_and_consume(
+                late_challenge,
+                operation=StepUpOperation.LIVE_UNLOCK,
+                one_time_code="synthetic-late-rejection",
+                now=late_at,
+            )
+        locked_until = service.locked_until
+        release_early.set()
+        early_future.result(timeout=5)
+
+    assert locked_until == late_at + timedelta(minutes=15)
+    assert service.locked_until == locked_until
+
+
 @pytest.mark.parametrize(
     "action",
     [StepUpRecoveryAction.RECOVERY, StepUpRecoveryAction.REBINDING],
 )
 def test_recovery_or_rebinding_relocks_live(action: StepUpRecoveryAction) -> None:
-    live_lock = LiveLock.candidate_for_evidence_review(live_epoch=11)
-    service = _service(lock=live_lock)
+    state_store = InMemoryPromotionStateStore.candidate(live_epoch=11)
+    live_locks = (
+        LiveLock.from_state_store(state_store),
+        LiveLock.from_state_store(state_store),
+    )
+    service = _service(lock=live_locks[0])
 
     service.recover_or_rebind(action)
 
-    assert live_lock.state is LiveState.LOCKED
-    assert live_lock.live_epoch == 12
-    assert live_lock.reason_code == f"step_up_{action.value}"
+    assert all(live_lock.state is LiveState.LOCKED for live_lock in live_locks)
+    assert all(live_lock.live_epoch == 12 for live_lock in live_locks)
+    assert all(live_lock.reason_code == f"step_up_{action.value}" for live_lock in live_locks)
+
+
+def test_recovery_commit_failure_rolls_back_challenge_and_live_relock() -> None:
+    delegate = InMemoryPromotionStateStore.candidate(live_epoch=11)
+    state_store = FailingCommitPromotionStateStore(delegate)
+    live_lock = LiveLock.from_state_store(state_store)
+    service = _service(lock=live_lock)
+    challenge = _challenge(service)
+    state_store.fail_next_commit = True
+
+    with pytest.raises(SyntheticCommitError, match="synthetic_commit_failure"):
+        service.recover_or_rebind(StepUpRecoveryAction.RECOVERY)
+
+    assert live_lock.state is LiveState.CANDIDATE
+    assert live_lock.live_epoch == 11
+    authorization = service.verify_and_consume(
+        challenge,
+        operation=StepUpOperation.LIVE_UNLOCK,
+        one_time_code="synthetic-valid-code",
+        now=NOW,
+    )
+    assert authorization.challenge_hash == challenge.challenge_hash
 
 
 def test_step_up_errors_do_not_disclose_the_supplied_code() -> None:
@@ -312,16 +455,16 @@ def test_provider_time_step_requires_a_canonical_hash() -> None:
 
 
 def test_consumed_time_step_survives_service_recreation() -> None:
-    state_store = InMemoryStepUpStateStore()
+    state_store = InMemoryPromotionStateStore.locked()
     provider = FakeTotpProvider()
-    first_service = StepUpService(provider, LiveLock.locked(), state_store=state_store)
+    first_service = StepUpService(provider, LiveLock.from_state_store(state_store))
     first_service.verify_and_consume(
         _challenge(first_service),
         operation=StepUpOperation.LIVE_UNLOCK,
         one_time_code="synthetic-valid-code",
         now=NOW,
     )
-    recreated_service = StepUpService(provider, LiveLock.locked(), state_store=state_store)
+    recreated_service = StepUpService(provider, LiveLock.from_state_store(state_store))
 
     with pytest.raises(StepUpReplayError, match="time_step_replayed"):
         recreated_service.verify_and_consume(
@@ -333,10 +476,10 @@ def test_consumed_time_step_survives_service_recreation() -> None:
 
 
 def test_failure_window_and_lockout_are_shared_across_service_instances() -> None:
-    state_store = InMemoryStepUpStateStore()
+    state_store = InMemoryPromotionStateStore.locked()
     services = (
-        StepUpService(FakeTotpProvider(), LiveLock.locked(), state_store=state_store),
-        StepUpService(FakeTotpProvider(), LiveLock.locked(), state_store=state_store),
+        StepUpService(FakeTotpProvider(), LiveLock.from_state_store(state_store)),
+        StepUpService(FakeTotpProvider(), LiveLock.from_state_store(state_store)),
     )
 
     for second in range(5):
@@ -355,15 +498,15 @@ def test_failure_window_and_lockout_are_shared_across_service_instances() -> Non
 
 
 def test_shared_store_atomically_consumes_a_time_step_across_services() -> None:
-    state_store = InMemoryStepUpStateStore()
+    state_store = InMemoryPromotionStateStore.locked()
     provider = BarrierTotpProvider(Barrier(2))
     services = (
-        StepUpService(provider, LiveLock.locked(), state_store=state_store),
-        StepUpService(provider, LiveLock.locked(), state_store=state_store),
+        StepUpService(provider, LiveLock.from_state_store(state_store)),
+        StepUpService(provider, LiveLock.from_state_store(state_store)),
     )
     challenges = (
         _challenge(services[0], now=NOW),
-        _challenge(services[1], now=NOW + timedelta(seconds=1)),
+        _challenge(services[1], now=NOW),
     )
 
     def verify(service: StepUpService, challenge: StepUpChallenge, now: datetime) -> str:
@@ -385,7 +528,7 @@ def test_shared_store_atomically_consumes_a_time_step_across_services() -> None:
                 verify,
                 services[1],
                 challenges[1],
-                NOW + timedelta(seconds=1),
+                NOW,
             ),
         )
 
@@ -396,7 +539,6 @@ def test_vault_provider_failure_is_a_generic_verification_rejection() -> None:
     service = StepUpService(
         UnavailableTotpProvider(),
         LiveLock.locked(),
-        state_store=InMemoryStepUpStateStore(),
     )
 
     with pytest.raises(StepUpVerificationError, match="verification_failed") as captured:
