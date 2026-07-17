@@ -24,12 +24,12 @@
 
 - [x] T007 [P] `tests/unit/test_config.py`에 testnet URL 허용, live URL 혼입 거부, secret repr 마스킹, withdrawal/wallet 권한 금지·IP allowlist attestation·dedicated subaccount/sole-writer와 evidence 없는 live 거부 테스트를 먼저 작성한다. [SR-001, SR-003, SR-004, SR-012]
 - [x] T008 `src/money_pipe/config.py`, `src/money_pipe/security/credentials.py`에 Pydantic settings, secret-file 참조, Gate permission/IP/subaccount preflight와 fail-closed live lock을 구현해 T007을 통과시킨다. [SR-004, SR-012]
-- [ ] T009 [P] `tests/unit/domain/test_values.py`에 문자열 기반 Decimal, UTC datetime, 가격·수량 방향별 quantization 속성 테스트를 먼저 작성한다. [FR-029, SR-009]
-- [ ] T010 `src/money_pipe/domain/values.py`, `src/money_pipe/domain/enums.py`, `src/money_pipe/domain/errors.py`에 공통 값·enum·안전 오류를 구현한다.
+- [x] T009 [P] `tests/unit/domain/test_values.py`에 문자열 기반 Decimal, UTC datetime, 가격·수량 방향별 quantization 속성 테스트를 먼저 작성한다. [FR-029, SR-009]
+- [x] T010 `src/money_pipe/domain/values.py`, `src/money_pipe/domain/enums.py`, `src/money_pipe/domain/errors.py`에 공통 값·enum·안전 오류를 구현한다.
 - [ ] T011 [P] `tests/security/test_redaction.py`와 `tests/unit/audit/test_chain.py`에 secret 마스킹, 원문 비영속, hash-chain/tombstone 변조 탐지 테스트를 먼저 작성한다. [FR-024, AR-001..AR-004, SC-010]
 - [ ] T012 `src/money_pipe/audit/redaction.py`, `src/money_pipe/audit/chain.py`, `src/money_pipe/audit/models.py`에 redaction과 append-only hash chain을 구현한다.
-- [ ] T013 [P] `tests/unit/execution/test_logical_submission.py`에 RFC 8785 tuple, explicit null, retry-number 제외, `t-h1` 26자 base32와 충돌 거부 테스트를 먼저 작성한다. [FR-030]
-- [ ] T014 `src/money_pipe/execution/identity.py`에 canonical logical submission과 deterministic Gate client text mapping을 구현한다.
+- [x] T013 [P] `tests/unit/execution/test_logical_submission.py`에 RFC 8785 tuple, explicit null, retry-number 제외, `t-h1` 26자 base32와 충돌 거부 테스트를 먼저 작성한다. [FR-030]
+- [x] T014 `src/money_pipe/execution/identity.py`에 canonical logical submission과 deterministic Gate client text mapping을 구현한다.
 - [ ] T015 [P] `tests/contract/persistence/test_schema_contract.py`, `tests/integration/postgres/test_atomic_outbox.py`에 NUMERIC, unique fill/update/outbox/client ID, active spot/contract owner·partial fenced-close index, strategy/data provenance, audit/TTL/anchor, attestation epoch와 실제 PostgreSQL transaction rollback/stale-owner 계약 테스트를 먼저 작성한다. [FR-018, FR-021, FR-022, FR-025, SR-012, RR-007, AR-001..AR-004]
 - [ ] T016 `src/money_pipe/persistence/models.py`, `src/money_pipe/persistence/base.py`, `alembic/versions/0001_core_schema.py`에 핵심 SQLAlchemy schema와 active-owner/owned-ledger 제약을 구현한다. [SR-012]
 - [ ] T017 [P] `tests/unit/execution/test_outbox.py`와 `tests/chaos/test_outbox_crash_boundaries.py`에 claim lease, fencing, UNKNOWN_IN_FLIGHT, commit/send/ack 장애와 모든 intent/outbox의 attestation/live/risk epoch 보존·노출 증가 직전 current 재검사 테스트를 먼저 작성한다. [FR-026, VR-007, RR-007, RR-008, SC-012]
