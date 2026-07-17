@@ -48,8 +48,8 @@
 
 ### US1 테스트 우선
 
-- [ ] T022 [P] [US1] `tests/fixtures/signals/{vvv,astr_outlier,krw_mutation}.txt`와 `tests/unit/signals/test_golden_signals.py`에 golden parser 테스트를 먼저 작성한다. [FR-002..FR-005, SC-002]
-- [ ] T023 [P] [US1] `tests/property/test_signal_invariants.py`에 KRW zero influence, price ladder, leverage, market cardinality와 PRICE_OUTLIER_V1 속성 테스트를 먼저 작성한다. [FR-003, FR-005..FR-008]
+- [x] T022 [P] [US1] `tests/fixtures/signals/{vvv,astr_outlier,krw_mutation}.txt`와 `tests/unit/signals/test_golden_signals.py`에 golden parser 테스트를 먼저 작성한다. [FR-002..FR-005, SC-002]
+- [x] T023 [P] [US1] `tests/property/test_signal_invariants.py`에 KRW zero influence, price ladder, leverage, market cardinality와 PRICE_OUTLIER_V1 속성 테스트를 먼저 작성한다. [FR-003, FR-005..FR-008]
 - [ ] T024 [P] [US1] `tests/unit/risk/test_manual_policy.py`, `tests/property/test_risk_invariants.py`에 MANUAL_V1 한도·예약·계정 상태 재검사, futures 유지증거금·청산 거리·gap stress·mark-price stop과 보수적 buffer 테스트를 먼저 작성한다. [FR-008..FR-013, SR-011, SR-013]
 - [ ] T025 [P] [US1] `tests/unit/execution/test_intent_state.py`, `tests/property/test_execution_state_machine.py`에 허용/금지 intent 전이와 fill dedupe 테스트를 먼저 작성한다. [FR-018, FR-025]
 - [ ] T026 [P] [US1] `tests/unit/execution/test_targets_and_stop.py`에 실제 fill 균등 target, residue, cancel/fill race, late fill, 비반전 reduce/stop과 venue 무응답 latched-critical·반복 잔량 보고 테스트를 먼저 작성한다. [FR-014, FR-015, SR-007, RR-003, RR-005, SC-009]
@@ -58,8 +58,8 @@
 
 ### US1 구현
 
-- [ ] T029 [P] [US1] `src/money_pipe/signals/models.py`, `src/money_pipe/signals/blocks.py`에 source span과 USDT/KRW block 분리를 구현한다. [FR-002, FR-003]
-- [ ] T030 [US1] `src/money_pipe/signals/parser.py`, `src/money_pipe/signals/validation.py`에 symbol/direction/leverage/entry/target/stop 파싱과 PRICE_OUTLIER_V1을 구현한다. [FR-004..FR-008]
+- [x] T029 [P] [US1] `src/money_pipe/signals/models.py`, `src/money_pipe/signals/blocks.py`에 source span과 USDT/KRW block 분리를 구현한다. [FR-002, FR-003]
+- [x] T030 [US1] `src/money_pipe/signals/parser.py`, `src/money_pipe/signals/validation.py`에 symbol/direction/leverage/entry/target/stop 파싱과 PRICE_OUTLIER_V1을 구현한다. [FR-004..FR-008]
 - [ ] T031 [P] [US1] `src/money_pipe/risk/policy.py`, `src/money_pipe/risk/reservation.py`에 MANUAL_V1, account-wide open/triggered/fill 예약과 base asset/contract 단일 owner를 구현한다. [SR-012, SR-013]
 - [ ] T032 [US1] `src/money_pipe/risk/preview.py`, `src/money_pipe/control/confirmation.py`에 fee/slippage/planned-loss preview, 60초 nonce와 0.5%·state invalidation을 구현한다. [FR-009..FR-013]
 - [ ] T033 [P] [US1] `src/money_pipe/execution/models.py`, `src/money_pipe/execution/state_machine.py`에 intent/leg/order/fill 상태와 dedupe를 구현한다. [FR-018, FR-025]

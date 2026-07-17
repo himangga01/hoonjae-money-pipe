@@ -1,0 +1,18 @@
+VVV signal
+/USDT
+symbol: VVV_USDT
+direction: LONG
+market: PERPETUAL
+leverage: 4-5
+entry: 0.0048 @ 50%
+entry: 0.0044 @ 50%
+target: 0.0054
+target: 0.0060
+target: 0.0068
+stop: 0.0039
+condition: quoted or current
+/KRW
+symbol: MUTATED_KRW_ONLY
+entry: 123456789 @ 17%
+target: 987654321
+stop: 42
