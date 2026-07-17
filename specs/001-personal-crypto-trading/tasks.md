@@ -50,10 +50,10 @@
 
 - [x] T022 [P] [US1] `tests/fixtures/signals/{vvv,astr_outlier,krw_mutation}.txt`와 `tests/unit/signals/test_golden_signals.py`에 golden parser 테스트를 먼저 작성한다. [FR-002..FR-005, SC-002]
 - [x] T023 [P] [US1] `tests/property/test_signal_invariants.py`에 KRW zero influence, price ladder, leverage, market cardinality와 PRICE_OUTLIER_V1 속성 테스트를 먼저 작성한다. [FR-003, FR-005..FR-008]
-- [ ] T024 [P] [US1] `tests/unit/risk/test_manual_policy.py`, `tests/property/test_risk_invariants.py`에 MANUAL_V1 한도·예약·계정 상태 재검사, futures 유지증거금·청산 거리·gap stress·mark-price stop과 보수적 buffer 테스트를 먼저 작성한다. [FR-008..FR-013, SR-011, SR-013]
-- [ ] T025 [P] [US1] `tests/unit/execution/test_intent_state.py`, `tests/property/test_execution_state_machine.py`에 허용/금지 intent 전이와 fill dedupe 테스트를 먼저 작성한다. [FR-018, FR-025]
-- [ ] T026 [P] [US1] `tests/unit/execution/test_targets_and_stop.py`에 실제 fill 균등 target, residue, cancel/fill race, late fill, 비반전 reduce/stop과 venue 무응답 latched-critical·반복 잔량 보고 테스트를 먼저 작성한다. [FR-014, FR-015, SR-007, RR-003, RR-005, SC-009]
-- [ ] T027 [P] [US1] `tests/contract/gate/test_rest_signing.py`, `tests/contract/gate/test_market_contract.py`, `tests/contract/gate/test_trigger_recovery.py`에 exact body 서명, testnet host, market/leverage/isolated readback, rounding·reduce-only, trigger parent/child timeout fingerprint와 모호 replacement 금지 테스트를 먼저 작성한다. [FR-008, FR-026..FR-030, SR-007, SR-011]
+- [x] T024 [P] [US1] `tests/unit/risk/test_manual_policy.py`, `tests/property/test_risk_invariants.py`에 MANUAL_V1 한도·예약·계정 상태 재검사, futures 유지증거금·청산 거리·gap stress·mark-price stop과 보수적 buffer 테스트를 먼저 작성한다. [FR-008..FR-013, SR-011, SR-013]
+- [x] T025 [P] [US1] `tests/unit/execution/test_intent_state.py`, `tests/property/test_execution_state_machine.py`에 허용/금지 intent 전이와 fill dedupe 테스트를 먼저 작성한다. [FR-018, FR-025]
+- [x] T026 [P] [US1] `tests/unit/execution/test_targets_and_stop.py`에 실제 fill 균등 target, residue, cancel/fill race, late fill, 비반전 reduce/stop과 venue 무응답 latched-critical·반복 잔량 보고 테스트를 먼저 작성한다. [FR-014, FR-015, SR-007, RR-003, RR-005, SC-009]
+- [x] T027 [P] [US1] `tests/contract/gate/test_rest_signing.py`, `tests/contract/gate/test_market_contract.py`, `tests/contract/gate/test_trigger_recovery.py`에 exact body 서명, testnet host, market/leverage/isolated readback, rounding·reduce-only, trigger parent/child timeout fingerprint와 모호 replacement 금지 테스트를 먼저 작성한다. [FR-008, FR-026..FR-030, SR-007, SR-011]
 - [ ] T028 [US1] `tests/integration/test_manual_signal_journey.py`, `tests/security/test_order_authority_boundary.py`에 parse→preview→confirm→persist→fake Gate→reconcile→report 여정과 AI/parser/임의 producer의 dispatcher·outbox 직접 호출 거부 테스트를 먼저 작성한다. [US1, SR-002]
 
 ### US1 구현
@@ -61,11 +61,11 @@
 - [x] T029 [P] [US1] `src/money_pipe/signals/models.py`, `src/money_pipe/signals/blocks.py`에 source span과 USDT/KRW block 분리를 구현한다. [FR-002, FR-003]
 - [x] T030 [US1] `src/money_pipe/signals/parser.py`, `src/money_pipe/signals/validation.py`에 symbol/direction/leverage/entry/target/stop 파싱과 PRICE_OUTLIER_V1을 구현한다. [FR-004..FR-008]
 - [x] T031 [P] [US1] `src/money_pipe/risk/policy.py`, `src/money_pipe/risk/reservation.py`에 MANUAL_V1, account-wide open/triggered/fill 예약과 base asset/contract 단일 owner를 구현한다. [SR-012, SR-013]
-- [ ] T032 [US1] `src/money_pipe/risk/preview.py`, `src/money_pipe/control/confirmation.py`에 fee/slippage/planned-loss preview, 60초 nonce와 0.5%·state invalidation을 구현한다. [FR-009..FR-013]
-- [ ] T033 [P] [US1] `src/money_pipe/execution/models.py`, `src/money_pipe/execution/state_machine.py`에 intent/leg/order/fill 상태와 dedupe를 구현한다. [FR-018, FR-025]
-- [ ] T034 [US1] `src/money_pipe/execution/protection.py`, `src/money_pipe/execution/accounting.py`에 target allocation, base fee/rebate ledger, `min(ledger,authoritative free+locked)` 종료 상한, non-reversing protection generation과 exit sequence를 구현한다. [FR-014, FR-015, SR-007, SR-012]
-- [ ] T035 [P] [US1] `src/money_pipe/exchange/gate/signing.py`, `src/money_pipe/exchange/gate/models.py`에 Gate REST 서명과 DTO 변환을 구현한다.
-- [ ] T036 [US1] `src/money_pipe/exchange/gate/client.py`, `src/money_pipe/exchange/gate/market.py`에 testnet-only REST port, leverage/risk-tier·isolated/auto-add-margin readback, trigger parent/child 조회와 모호 결과 재조정을 구현한다. [FR-008, FR-026..FR-030, SR-011]
+- [x] T032 [US1] `src/money_pipe/risk/preview.py`, `src/money_pipe/control/confirmation.py`에 fee/slippage/planned-loss preview, 60초 nonce와 0.5%·state invalidation을 구현한다. [FR-009..FR-013]
+- [x] T033 [P] [US1] `src/money_pipe/execution/models.py`, `src/money_pipe/execution/state_machine.py`에 intent/leg/order/fill 상태와 dedupe를 구현한다. [FR-018, FR-025]
+- [x] T034 [US1] `src/money_pipe/execution/protection.py`, `src/money_pipe/execution/accounting.py`에 target allocation, base fee/rebate ledger, `min(ledger,authoritative free+locked)` 종료 상한, non-reversing protection generation과 exit sequence를 구현한다. [FR-014, FR-015, SR-007, SR-012]
+- [x] T035 [P] [US1] `src/money_pipe/exchange/gate/signing.py`, `src/money_pipe/exchange/gate/models.py`에 Gate REST 서명과 DTO 변환을 구현한다.
+- [x] T036 [US1] `src/money_pipe/exchange/gate/client.py`, `src/money_pipe/exchange/gate/market.py`에 testnet-only REST port, leverage/risk-tier·isolated/auto-add-margin readback, trigger parent/child 조회와 모호 결과 재조정을 구현한다. [FR-008, FR-026..FR-030, SR-011]
 - [ ] T037 [US1] `src/money_pipe/execution/manual_service.py`, `src/money_pipe/control/telegram/manual_router.py`에 최소 Telegram auth ingress, confirmation 소비, AI/임의 producer의 dispatcher 직접 접근 차단, intent+outbox atomic persistence와 fake/testnet dispatch를 조립한다. [FR-010..FR-019, SR-002]
 - [ ] T038 [US1] `src/money_pipe/reporting/preview.py`, `src/money_pipe/reporting/trade.py`에 환경·모드·market·live-lock·risk 잔여량을 포함한 secret-safe 보고를 구현한다. [FR-010, FR-017]
 

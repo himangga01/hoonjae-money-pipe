@@ -1,0 +1,301 @@
+"""Single-use, state-bound confirmation records for manual previews."""
+
+import hashlib
+import secrets
+from collections.abc import Callable
+from dataclasses import dataclass, replace
+from datetime import datetime
+from enum import StrEnum
+from threading import RLock
+from typing import Protocol, runtime_checkable
+
+from money_pipe.domain.errors import UtcDatetimeError
+from money_pipe.domain.values import ensure_utc
+from money_pipe.risk.preview import (
+    OrderPreview,
+    PreviewContext,
+    Quote,
+    adverse_price_exceeded,
+    preview_price_ladder_valid,
+    price_ladder_crossed,
+    quote_validation_error,
+)
+
+
+class ConfirmationStatus(StrEnum):
+    """Closed lifecycle for a confirmation nonce."""
+
+    PENDING = "PENDING"
+    CONSUMED = "CONSUMED"
+    EXPIRED = "EXPIRED"
+    INVALIDATED = "INVALIDATED"
+
+
+class ConfirmationError(ValueError):
+    """Stable, secret-safe confirmation rejection."""
+
+
+@dataclass(frozen=True, slots=True)
+class Confirmation:
+    """Persistable confirmation state; nonce material itself is never retained."""
+
+    preview_id: str
+    nonce_hash: str
+    preview_hash: str
+    context_hash: str
+    telegram_receipt_ref: str
+    expires_at: datetime
+    status: ConfirmationStatus
+    confirmed_at: datetime
+    consumed_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class IssuedConfirmation:
+    """One callback nonce and its non-secret record reference."""
+
+    nonce: str
+    preview_id: str
+    expires_at: datetime
+
+
+@runtime_checkable
+class ConfirmationStore(Protocol):
+    """CAS persistence port required from the durable T037 adapter."""
+
+    def create(self, confirmation: Confirmation) -> bool:
+        """Atomically create unique preview and nonce references."""
+
+    def get_by_nonce_hash(self, nonce_hash: str) -> Confirmation | None:
+        """Read a confirmation by non-secret nonce digest."""
+
+    def compare_and_set(
+        self,
+        nonce_hash: str,
+        expected_status: ConfirmationStatus,
+        updated: Confirmation,
+    ) -> bool:
+        """Atomically persist a one-way status transition if status still matches."""
+
+    def status_by_preview_id(self, preview_id: str) -> ConfirmationStatus | None:
+        """Read status through a non-secret preview reference."""
+
+
+class InMemoryConfirmationStore:
+    """Process-local CAS reference; it makes no durability claim."""
+
+    def __init__(self) -> None:
+        self._lock = RLock()
+        self._by_nonce_hash: dict[str, Confirmation] = {}
+        self._by_preview_id: dict[str, str] = {}
+
+    def create(self, confirmation: Confirmation) -> bool:
+        """Create both unique indexes under one process-local lock."""
+        with self._lock:
+            if (
+                confirmation.nonce_hash in self._by_nonce_hash
+                or confirmation.preview_id in self._by_preview_id
+            ):
+                return False
+            self._by_nonce_hash[confirmation.nonce_hash] = confirmation
+            self._by_preview_id[confirmation.preview_id] = confirmation.nonce_hash
+            return True
+
+    def get_by_nonce_hash(self, nonce_hash: str) -> Confirmation | None:
+        """Return the immutable current record under the store lock."""
+        with self._lock:
+            return self._by_nonce_hash.get(nonce_hash)
+
+    def compare_and_set(
+        self,
+        nonce_hash: str,
+        expected_status: ConfirmationStatus,
+        updated: Confirmation,
+    ) -> bool:
+        """Transition one record only when its observed state remains current."""
+        with self._lock:
+            current = self._by_nonce_hash.get(nonce_hash)
+            if current is None or current.status is not expected_status:
+                return False
+            if current.preview_id != updated.preview_id or current.nonce_hash != updated.nonce_hash:
+                return False
+            self._by_nonce_hash[nonce_hash] = updated
+            return True
+
+    def status_by_preview_id(self, preview_id: str) -> ConfirmationStatus | None:
+        """Read current state without exposing the nonce digest."""
+        with self._lock:
+            nonce_hash = self._by_preview_id.get(preview_id)
+            if nonce_hash is None:
+                return None
+            return self._by_nonce_hash[nonce_hash].status
+
+
+class ConfirmationBook:
+    """Confirmation service whose transitions depend on a CAS-capable store."""
+
+    def __init__(
+        self,
+        *,
+        nonce_factory: Callable[[], str] | None = None,
+        store: ConfirmationStore | None = None,
+    ) -> None:
+        self._nonce_factory = nonce_factory or (lambda: secrets.token_urlsafe(32))
+        self._store = store or InMemoryConfirmationStore()
+
+    @property
+    def store(self) -> ConfirmationStore:
+        """Expose the persistence contract for adapter composition and tests."""
+        return self._store
+
+    def issue(
+        self,
+        preview: OrderPreview,
+        now: datetime,
+        *,
+        telegram_receipt_ref: str,
+    ) -> IssuedConfirmation:
+        """Issue one nonce cryptographically bound to the exact preview and receipt."""
+        _require_utc(now)
+        if now < preview.created_at:
+            raise ConfirmationError("time_regression")
+        if now >= preview.expires_at:
+            raise ConfirmationError("preview_expired")
+        if not telegram_receipt_ref:
+            raise ConfirmationError("telegram_receipt_ref_required")
+        nonce = self._nonce_factory()
+        if not nonce:
+            raise ConfirmationError("nonce_required")
+        nonce_hash = _nonce_hash(nonce)
+        confirmation = Confirmation(
+            preview_id=preview.preview_id,
+            nonce_hash=nonce_hash,
+            preview_hash=preview.preview_hash,
+            context_hash=preview.context_hash,
+            telegram_receipt_ref=telegram_receipt_ref,
+            expires_at=preview.expires_at,
+            status=ConfirmationStatus.PENDING,
+            confirmed_at=now,
+        )
+        if not self._store.create(confirmation):
+            if self._store.status_by_preview_id(preview.preview_id) is not None:
+                raise ConfirmationError("confirmation_already_issued")
+            raise ConfirmationError("nonce_collision")
+        return IssuedConfirmation(
+            nonce=nonce,
+            preview_id=preview.preview_id,
+            expires_at=preview.expires_at,
+        )
+
+    def consume(
+        self,
+        *,
+        preview: OrderPreview,
+        nonce: str,
+        current_quote: Quote,
+        current_context: PreviewContext,
+        now: datetime,
+    ) -> Confirmation:
+        """Consume through one CAS after all state, clock, and market rechecks."""
+        _require_utc(now)
+        nonce_hash = _nonce_hash(nonce)
+        confirmation = self._store.get_by_nonce_hash(nonce_hash)
+        if confirmation is None:
+            raise ConfirmationError("confirmation_not_found")
+        _raise_terminal_status(confirmation)
+        if now < preview.created_at or now < confirmation.confirmed_at:
+            self._invalidate(confirmation, "time_regression")
+        if now >= confirmation.expires_at:
+            self._transition_or_raise(
+                confirmation,
+                status=ConfirmationStatus.EXPIRED,
+                reason="confirmation_expired",
+            )
+        if (
+            confirmation.preview_id != preview.preview_id
+            or confirmation.preview_hash != preview.preview_hash
+        ):
+            raise ConfirmationError("preview_mismatch")
+        if confirmation.context_hash != current_context.context_hash:
+            self._invalidate(confirmation, "context_changed")
+        quote_error = quote_validation_error(
+            current_quote,
+            now,
+            not_before=preview.quote.captured_at,
+        )
+        if quote_error is not None:
+            reason = "quote_stale" if quote_error == "quote_stale" else "invalid_current_quote"
+            self._invalidate(confirmation, reason)
+        if not preview_price_ladder_valid(preview) or price_ladder_crossed(preview, current_quote):
+            self._invalidate(confirmation, "price_ladder_crossed")
+        if adverse_price_exceeded(preview, current_quote):
+            self._invalidate(confirmation, "adverse_price")
+        consumed = replace(
+            confirmation,
+            status=ConfirmationStatus.CONSUMED,
+            consumed_at=now,
+        )
+        if self._store.compare_and_set(
+            nonce_hash,
+            ConfirmationStatus.PENDING,
+            consumed,
+        ):
+            return consumed
+        current = self._store.get_by_nonce_hash(nonce_hash)
+        if current is None:
+            raise ConfirmationError("confirmation_not_found")
+        _raise_terminal_status(current)
+        raise ConfirmationError("confirmation_state_conflict")
+
+    def status(self, preview_id: str) -> ConfirmationStatus | None:
+        """Return current status without exposing a nonce or its hash."""
+        return self._store.status_by_preview_id(preview_id)
+
+    def _invalidate(self, confirmation: Confirmation, reason: str) -> None:
+        self._transition_or_raise(
+            confirmation,
+            status=ConfirmationStatus.INVALIDATED,
+            reason=reason,
+        )
+
+    def _transition_or_raise(
+        self,
+        confirmation: Confirmation,
+        *,
+        status: ConfirmationStatus,
+        reason: str,
+    ) -> None:
+        updated = replace(confirmation, status=status)
+        if self._store.compare_and_set(
+            confirmation.nonce_hash,
+            ConfirmationStatus.PENDING,
+            updated,
+        ):
+            raise ConfirmationError(reason)
+        current = self._store.get_by_nonce_hash(confirmation.nonce_hash)
+        if current is None:
+            raise ConfirmationError("confirmation_not_found")
+        _raise_terminal_status(current)
+        raise ConfirmationError("confirmation_state_conflict")
+
+
+def _raise_terminal_status(confirmation: Confirmation) -> None:
+    if confirmation.status is ConfirmationStatus.CONSUMED:
+        raise ConfirmationError("confirmation_consumed")
+    if confirmation.status is ConfirmationStatus.EXPIRED:
+        raise ConfirmationError("confirmation_expired")
+    if confirmation.status is ConfirmationStatus.INVALIDATED:
+        raise ConfirmationError("confirmation_invalidated")
+
+
+def _require_utc(value: datetime) -> None:
+    try:
+        ensure_utc(value)
+    except UtcDatetimeError, AttributeError, TypeError:
+        raise ConfirmationError("utc_datetime_required") from None
+
+
+def _nonce_hash(nonce: str) -> str:
+    if not nonce:
+        raise ConfirmationError("nonce_required")
+    return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
