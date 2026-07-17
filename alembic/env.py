@@ -7,18 +7,19 @@ import os
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import MetaData, pool
+from sqlalchemy import pool
 from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import async_engine_from_config
+
+from money_pipe.persistence import models as persistence_models  # noqa: F401
+from money_pipe.persistence.base import Base
 
 config = context.config
 
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Model metadata is intentionally empty in the scaffold. The persistence task replaces this
-# with the application's declarative metadata before the first revision is generated.
-target_metadata = MetaData()
+target_metadata = Base.metadata
 
 
 def _database_url() -> str:
