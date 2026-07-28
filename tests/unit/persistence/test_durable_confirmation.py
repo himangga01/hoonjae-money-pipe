@@ -201,6 +201,7 @@ class FakeSession:
                     and (
                         row.preview_id in parameters
                         or row.nonce_hash in parameters
+                        or row.telegram_receipt_ref in parameters
                     )
                 ),
                 None,

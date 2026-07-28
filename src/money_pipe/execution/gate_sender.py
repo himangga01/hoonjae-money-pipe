@@ -726,6 +726,8 @@ def _spot_venue_state(
             else VenueOrderState.PARTIALLY_FILLED
         )
     if result.state is SpotOrderReconciliationState.FAILED:
+        if cumulative_fill.is_zero():
+            return VenueOrderState.FAILED
         return (
             VenueOrderState.CANCELLED
             if result.status == "cancelled"
