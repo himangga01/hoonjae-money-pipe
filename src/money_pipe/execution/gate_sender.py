@@ -37,6 +37,9 @@ from money_pipe.exchange.gate.models import (
     SpotOrder,
     SpotOrderReconciliationState,
     SpotOrderSubmission,
+    SpotTriggerReconciliationState,
+    SpotTriggerRequest,
+    SpotTriggerSubmission,
     TriggerReconciliationState,
     TriggerRequest,
     TriggerSubmission,
@@ -227,6 +230,28 @@ class ManualGateOrderReader:
         request_expiry_ms = (
             int(expiry.timestamp()) * 1_000 + expiry.microsecond // 1_000
         )
+        if leg.spot_trigger_request is not None:
+            if context.gate_order_id is None:
+                return GateOrderReadResult(
+                    outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+                    error_label="SPOT_TRIGGER_PARENT_ID_UNAVAILABLE",
+                )
+            try:
+                result = await self._client.resolve_spot_trigger(
+                    context.gate_order_id,
+                    leg.spot_trigger_request,
+                    identity=leg.identity,
+                )
+                return _spot_trigger_read_result(
+                    result,
+                    leg,
+                    observed_at=datetime.now(UTC),
+                )
+            except Exception:
+                return GateOrderReadResult(
+                    outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+                    error_label="SPOT_TRIGGER_READ_UNAVAILABLE",
+                )
         if leg.trigger_request is not None:
             if context.gate_order_id is None:
                 return GateOrderReadResult(
@@ -296,6 +321,7 @@ class ManualGateLeg:
     quanto_multiplier: Decimal = Decimal(1)
     exchange_order_id: str | None = None
     trigger_request: TriggerRequest | None = None
+    spot_trigger_request: SpotTriggerRequest | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.index, bool) or not isinstance(self.index, int) or self.index < 0:
@@ -309,6 +335,7 @@ class ManualGateLeg:
                     self.spot_order,
                     self.futures_order,
                     self.trigger_request,
+                    self.spot_trigger_request,
                 )
             )
             != 1
@@ -492,7 +519,22 @@ def _persisted_gate_leg(mutation: PersistedGateMutation) -> ManualGateLeg:
     submission = mutation.identity.submission
     if submission.leg_type is OrderLegType.STOP:
         if mutation.market is MarketType.SPOT:
-            raise ManualGateSenderError("spot_stop_price_trigger_unsupported")
+            return ManualGateLeg(
+                submission.leg_index,
+                mutation.identity,
+                None,
+                None,
+                mutation.quantity_unit,
+                mutation.quanto_multiplier,
+                mutation.exchange_order_id,
+                None,
+                SpotTriggerRequest.long_stop(
+                    market=mutation.symbol,
+                    amount=submission.quantized_quantity,
+                    trigger_price=submission.quantized_price,
+                    expiration_seconds=86_400,
+                ),
+            )
         signed_quantity = (
             submission.quantized_quantity
             if submission.side is OrderSide.BUY
@@ -617,17 +659,28 @@ class ManualGateSender:
             raise ManualGateSenderError("manual_gate_outbox_required")
         mutation = await self._load_persisted_mutation(message)
         if (
-            mutation.market is not MarketType.PERPETUAL
-            or mutation.identity.submission.leg_type is not OrderLegType.STOP
+            mutation.identity.submission.leg_type is not OrderLegType.STOP
             or mutation.gate_order_id is None
         ):
-            raise ManualGateSenderError("futures_trigger_cancel_binding_required")
+            raise ManualGateSenderError("trigger_cancel_binding_required")
+        leg = _persisted_gate_leg(mutation)
         try:
-            result = await self._client.cancel_futures_trigger(
-                mutation.gate_order_id,
-                capability=capability,
-                request_expiry_ms=expiry_ms,
-            )
+            if mutation.market is MarketType.SPOT:
+                if leg.spot_trigger_request is None:
+                    raise ManualGateSenderError("spot_trigger_cancel_binding_required")
+                result = await self._client.cancel_spot_trigger(
+                    mutation.gate_order_id,
+                    leg.spot_trigger_request,
+                    identity=leg.identity,
+                    capability=capability,
+                    request_expiry_ms=expiry_ms,
+                )
+            else:
+                result = await self._client.cancel_futures_trigger(
+                    mutation.gate_order_id,
+                    capability=capability,
+                    request_expiry_ms=expiry_ms,
+                )
         except (
             GateApiError,
             GateContractError,
@@ -637,12 +690,7 @@ class ManualGateSender:
             TimeoutError,
         ):
             raise TimeoutError("manual_gate_cancel_outcome_unknown") from None
-        if (
-            not isinstance(result, TriggerSubmission)
-            or result.parent_id != mutation.gate_order_id
-            or result.state is not TriggerReconciliationState.FAILED
-            or result.parent_finish_as != "cancelled"
-        ):
+        if not _trigger_cancel_confirmed(result, mutation.gate_order_id):
             raise TimeoutError("manual_gate_cancel_outcome_unknown")
         return SendResult(
             external_reference=_cancel_result_hash(message, mutation),
@@ -653,21 +701,27 @@ class ManualGateSender:
         if isinstance(message, OutboxMessage) and message.kind is OutboxKind.GATE_CANCEL:
             mutation = await self._load_persisted_mutation(message)
             if (
-                mutation.market is not MarketType.PERPETUAL
-                or mutation.identity.submission.leg_type is not OrderLegType.STOP
+                mutation.identity.submission.leg_type is not OrderLegType.STOP
                 or mutation.gate_order_id is None
             ):
                 return ()
+            leg = _persisted_gate_leg(mutation)
             try:
-                result = await self._client.resolve_trigger(mutation.gate_order_id)
+                if mutation.market is MarketType.SPOT:
+                    if leg.spot_trigger_request is None:
+                        return ()
+                    result = await self._client.resolve_spot_trigger(
+                        mutation.gate_order_id,
+                        leg.spot_trigger_request,
+                        identity=leg.identity,
+                    )
+                else:
+                    result = await self._client.resolve_trigger(
+                        mutation.gate_order_id
+                    )
             except Exception:
                 return ()
-            if (
-                not isinstance(result, TriggerSubmission)
-                or result.parent_id != mutation.gate_order_id
-                or result.state is not TriggerReconciliationState.FAILED
-                or result.parent_finish_as != "cancelled"
-            ):
+            if not _trigger_cancel_confirmed(result, mutation.gate_order_id):
                 return ()
             return (
                 SendResult(
@@ -680,10 +734,18 @@ class ManualGateSender:
         try:
             result: (
                 SpotOrderSubmission
+                | SpotTriggerSubmission
                 | FuturesOrderSubmission
                 | TriggerSubmission
             )
-            if leg.trigger_request is not None:
+            if leg.spot_trigger_request is not None:
+                result = await self._client.reconcile_spot_trigger(
+                    leg.spot_trigger_request,
+                    identity=leg.identity,
+                    sent_at=sent_at,
+                    request_expiry_ms=expiry_ms,
+                )
+            elif leg.trigger_request is not None:
                 result = await self._client.reconcile_trigger(
                     leg.trigger_request,
                     sent_at=sent_at,
@@ -778,7 +840,19 @@ class ManualGateSender:
         *,
         capability: OrderAuthorityCapability,
         request_expiry_ms: int,
-    ) -> SpotOrderSubmission | FuturesOrderSubmission | TriggerSubmission:
+    ) -> (
+        SpotOrderSubmission
+        | SpotTriggerSubmission
+        | FuturesOrderSubmission
+        | TriggerSubmission
+    ):
+        if leg.spot_trigger_request is not None:
+            return await self._client.create_spot_trigger(
+                leg.spot_trigger_request,
+                identity=leg.identity,
+                capability=capability,
+                request_expiry_ms=request_expiry_ms,
+            )
         if leg.trigger_request is not None:
             return await self._client.create_trigger(
                 leg.trigger_request,
@@ -869,15 +943,20 @@ def _rejection_result(
 def _gate_order_result(
     message: OutboxMessage,
     leg: ManualGateLeg,
-    submission: SpotOrderSubmission | FuturesOrderSubmission | TriggerSubmission,
+    submission: (
+        SpotOrderSubmission
+        | SpotTriggerSubmission
+        | FuturesOrderSubmission
+        | TriggerSubmission
+    ),
 ) -> GateOrderResult:
     if (
-        not isinstance(submission, TriggerSubmission)
+        not isinstance(submission, (SpotTriggerSubmission, TriggerSubmission))
         and submission.outcome is GateSubmissionOutcome.READ_UNAVAILABLE
     ):
         raise TimeoutError("manual_gate_read_unavailable")
     if (
-        not isinstance(submission, TriggerSubmission)
+        not isinstance(submission, (SpotTriggerSubmission, TriggerSubmission))
         and submission.outcome is GateSubmissionOutcome.SUBMISSION_UNKNOWN
         and submission.state
         in {
@@ -888,7 +967,14 @@ def _gate_order_result(
         raise TimeoutError("manual_gate_outcome_unknown")
     exchange_order_id = _bound_exchange_order_id(message, leg)
     requested_quantity = leg.identity.submission.quantized_quantity
-    if isinstance(submission, TriggerSubmission):
+    if isinstance(submission, SpotTriggerSubmission):
+        venue_state, gate_id, left, fills, finish_as = _spot_trigger_result_fields(
+            submission,
+            leg,
+            requested_quantity,
+        )
+        costs = () if submission.child is None else _spot_costs(submission.child)
+    elif isinstance(submission, TriggerSubmission):
         venue_state, gate_id, left, fills, finish_as = _trigger_result_fields(
             submission,
             leg,
@@ -1005,6 +1091,101 @@ def _trigger_result_fields(
     return state, gate_id, left, fills, finish_as
 
 
+def _spot_trigger_result_fields(
+    result: SpotTriggerSubmission,
+    leg: ManualGateLeg,
+    requested: Decimal,
+) -> tuple[
+    VenueOrderState | GateVenueState,
+    str,
+    Decimal,
+    tuple[NormalizedGateFill, ...],
+    str | None,
+]:
+    if leg.spot_trigger_request is None:
+        raise GateOrderResultError("spot_trigger_request_required")
+    gate_id = _required_gate_id(result.parent_id)
+    if result.state is SpotTriggerReconciliationState.SUBMITTED:
+        _require_empty_submission_evidence(
+            result.child_order_id,
+            result.parent_status,
+            result.child,
+        )
+        return GateVenueState.SUBMITTED, gate_id, requested, (), None
+    if result.state is SpotTriggerReconciliationState.PARENT_OPEN:
+        _require_empty_submission_evidence(
+            result.child_order_id,
+            result.child,
+        )
+        if result.parent_status != "open":
+            raise GateOrderResultError("authoritative_spot_trigger_parent_status_required")
+        return VenueOrderState.WORKING, gate_id, requested, (), None
+    if result.state is SpotTriggerReconciliationState.AMBIGUOUS:
+        raise TimeoutError("manual_gate_outcome_unknown")
+    if result.child is None:
+        if (
+            result.state is not SpotTriggerReconciliationState.FAILED
+            or result.child_order_id is not None
+            or result.parent_status not in {"cancelled", "failed", "expired"}
+        ):
+            raise GateOrderResultError("authoritative_spot_trigger_terminal_required")
+        state = (
+            VenueOrderState.CANCELLED
+            if result.parent_status in {"cancelled", "expired"}
+            else VenueOrderState.FAILED
+        )
+        return state, gate_id, requested, (), result.parent_status
+
+    child = result.child
+    child_id = _required_gate_id(result.child_order_id)
+    if child.order_id != child_id or child.order_amount != requested:
+        raise GateOrderResultError("authoritative_spot_trigger_child_required")
+    if child.order_left is None or child.filled_base is None or child.filled_quote is None:
+        raise GateOrderResultError("authoritative_spot_fill_totals_required")
+    fills = tuple(_normalize_spot_fill(fill, child_id, leg) for fill in child.fills)
+    if child.fill_ids != tuple(fill.gate_trade_id for fill in fills):
+        raise GateOrderResultError("authoritative_spot_fill_ids_required")
+    cumulative = sum((fill.quantity for fill in fills), start=Decimal(0))
+    quote = sum(
+        (
+            raw_fill.deal
+            if raw_fill.deal is not None
+            else raw_fill.amount * raw_fill.price
+            for raw_fill in child.fills
+        ),
+        start=Decimal(0),
+    )
+    if (
+        child.filled_base != cumulative
+        or child.filled_quote != quote
+        or child.order_left != requested - cumulative
+    ):
+        raise GateOrderResultError("authoritative_spot_fill_totals_required")
+    if result.state is SpotTriggerReconciliationState.CHILD_OPEN:
+        if child.state is not SpotOrderReconciliationState.ORDER_OPEN:
+            raise GateOrderResultError("authoritative_spot_trigger_child_state_required")
+        state = (
+            VenueOrderState.WORKING
+            if cumulative.is_zero()
+            else VenueOrderState.PARTIALLY_FILLED
+        )
+    elif result.state is SpotTriggerReconciliationState.RECONCILED:
+        if (
+            child.state is not SpotOrderReconciliationState.RECONCILED
+            or child.order_left != 0
+        ):
+            raise GateOrderResultError("authoritative_spot_trigger_child_state_required")
+        state = VenueOrderState.FILLED
+    elif (
+        result.state is SpotTriggerReconciliationState.FAILED
+        and child.state is SpotOrderReconciliationState.FAILED
+    ):
+        state = VenueOrderState.CANCELLED
+    else:
+        raise GateOrderResultError("authoritative_spot_trigger_child_state_required")
+    return state, gate_id, child.order_left, fills, child.finish_as or child.status
+
+
 def _trigger_read_result(
     result: TriggerSubmission,
     leg: ManualGateLeg,
@@ -1024,6 +1205,46 @@ def _trigger_read_result(
     )
     if not isinstance(venue_state, VenueOrderState):
         raise GateOrderResultError("authoritative_trigger_state_required")
+    cumulative = requested - left
+    outcome = {
+        VenueOrderState.WORKING: GateSubmissionOutcome.RECONCILED_OPEN,
+        VenueOrderState.PARTIALLY_FILLED: GateSubmissionOutcome.RECONCILED_PARTIAL,
+    }.get(venue_state, GateSubmissionOutcome.RECONCILED_TERMINAL)
+    return GateOrderReadResult(
+        outcome=outcome,
+        snapshot=GateAuthoritativeOrderSnapshot.build(
+            gate_order_id=gate_id,
+            client_text=leg.identity.client_text,
+            venue_state=venue_state,
+            requested_venue_quantity=requested,
+            cumulative_venue_fill=cumulative,
+            left_venue_quantity=left,
+            fills=fills,
+            finish_as=finish_as,
+            observed_at=ensure_utc(observed_at),
+        ),
+    )
+
+
+def _spot_trigger_read_result(
+    result: SpotTriggerSubmission,
+    leg: ManualGateLeg,
+    *,
+    observed_at: datetime,
+) -> GateOrderReadResult:
+    requested = leg.identity.submission.quantized_quantity
+    state, gate_id, left, fills, finish_as = _spot_trigger_result_fields(
+        result,
+        leg,
+        requested,
+    )
+    venue_state = (
+        VenueOrderState.WORKING
+        if state is GateVenueState.SUBMITTED
+        else state
+    )
+    if not isinstance(venue_state, VenueOrderState):
+        raise GateOrderResultError("authoritative_spot_trigger_state_required")
     cumulative = requested - left
     outcome = {
         VenueOrderState.WORKING: GateSubmissionOutcome.RECONCILED_OPEN,
@@ -1149,11 +1370,20 @@ def _normalize_spot_fill(
     gate_order_id: str,
     leg: ManualGateLeg,
 ) -> NormalizedGateFill:
+    spot_symbol = (
+        leg.spot_order.symbol
+        if leg.spot_order is not None
+        else (
+            leg.spot_trigger_request.market
+            if leg.spot_trigger_request is not None
+            else None
+        )
+    )
     if (
         not isinstance(fill, SpotFill)
         or fill.order_id != gate_order_id
-        or leg.spot_order is None
-        or fill.symbol != leg.spot_order.symbol
+        or spot_symbol is None
+        or fill.symbol != spot_symbol
         or fill.side is not leg.identity.submission.side
     ):
         raise GateOrderResultError("spot_fill_identity_mismatch")
@@ -1442,6 +1672,26 @@ def _split_decimal(total: Decimal, count: int) -> tuple[Decimal, ...]:
     values = [share for _ in range(count - 1)]
     values.append(total - sum(values, Decimal(0)))
     return tuple(values)
+
+
+def _trigger_cancel_confirmed(
+    result: SpotTriggerSubmission | TriggerSubmission,
+    parent_id: str,
+) -> bool:
+    if isinstance(result, SpotTriggerSubmission):
+        return (
+            result.parent_id == parent_id
+            and result.state is SpotTriggerReconciliationState.FAILED
+            and result.parent_status == "cancelled"
+            and result.child_order_id is None
+            and result.child is None
+        )
+    return (
+        isinstance(result, TriggerSubmission)
+        and result.parent_id == parent_id
+        and result.state is TriggerReconciliationState.FAILED
+        and result.parent_finish_as == "cancelled"
+    )
 
 
 def _cancel_result_hash(

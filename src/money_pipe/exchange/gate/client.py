@@ -36,6 +36,9 @@ from money_pipe.exchange.gate.models import (
     SpotOrder,
     SpotOrderReconciliationState,
     SpotOrderSubmission,
+    SpotTriggerReconciliationState,
+    SpotTriggerRequest,
+    SpotTriggerSubmission,
     TriggerReconciliationState,
     TriggerRequest,
     TriggerSubmission,
@@ -478,6 +481,137 @@ class GateRestClient:
             request_expiry_ms=request_expiry_ms,
         )
 
+    async def create_spot_trigger(
+        self,
+        request: SpotTriggerRequest,
+        *,
+        identity: LogicalSubmissionIdentity,
+        capability: OrderAuthorityCapability,
+        request_expiry_ms: int,
+    ) -> SpotTriggerSubmission:
+        """Submit one exact spot price order; ambiguous writes switch to reads."""
+        require_order_authority(capability)
+        body = _validate_spot_trigger_request(request, identity)
+        submitted_at = self._clock()
+        sent_at_seconds = Decimal(int(submitted_at.timestamp()))
+        try:
+            response = await self._request(
+                "POST",
+                "/spot/price_orders",
+                capability=capability,
+                query="",
+                body=body,
+                request_expiry_ms=request_expiry_ms,
+                now=submitted_at,
+            )
+        except GateUnknownOutcomeError, ConnectionError, OSError, TimeoutError:
+            return await self._reconcile_spot_trigger_unknown(
+                request,
+                identity=identity,
+                sent_at_seconds=sent_at_seconds,
+                request_expiry_ms=request_expiry_ms,
+            )
+        parent_id = _identifier(_mapping(response.payload), "id_string", "id")
+        return SpotTriggerSubmission(
+            state=SpotTriggerReconciliationState.SUBMITTED,
+            parent_id=parent_id,
+            child_order_id=None,
+        )
+
+    async def resolve_spot_trigger(
+        self,
+        parent_id: str,
+        request: SpotTriggerRequest,
+        *,
+        identity: LogicalSubmissionIdentity,
+    ) -> SpotTriggerSubmission:
+        """Resolve one exact spot trigger parent and its fired ordinary order."""
+        _require_identifier(parent_id)
+        _validate_spot_trigger_request(request, identity)
+        response = await self.request(f"/spot/price_orders/{parent_id}")
+        parent = _mapping(response.payload)
+        observed_parent = _identifier(parent, "id_string", "id")
+        if observed_parent != parent_id:
+            raise GateApiError("parent_identifier_mismatch")
+        return await self._resolve_spot_trigger_parent(
+            parent,
+            request,
+            identity=identity,
+        )
+
+    async def reconcile_spot_trigger(
+        self,
+        request: SpotTriggerRequest,
+        *,
+        identity: LogicalSubmissionIdentity,
+        sent_at: datetime,
+        request_expiry_ms: int,
+        parent_id: str | None = None,
+    ) -> SpotTriggerSubmission:
+        """Reconcile a persisted spot trigger by parent ID or exact time window."""
+        _validate_spot_trigger_request(request, identity)
+        if parent_id is not None:
+            _require_identifier(parent_id)
+            return await self.resolve_spot_trigger(
+                parent_id,
+                request,
+                identity=identity,
+            )
+        return await self._reconcile_spot_trigger_unknown(
+            request,
+            identity=identity,
+            sent_at_seconds=_reconciliation_sent_at(
+                sent_at,
+                request_expiry_ms,
+            ),
+            request_expiry_ms=request_expiry_ms,
+        )
+
+    async def cancel_spot_trigger(
+        self,
+        parent_id: str,
+        request: SpotTriggerRequest,
+        *,
+        identity: LogicalSubmissionIdentity,
+        capability: OrderAuthorityCapability,
+        request_expiry_ms: int,
+    ) -> SpotTriggerSubmission:
+        """Cancel one exact spot trigger and confirm its terminal parent state."""
+        require_order_authority(capability)
+        _require_identifier(parent_id)
+        _validate_spot_trigger_request(request, identity)
+        try:
+            response = await self._request(
+                "DELETE",
+                f"/spot/price_orders/{parent_id}",
+                capability=capability,
+                query="",
+                request_expiry_ms=request_expiry_ms,
+                now=self._clock(),
+            )
+        except GateUnknownOutcomeError, ConnectionError, OSError, TimeoutError:
+            return await self.resolve_spot_trigger(
+                parent_id,
+                request,
+                identity=identity,
+            )
+        parent = _mapping(response.payload)
+        observed_parent = _identifier(parent, "id_string", "id")
+        if observed_parent != parent_id:
+            raise GateApiError("parent_identifier_mismatch")
+        result = await self._resolve_spot_trigger_parent(
+            parent,
+            request,
+            identity=identity,
+        )
+        if (
+            result.state is not SpotTriggerReconciliationState.FAILED
+            or result.parent_status != "cancelled"
+            or result.child_order_id is not None
+        ):
+            raise GateApiError("spot_trigger_cancel_not_confirmed")
+        return result
+
     async def reconcile_spot_order(
         self,
         order: SpotOrder,
@@ -779,6 +913,246 @@ class GateRestClient:
         except (GateReadUnavailableError, GateSigningError) as error:
             return _spot_read_unavailable(_read_error_label(error))
 
+    async def _reconcile_spot_trigger_unknown(
+        self,
+        request: SpotTriggerRequest,
+        *,
+        identity: LogicalSubmissionIdentity,
+        sent_at_seconds: Decimal,
+        request_expiry_ms: int,
+    ) -> SpotTriggerSubmission:
+        candidates: list[Mapping[str, object]] = []
+        for status in ("open", "finished"):
+            candidates.extend(
+                await self._list_spot_price_orders(
+                    status=status,
+                    market=request.market,
+                )
+            )
+        matches = [
+            item
+            for item in candidates
+            if _matches_spot_trigger_request(
+                item,
+                request,
+                sent_at_seconds=sent_at_seconds,
+                request_expiry_ms=request_expiry_ms,
+            )
+        ]
+        if len(matches) != 1:
+            return SpotTriggerSubmission(
+                state=SpotTriggerReconciliationState.AMBIGUOUS,
+                parent_id=None,
+                child_order_id=None,
+            )
+        return await self._resolve_spot_trigger_parent(
+            matches[0],
+            request,
+            identity=identity,
+        )
+
+    async def _list_spot_price_orders(
+        self,
+        *,
+        status: str,
+        market: str,
+    ) -> list[Mapping[str, object]]:
+        records: list[Mapping[str, object]] = []
+        offset = 0
+        for _ in range(_MAX_PAGES):
+            response = await self.request(
+                "/spot/price_orders",
+                query=(
+                    f"status={status}&market={market}&account=normal"
+                    f"&limit={_PAGE_SIZE}&offset={offset}"
+                ),
+            )
+            page = _sequence(response.payload)
+            if len(page) > _PAGE_SIZE:
+                raise GateApiError("spot_price_order_page_size_exceeded")
+            records.extend(_mapping(item) for item in page)
+            if len(page) < _PAGE_SIZE:
+                return records
+            offset += _PAGE_SIZE
+        raise GateApiError("spot_price_order_pagination_limit_exceeded")
+
+    async def _resolve_spot_trigger_parent(
+        self,
+        parent: Mapping[str, object],
+        request: SpotTriggerRequest,
+        *,
+        identity: LogicalSubmissionIdentity,
+    ) -> SpotTriggerSubmission:
+        _validate_spot_trigger_request(request, identity)
+        parent_id = _identifier(parent, "id_string", "id")
+        if not _spot_trigger_projection_matches(parent, request):
+            return SpotTriggerSubmission(
+                state=SpotTriggerReconciliationState.AMBIGUOUS,
+                parent_id=parent_id,
+                child_order_id=None,
+            )
+        status = parent.get("status")
+        child_id = _optional_identifier(parent.get("fired_order_id"))
+        if status == "open" and child_id is None:
+            return SpotTriggerSubmission(
+                state=SpotTriggerReconciliationState.PARENT_OPEN,
+                parent_id=parent_id,
+                child_order_id=None,
+                parent_status="open",
+            )
+        if status in {"cancelled", "failed", "expired"} and child_id is None:
+            return SpotTriggerSubmission(
+                state=SpotTriggerReconciliationState.FAILED,
+                parent_id=parent_id,
+                child_order_id=None,
+                parent_status=status,
+            )
+        if status == "finish" and child_id is not None:
+            child = await self._resolve_spot_trigger_child(
+                child_id,
+                request,
+                identity=identity,
+            )
+            state = {
+                SpotOrderReconciliationState.ORDER_OPEN: (
+                    SpotTriggerReconciliationState.CHILD_OPEN
+                ),
+                SpotOrderReconciliationState.RECONCILED: (
+                    SpotTriggerReconciliationState.RECONCILED
+                ),
+                SpotOrderReconciliationState.FAILED: (
+                    SpotTriggerReconciliationState.FAILED
+                ),
+            }.get(
+                child.state,
+                SpotTriggerReconciliationState.AMBIGUOUS,
+            )
+            return SpotTriggerSubmission(
+                state=state,
+                parent_id=parent_id,
+                child_order_id=child_id,
+                parent_status="finish",
+                child=child,
+            )
+        return SpotTriggerSubmission(
+            state=SpotTriggerReconciliationState.AMBIGUOUS,
+            parent_id=parent_id,
+            child_order_id=child_id,
+            parent_status=status if isinstance(status, str) else None,
+        )
+
+    async def _resolve_spot_trigger_child(
+        self,
+        child_id: str,
+        request: SpotTriggerRequest,
+        *,
+        identity: LogicalSubmissionIdentity,
+    ) -> SpotOrderSubmission:
+        response = await self.request(
+            f"/spot/orders/{child_id}",
+            query=f"currency_pair={request.market}&account=spot",
+        )
+        observed = _mapping(response.payload)
+        if _identifier(observed, "id", "id") != child_id:
+            raise GateApiError("child_identifier_mismatch")
+        exact_child = (
+            observed.get("currency_pair") == request.market
+            and observed.get("type") == "market"
+            and observed.get("account") == "spot"
+            and observed.get("side") == "sell"
+            and observed.get("text") == "api"
+            and _normalized_decimal(observed.get("amount")) == request.amount
+            and _normalized_decimal(observed.get("price")) == Decimal(0)
+            and observed.get("time_in_force") == "ioc"
+        )
+        status = observed.get("status")
+        finish_as = _optional_status(observed.get("finish_as"))
+        if (
+            not exact_child
+            or status not in {"open", "closed", "cancelled"}
+            or (
+                status in {"closed", "cancelled"}
+                and finish_as is None
+            )
+        ):
+            return SpotOrderSubmission(
+                state=SpotOrderReconciliationState.AMBIGUOUS,
+                order_id=child_id,
+                outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
+            )
+        amount = _required_order_decimal(
+            observed.get("amount"),
+            "valid_spot_order_amount_required",
+        )
+        left = _required_order_decimal(
+            observed.get("left"),
+            "valid_spot_order_left_required",
+        )
+        filled_total = _required_order_decimal(
+            observed.get("filled_total"),
+            "valid_spot_filled_total_required",
+        )
+        rebated_fee = _required_order_decimal(
+            observed.get("rebated_fee"),
+            "valid_spot_rebated_fee_required",
+        )
+        rebated_fee_currency = observed.get("rebated_fee_currency")
+        if (
+            rebated_fee < 0
+            or not isinstance(rebated_fee_currency, str)
+            or _CURRENCY.fullmatch(rebated_fee_currency) is None
+        ):
+            raise GateApiError("valid_spot_rebate_required")
+        fills = await self._list_spot_fills(
+            currency_pair=request.market,
+            order_id=child_id,
+            side=OrderSide.SELL,
+            limit_price=None,
+        )
+        if fills is None:
+            return SpotOrderSubmission(
+                state=SpotOrderReconciliationState.AMBIGUOUS,
+                order_id=child_id,
+                status=status,
+                finish_as=finish_as,
+                outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
+            )
+        filled_base = sum((fill.amount for fill in fills), start=Decimal(0))
+        filled_quote = sum(
+            (fill.deal for fill in fills if fill.deal is not None),
+            start=Decimal(0),
+        )
+        authoritative = (
+            amount == request.amount
+            and Decimal(0) <= left <= amount
+            and filled_total >= 0
+            and filled_base == amount - left
+            and filled_quote == filled_total
+        )
+        if not authoritative:
+            state = SpotOrderReconciliationState.AMBIGUOUS
+        elif status == "open":
+            state = SpotOrderReconciliationState.ORDER_OPEN
+        elif status == "closed" and finish_as == "filled" and left.is_zero() and fills:
+            state = SpotOrderReconciliationState.RECONCILED
+        else:
+            state = SpotOrderReconciliationState.FAILED
+        return SpotOrderSubmission(
+            state=state,
+            order_id=child_id,
+            fill_ids=tuple(fill.fill_id for fill in fills),
+            status=status,
+            finish_as=finish_as,
+            fills=fills,
+            order_amount=amount,
+            order_left=left,
+            filled_base=filled_base,
+            filled_quote=filled_quote,
+            rebated_fee=rebated_fee,
+            rebated_fee_currency=rebated_fee_currency,
+            outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
+        )
+
     async def _list_spot_orders(
         self,
         *,
@@ -945,7 +1319,7 @@ class GateRestClient:
         currency_pair: str,
         order_id: str,
         side: OrderSide,
-        limit_price: Decimal,
+        limit_price: Decimal | None,
     ) -> tuple[SpotFill, ...] | None:
         fills: list[SpotFill] = []
         fill_ids: set[str] = set()
@@ -975,7 +1349,8 @@ class GateRestClient:
                 observed_side = fill.get("side")
                 role = fill.get("role")
                 price_is_safe = isinstance(price, Decimal) and (
-                    (side is OrderSide.BUY and price <= limit_price)
+                    limit_price is None
+                    or (side is OrderSide.BUY and price <= limit_price)
                     or (side is OrderSide.SELL and price >= limit_price)
                 )
                 if (
@@ -1524,6 +1899,32 @@ def _matches_spot_order(
     )
 
 
+def _matches_spot_trigger_request(
+    observed: Mapping[str, object],
+    requested: SpotTriggerRequest,
+    *,
+    sent_at_seconds: Decimal,
+    request_expiry_ms: int,
+) -> bool:
+    created = _normalized_decimal(observed.get("ctime"))
+    if created is None:
+        return False
+    expiry_seconds = Decimal(request_expiry_ms) / Decimal(1_000)
+    return (
+        sent_at_seconds <= created <= expiry_seconds
+        and _spot_trigger_projection_matches(observed, requested)
+        and _optional_identifier(observed.get("id_string", observed.get("id")))
+        is not None
+    )
+
+
+def _spot_trigger_projection_matches(
+    observed: Mapping[str, object],
+    requested: SpotTriggerRequest,
+) -> bool:
+    return _projected_equal(observed, requested.payload)
+
+
 def _matches_spot_identity_window(
     observed: Mapping[str, object],
     *,
@@ -1734,6 +2135,34 @@ def _validate_spot_order(
         ).encode("utf-8")
     except TypeError, ValueError, UnicodeError:
         raise GateApiError("valid_spot_order_body_required") from None
+
+
+def _validate_spot_trigger_request(
+    request: SpotTriggerRequest,
+    identity: LogicalSubmissionIdentity,
+) -> bytes:
+    if not isinstance(request, SpotTriggerRequest):
+        raise GateApiError("spot_trigger_request_required")
+    _require_spot_pair(request.market)
+    if not isinstance(identity, LogicalSubmissionIdentity):
+        raise GateApiError("logical_submission_identity_required")
+    validate_ordinary_client_text(identity.client_text, identity)
+    submission = identity.submission
+    if (
+        submission.environment is not Environment.TESTNET
+        or submission.leg_type is not OrderLegType.STOP
+        or submission.action is not SubmissionAction.CLOSE
+        or submission.side is not OrderSide.SELL
+        or submission.quantized_price != request.trigger_price
+        or submission.quantized_quantity != request.amount
+    ):
+        raise GateApiError("logical_spot_trigger_identity_mismatch")
+    try:
+        return request.body
+    except GateContractError:
+        raise
+    except Exception:
+        raise GateApiError("valid_spot_trigger_body_required") from None
 
 
 def _parent_contract(parent: Mapping[str, object]) -> str:

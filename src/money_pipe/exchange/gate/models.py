@@ -110,6 +110,83 @@ class SpotOrder:
 
 
 @dataclass(frozen=True, slots=True)
+class SpotTriggerRequest:
+    """Canonical Gate spot LONG stop that sells an exact base quantity."""
+
+    market: str
+    amount: Decimal
+    trigger_price: Decimal
+    expiration_seconds: int
+
+    @classmethod
+    def long_stop(
+        cls,
+        *,
+        market: str,
+        amount: Decimal,
+        trigger_price: Decimal,
+        expiration_seconds: int,
+    ) -> SpotTriggerRequest:
+        return cls(
+            market=market,
+            amount=amount,
+            trigger_price=trigger_price,
+            expiration_seconds=expiration_seconds,
+        )
+
+    @property
+    def payload(self) -> dict[str, object]:
+        if (
+            not isinstance(self.market, str)
+            or not isinstance(self.amount, Decimal)
+            or not self.amount.is_finite()
+            or self.amount <= 0
+            or not isinstance(self.trigger_price, Decimal)
+            or not self.trigger_price.is_finite()
+            or self.trigger_price <= 0
+            or isinstance(self.expiration_seconds, bool)
+            or not isinstance(self.expiration_seconds, int)
+            or self.expiration_seconds <= 0
+        ):
+            raise GateContractError("valid_spot_trigger_payload_required")
+        return {
+            "trigger": {
+                "price": _decimal_text(self.trigger_price),
+                "rule": "<=",
+                "expiration": self.expiration_seconds,
+            },
+            "put": {
+                "type": "market",
+                "side": "sell",
+                # Gate requires `price` in this DTO even for market orders.
+                # Testnet behavior for the conventional zero value remains unverified.
+                "price": "0",
+                "amount": _decimal_text(self.amount),
+                "account": "normal",
+                "time_in_force": "ioc",
+                "text": "api",
+                "auto_borrow": False,
+                "auto_repay": False,
+            },
+            "market": self.market,
+        }
+
+    @property
+    def body(self) -> bytes:
+        try:
+            return json.dumps(
+                self.payload,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        except GateContractError:
+            raise
+        except TypeError, ValueError, UnicodeError:
+            raise GateContractError("valid_spot_trigger_body_required") from None
+
+
+@dataclass(frozen=True, slots=True)
 class SpotFill:
     """Validated authoritative Gate spot trade for one recovered order."""
 
@@ -146,6 +223,7 @@ class SpotOrderSubmission(GateOrderReadResult):
     order_id: str | None
     fill_ids: tuple[str, ...] = ()
     status: str | None = None
+    finish_as: str | None = None
     replacement_allowed: bool = False
     fills: tuple[SpotFill, ...] = ()
     order_amount: Decimal | None = None
@@ -154,6 +232,29 @@ class SpotOrderSubmission(GateOrderReadResult):
     filled_quote: Decimal | None = None
     rebated_fee: Decimal = Decimal(0)
     rebated_fee_currency: str | None = None
+
+
+class SpotTriggerReconciliationState(StrEnum):
+    """Safe spot price-order outcome across trigger parent and fired child."""
+
+    SUBMITTED = "SUBMITTED"
+    PARENT_OPEN = "PARENT_OPEN"
+    CHILD_OPEN = "CHILD_OPEN"
+    RECONCILED = "RECONCILED"
+    FAILED = "FAILED"
+    AMBIGUOUS = "AMBIGUOUS"
+
+
+@dataclass(frozen=True, slots=True)
+class SpotTriggerSubmission:
+    """Separately verified spot trigger parent and fired ordinary order."""
+
+    state: SpotTriggerReconciliationState
+    parent_id: str | None
+    child_order_id: str | None
+    parent_status: str | None = None
+    child: SpotOrderSubmission | None = None
+    replacement_allowed: bool = False
 
 
 @dataclass(frozen=True, slots=True)

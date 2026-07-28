@@ -53,13 +53,21 @@ from money_pipe.domain.enums import (
     VenueQuantityUnit,
 )
 from money_pipe.exchange.gate.client import GateRestClient
-from money_pipe.exchange.gate.models import SpotOrder
+from money_pipe.exchange.gate.models import (
+    SpotFill,
+    SpotOrder,
+    SpotOrderReconciliationState,
+    SpotOrderSubmission,
+)
 from money_pipe.exchange.gate.models import GateHttpResponse
 from money_pipe.exchange.gate.models import (
     FuturesOrderReconciliationState,
     FuturesOrderSubmission,
     FuturesFill,
     ReduceOnlyOrder,
+    SpotTriggerReconciliationState,
+    SpotTriggerRequest,
+    SpotTriggerSubmission,
     TriggerReconciliationState,
     TriggerRequest,
     TriggerSubmission,
@@ -226,7 +234,7 @@ async def test_spot_close_target_is_a_sell_limit_bound_to_close_identity() -> No
     assert b'"side":"sell"' in transport.requests[0].body
 
 
-async def test_spot_stop_fails_closed_before_an_immediately_marketable_limit() -> None:
+def test_spot_stop_builds_an_exact_price_trigger_not_an_ordinary_limit() -> None:
     envelope = _envelope()
     identity = _identity(
         leg_type=OrderLegType.STOP,
@@ -249,6 +257,57 @@ async def test_spot_stop_fails_closed_before_an_immediately_marketable_limit() -
         gate_order_id=None,
     )
 
+    leg = gate_sender._persisted_gate_leg(mutation)
+
+    assert leg.spot_order is None
+    assert leg.futures_order is None
+    assert leg.trigger_request is None
+    spot_trigger = getattr(leg, "spot_trigger_request", None)
+    assert spot_trigger is not None
+    assert spot_trigger.payload == {
+        "trigger": {
+            "price": "90",
+            "rule": "<=",
+            "expiration": 86_400,
+        },
+        "put": {
+            "type": "market",
+            "side": "sell",
+            "price": "0",
+            "amount": "2",
+            "account": "normal",
+            "time_in_force": "ioc",
+            "text": "api",
+            "auto_borrow": False,
+            "auto_repay": False,
+        },
+        "market": envelope.symbol,
+    }
+
+
+async def test_persisted_spot_stop_sends_price_order_and_returns_parent_id() -> None:
+    envelope = _envelope()
+    identity = _identity(
+        leg_type=OrderLegType.STOP,
+        side=OrderSide.SELL,
+        price="90",
+        quantity="2",
+    )
+    mutation = gate_sender.PersistedGateMutation(
+        payload_ref=envelope.payload_ref,
+        exchange_order_id=str(
+            uuid5(NAMESPACE_URL, "money-pipe:test:spot-stop-price-order")
+        ),
+        intent_id=envelope.intent_id,
+        market=MarketType.SPOT,
+        symbol=envelope.symbol,
+        direction=PositionDirection.LONG,
+        identity=identity,
+        quantity_unit=VenueQuantityUnit.BASE_ASSET,
+        quanto_multiplier=Decimal(1),
+        gate_order_id=None,
+    )
+
     class Store(PayloadStore):
         async def get_mutation(
             self,
@@ -257,7 +316,30 @@ async def test_spot_stop_fails_closed_before_an_immediately_marketable_limit() -
             assert exchange_order_id == mutation.exchange_order_id
             return mutation
 
-    client = RecordingGateClient()
+    class Client(RecordingGateClient):
+        async def create_spot_order(self, *args: object, **kwargs: object):
+            raise AssertionError("ordinary_spot_order_must_not_send_stop")
+
+        async def create_spot_trigger(
+            self,
+            request: SpotTriggerRequest,
+            **kwargs: object,
+        ) -> SpotTriggerSubmission:
+            self.created.append(
+                (
+                    request,
+                    kwargs["identity"],
+                    kwargs["capability"],
+                    kwargs["request_expiry_ms"],
+                )
+            )
+            return SpotTriggerSubmission(
+                state=SpotTriggerReconciliationState.SUBMITTED,
+                parent_id="9001",
+                child_order_id=None,
+            )
+
+    client = Client()
     sender = gate_sender.ManualGateSender(
         payload_store=Store(envelope),
         client=cast(GateRestClient, client),
@@ -269,16 +351,197 @@ async def test_spot_stop_fails_closed_before_an_immediately_marketable_limit() -
         exposure_increasing=False,
     )
 
-    with pytest.raises(
-        gate_sender.ManualGateSenderError,
-        match="spot_stop_price_trigger_unsupported",
-    ):
-        await sender.send(
-            message,
-            payload_fingerprint=envelope.fingerprint,
-            capability=_mint_order_authority(),
-        )
+    receipt = await sender.send(
+        message,
+        payload_fingerprint=envelope.fingerprint,
+        capability=_mint_order_authority(),
+    )
 
+    assert receipt.gate_order_result is not None
+    assert receipt.gate_order_result.gate_order_id == "9001"
+    assert receipt.gate_order_result.requested_venue_quantity == Decimal("2")
+    assert len(client.created) == 1
+    assert isinstance(client.created[0][0], SpotTriggerRequest)
+    assert client.created[0][1] is identity
+
+
+async def test_spot_stop_reader_preserves_terminal_ioc_partial_fill_and_left() -> None:
+    envelope = _envelope()
+    identity = _identity(
+        leg_type=OrderLegType.STOP,
+        side=OrderSide.SELL,
+        price="90",
+        quantity="2",
+    )
+    mutation = gate_sender.PersistedGateMutation(
+        payload_ref=envelope.payload_ref,
+        exchange_order_id=str(
+            uuid5(NAMESPACE_URL, "money-pipe:test:spot-stop-ioc-partial")
+        ),
+        intent_id=envelope.intent_id,
+        market=MarketType.SPOT,
+        symbol=envelope.symbol,
+        direction=PositionDirection.LONG,
+        identity=identity,
+        quantity_unit=VenueQuantityUnit.BASE_ASSET,
+        quanto_multiplier=Decimal(1),
+        gate_order_id="9001",
+    )
+
+    class Store(PayloadStore):
+        async def get_mutation(
+            self,
+            exchange_order_id: str,
+        ) -> gate_sender.PersistedGateMutation | None:
+            assert exchange_order_id == mutation.exchange_order_id
+            return mutation
+
+    child = SpotOrderSubmission(
+        state=SpotOrderReconciliationState.FAILED,
+        order_id="7001",
+        fill_ids=("6001",),
+        status="closed",
+        finish_as="ioc",
+        fills=(
+            SpotFill(
+                fill_id="6001",
+                order_id="7001",
+                symbol=envelope.symbol,
+                side=OrderSide.SELL,
+                amount=Decimal("1"),
+                price=Decimal("89"),
+                fee=Decimal("0.01"),
+                fee_currency="USDT",
+                create_time=Decimal(str(envelope.preview.created_at.timestamp())),
+                deal=Decimal("89"),
+                role="taker",
+            ),
+        ),
+        order_amount=Decimal("2"),
+        order_left=Decimal("1"),
+        filled_base=Decimal("1"),
+        filled_quote=Decimal("89"),
+    )
+
+    class Client(RecordingGateClient):
+        async def resolve_spot_trigger(
+            self,
+            parent_id: str,
+            request: SpotTriggerRequest,
+            *,
+            identity: object,
+        ) -> SpotTriggerSubmission:
+            assert parent_id == "9001"
+            assert request.amount == Decimal("2")
+            assert identity is mutation.identity
+            return SpotTriggerSubmission(
+                state=SpotTriggerReconciliationState.FAILED,
+                parent_id=parent_id,
+                child_order_id="7001",
+                parent_status="finish",
+                child=child,
+            )
+
+    reader = gate_sender.ManualGateOrderReader(
+        payload_store=Store(envelope),
+        client=cast(GateRestClient, Client()),
+    )
+    observed = await reader.read_order(
+        ReconciliationContext(
+            exchange_order_id=mutation.exchange_order_id,
+            gate_order_id="9001",
+            client_text=identity.client_text,
+            prior_submission_outcome=GateSubmissionOutcome.RECONCILED_OPEN,
+            requested_venue_quantity=Decimal("2"),
+            venue_quantity_unit=VenueQuantityUnit.BASE_ASSET,
+            quanto_multiplier=Decimal(1),
+            payload_ref=envelope.payload_ref,
+            submission_sequence=2,
+            request_started_at=envelope.preview.created_at,
+            fixed_request_expiry=envelope.preview.created_at
+            + timedelta(seconds=30),
+        )
+    )
+
+    assert observed.outcome is GateSubmissionOutcome.RECONCILED_TERMINAL
+    assert observed.snapshot is not None
+    assert observed.snapshot.gate_order_id == "9001"
+    assert observed.snapshot.venue_state is VenueOrderState.CANCELLED
+    assert observed.snapshot.cumulative_venue_fill == Decimal("1")
+    assert observed.snapshot.left_venue_quantity == Decimal("1")
+    assert observed.snapshot.finish_as == "ioc"
+
+
+async def test_spot_stop_unknown_reconcile_uses_reads_without_create() -> None:
+    envelope = _envelope()
+    identity = _identity(
+        leg_type=OrderLegType.STOP,
+        side=OrderSide.SELL,
+        price="90",
+        quantity="2",
+    )
+    mutation = gate_sender.PersistedGateMutation(
+        payload_ref=envelope.payload_ref,
+        exchange_order_id=str(
+            uuid5(NAMESPACE_URL, "money-pipe:test:spot-stop-unknown-read")
+        ),
+        intent_id=envelope.intent_id,
+        market=MarketType.SPOT,
+        symbol=envelope.symbol,
+        direction=PositionDirection.LONG,
+        identity=identity,
+        quantity_unit=VenueQuantityUnit.BASE_ASSET,
+        quanto_multiplier=Decimal(1),
+        gate_order_id=None,
+    )
+
+    class Store(PayloadStore):
+        async def get_mutation(
+            self,
+            exchange_order_id: str,
+        ) -> gate_sender.PersistedGateMutation | None:
+            assert exchange_order_id == mutation.exchange_order_id
+            return mutation
+
+    class Client(RecordingGateClient):
+        async def reconcile_spot_trigger(
+            self,
+            request: SpotTriggerRequest,
+            **kwargs: object,
+        ) -> SpotTriggerSubmission:
+            self.reconciled.append(
+                (
+                    request,
+                    kwargs["identity"],
+                    kwargs["sent_at"],
+                    kwargs["request_expiry_ms"],
+                )
+            )
+            return SpotTriggerSubmission(
+                state=SpotTriggerReconciliationState.PARENT_OPEN,
+                parent_id="9001",
+                child_order_id=None,
+                parent_status="open",
+            )
+
+    client = Client()
+    sender = gate_sender.ManualGateSender(
+        payload_store=Store(envelope),
+        client=cast(GateRestClient, client),
+    )
+    message = replace(
+        _message(envelope),
+        exchange_order_id=mutation.exchange_order_id,
+        submission_sequence=2,
+        exposure_increasing=False,
+    )
+
+    recovered = await sender.reconcile(message)
+
+    assert len(recovered) == 1
+    assert recovered[0].gate_order_result is not None
+    assert recovered[0].gate_order_result.gate_order_id == "9001"
+    assert len(client.reconciled) == 1
     assert client.created == []
 
 
@@ -662,6 +925,98 @@ async def test_gate_cancel_is_bound_to_persisted_trigger_parent() -> None:
     assert [call[0] for call in client.cancelled] == ["9001"]
     assert client.created == []
     assert recovered == (receipt,)
+
+
+async def test_gate_cancel_supports_exact_persisted_spot_stop_parent() -> None:
+    envelope = _envelope()
+    identity = _identity(
+        leg_type=OrderLegType.STOP,
+        side=OrderSide.SELL,
+        price="90",
+        quantity="2",
+    )
+    mutation = gate_sender.PersistedGateMutation(
+        payload_ref=envelope.payload_ref,
+        exchange_order_id=str(
+            uuid5(NAMESPACE_URL, "money-pipe:test:cancel-spot-stop")
+        ),
+        intent_id=envelope.intent_id,
+        market=MarketType.SPOT,
+        symbol=envelope.symbol,
+        direction=PositionDirection.LONG,
+        identity=identity,
+        quantity_unit=VenueQuantityUnit.BASE_ASSET,
+        quanto_multiplier=Decimal(1),
+        gate_order_id="9001",
+    )
+
+    class Store(PayloadStore):
+        async def get_mutation(
+            self,
+            exchange_order_id: str,
+        ) -> gate_sender.PersistedGateMutation | None:
+            assert exchange_order_id == mutation.exchange_order_id
+            return mutation
+
+    class Client(RecordingGateClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cancelled: list[tuple[str, SpotTriggerRequest]] = []
+
+        async def cancel_spot_trigger(
+            self,
+            parent_id: str,
+            request: SpotTriggerRequest,
+            **kwargs: object,
+        ) -> SpotTriggerSubmission:
+            assert kwargs["identity"] is mutation.identity
+            self.cancelled.append((parent_id, request))
+            return SpotTriggerSubmission(
+                state=SpotTriggerReconciliationState.FAILED,
+                parent_id=parent_id,
+                child_order_id=None,
+                parent_status="cancelled",
+            )
+
+        async def resolve_spot_trigger(
+            self,
+            parent_id: str,
+            request: SpotTriggerRequest,
+            *,
+            identity: object,
+        ) -> SpotTriggerSubmission:
+            assert request.amount == Decimal("2")
+            assert identity is mutation.identity
+            return SpotTriggerSubmission(
+                state=SpotTriggerReconciliationState.FAILED,
+                parent_id=parent_id,
+                child_order_id=None,
+                parent_status="cancelled",
+            )
+
+    client = Client()
+    sender = gate_sender.ManualGateSender(
+        payload_store=Store(envelope),
+        client=cast(GateRestClient, client),
+    )
+    message = replace(
+        _message(envelope),
+        kind=gate_sender.OutboxKind.GATE_CANCEL,
+        exchange_order_id=mutation.exchange_order_id,
+        submission_sequence=2,
+        exposure_increasing=False,
+    )
+
+    receipt = await sender.send(
+        message,
+        payload_fingerprint=None,
+        capability=_mint_order_authority(),
+    )
+    recovered = await sender.reconcile(message)
+
+    assert [item[0] for item in client.cancelled] == ["9001"]
+    assert recovered == (receipt,)
+    assert client.created == []
 
 
 async def test_gate_client_cancels_exact_futures_trigger_parent() -> None:
