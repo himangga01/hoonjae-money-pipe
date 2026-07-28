@@ -13,9 +13,11 @@ import pytest
 from money_pipe.control.confirmation import (
     ConfirmationBook,
     ConfirmationError,
+    HmacConfirmationNonceIssuer,
     ConfirmationStatus,
     ConfirmationStore,
     InMemoryConfirmationStore,
+    confirmation_nonce_hash,
 )
 from money_pipe.domain.enums import MarketType, PositionDirection, VenueQuantityUnit
 from money_pipe.domain.quantity import FuturesExecutionTerms
@@ -192,6 +194,26 @@ def _preview_request(**changes: object) -> PreviewRequest:
             price_tick=price_tick,
         )
     return PreviewRequest(**values)  # type: ignore[arg-type]
+
+
+@pytest.mark.unit
+def test_preview_canonical_codec_and_hmac_nonce_survive_restart() -> None:
+    preview = build_preview(_preview_request())
+    canonical = preview.to_canonical_bytes()
+    receipt_ref = "sha256:" + "7" * 64
+    issuer = HmacConfirmationNonceIssuer(b"restart-stable-secret")
+    nonce = issuer.issue(
+        telegram_receipt_ref=receipt_ref,
+        preview_id=preview.preview_id,
+    )
+
+    assert OrderPreview.from_canonical_bytes(canonical) == preview
+    assert HmacConfirmationNonceIssuer(b"restart-stable-secret").issue(
+        telegram_receipt_ref=receipt_ref,
+        preview_id=preview.preview_id,
+    ) == nonce
+    assert confirmation_nonce_hash(nonce).startswith("sha256:")
+    assert nonce.encode("utf-8") not in canonical
 
 
 @pytest.mark.unit

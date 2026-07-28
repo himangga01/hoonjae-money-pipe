@@ -1,7 +1,9 @@
 """Single-use, state-bound confirmation records for manual previews."""
 
 import hashlib
+import hmac
 import secrets
+from base64 import urlsafe_b64encode
 from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -33,6 +35,51 @@ class ConfirmationStatus(StrEnum):
 
 class ConfirmationError(ValueError):
     """Stable, secret-safe confirmation rejection."""
+
+
+@runtime_checkable
+class ConfirmationNonceIssuer(Protocol):
+    """Deterministically issue a restart-safe callback nonce."""
+
+    def issue(
+        self,
+        *,
+        telegram_receipt_ref: str,
+        preview_id: str,
+    ) -> str: ...
+
+
+class HmacConfirmationNonceIssuer:
+    """Derive a nonce without storing its plaintext form."""
+
+    __slots__ = ("_secret",)
+
+    def __init__(self, secret: bytes) -> None:
+        if type(secret) is not bytes or not secret:
+            raise ConfirmationError("confirmation_nonce_secret_required")
+        self._secret = secret
+
+    def issue(
+        self,
+        *,
+        telegram_receipt_ref: str,
+        preview_id: str,
+    ) -> str:
+        if (
+            not isinstance(telegram_receipt_ref, str)
+            or not telegram_receipt_ref
+            or not isinstance(preview_id, str)
+            or not preview_id
+        ):
+            raise ConfirmationError("confirmation_nonce_binding_required")
+        canonical = (
+            "MANUAL_CONFIRM_V1\0"
+            + telegram_receipt_ref
+            + "\0"
+            + preview_id
+        ).encode("utf-8")
+        digest = hmac.digest(self._secret, canonical, "sha256")
+        return urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,44 +244,35 @@ class ConfirmationBook:
         now: datetime,
     ) -> Confirmation:
         """Consume through one CAS after all state, clock, and market rechecks."""
-        _require_utc(now)
         nonce_hash = _nonce_hash(nonce)
         confirmation = self._store.get_by_nonce_hash(nonce_hash)
         if confirmation is None:
             raise ConfirmationError("confirmation_not_found")
-        _raise_terminal_status(confirmation)
-        if now < preview.created_at or now < confirmation.confirmed_at:
-            self._invalidate(confirmation, "time_regression")
-        if now >= confirmation.expires_at:
-            self._transition_or_raise(
-                confirmation,
-                status=ConfirmationStatus.EXPIRED,
-                reason="confirmation_expired",
+        try:
+            consumed = validate_confirmation(
+                confirmation=confirmation,
+                preview=preview,
+                current_quote=current_quote,
+                current_context=current_context,
+                now=now,
             )
-        if (
-            confirmation.preview_id != preview.preview_id
-            or confirmation.preview_hash != preview.preview_hash
-        ):
-            raise ConfirmationError("preview_mismatch")
-        if confirmation.context_hash != current_context.context_hash:
-            self._invalidate(confirmation, "context_changed")
-        quote_error = quote_validation_error(
-            current_quote,
-            now,
-            not_before=preview.quote.captured_at,
-        )
-        if quote_error is not None:
-            reason = "quote_stale" if quote_error == "quote_stale" else "invalid_current_quote"
-            self._invalidate(confirmation, reason)
-        if not preview_price_ladder_valid(preview) or price_ladder_crossed(preview, current_quote):
-            self._invalidate(confirmation, "price_ladder_crossed")
-        if adverse_price_exceeded(preview, current_quote):
-            self._invalidate(confirmation, "adverse_price")
-        consumed = replace(
-            confirmation,
-            status=ConfirmationStatus.CONSUMED,
-            consumed_at=now,
-        )
+        except ConfirmationError as error:
+            if str(error) in {
+                "time_regression",
+                "context_changed",
+                "quote_stale",
+                "invalid_current_quote",
+                "price_ladder_crossed",
+                "adverse_price",
+            }:
+                self._invalidate(confirmation, str(error))
+            if str(error) == "confirmation_expired":
+                self._transition_or_raise(
+                    confirmation,
+                    status=ConfirmationStatus.EXPIRED,
+                    reason=str(error),
+                )
+            raise
         if self._store.compare_and_set(
             nonce_hash,
             ConfirmationStatus.PENDING,
@@ -299,3 +337,59 @@ def _nonce_hash(nonce: str) -> str:
     if not nonce:
         raise ConfirmationError("nonce_required")
     return hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+
+
+def confirmation_nonce_hash(nonce: str) -> str:
+    """Return the canonical non-secret digest persisted by durable adapters."""
+    if not isinstance(nonce, str) or not nonce:
+        raise ConfirmationError("nonce_required")
+    return "sha256:" + hashlib.sha256(nonce.encode("utf-8")).hexdigest()
+
+
+def validate_confirmation(
+    *,
+    confirmation: Confirmation,
+    preview: OrderPreview,
+    current_quote: Quote,
+    current_context: PreviewContext,
+    now: datetime,
+) -> Confirmation:
+    """Purely validate a pending confirmation and return its consumed value."""
+    _require_utc(now)
+    if not isinstance(confirmation, Confirmation):
+        raise ConfirmationError("confirmation_required")
+    _raise_terminal_status(confirmation)
+    if now < preview.created_at or now < confirmation.confirmed_at:
+        raise ConfirmationError("time_regression")
+    if now >= confirmation.expires_at:
+        raise ConfirmationError("confirmation_expired")
+    if (
+        confirmation.preview_id != preview.preview_id
+        or confirmation.preview_hash != preview.preview_hash
+    ):
+        raise ConfirmationError("preview_mismatch")
+    if confirmation.context_hash != current_context.context_hash:
+        raise ConfirmationError("context_changed")
+    quote_error = quote_validation_error(
+        current_quote,
+        now,
+        not_before=preview.quote.captured_at,
+    )
+    if quote_error is not None:
+        raise ConfirmationError(
+            "quote_stale"
+            if quote_error == "quote_stale"
+            else "invalid_current_quote"
+        )
+    if not preview_price_ladder_valid(preview) or price_ladder_crossed(
+        preview,
+        current_quote,
+    ):
+        raise ConfirmationError("price_ladder_crossed")
+    if adverse_price_exceeded(preview, current_quote):
+        raise ConfirmationError("adverse_price")
+    return replace(
+        confirmation,
+        status=ConfirmationStatus.CONSUMED,
+        consumed_at=now,
+    )

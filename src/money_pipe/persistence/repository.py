@@ -178,73 +178,91 @@ class UnitOfWork:  # pragma: no cover - exercised by the PostgreSQL 18 integrati
         require_order_authority(capability)
         messages, plan = _validated_manual_gate_plan(intent, message, envelope)
         async with self._sessions() as session, session.begin():
-            await session.execute(
-                select(
-                    func.pg_advisory_xact_lock(
-                        _account_lock_key(
-                            envelope.environment.value,
-                            envelope.hashed_account,
-                        )
-                    )
+            await _save_intent_with_outbox_in_session(
+                session,
+                intent=intent,
+                messages=messages,
+                plan=plan,
+                envelope=envelope,
+            )
+
+
+async def _save_intent_with_outbox_in_session(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRecord,
+    messages: tuple[OutboxMessage, ...],
+    plan: VerifiedManualGatePlan,
+    envelope: ManualPreSendEnvelope,
+) -> None:
+    """Persist a complete manual command in the transaction owned by the caller."""
+    await session.execute(
+        select(
+            func.pg_advisory_xact_lock(
+                _account_lock_key(
+                    envelope.environment.value,
+                    envelope.hashed_account,
                 )
             )
-            reserved_exposure = tuple(
-                await session.scalars(
-                    select(RiskReservationRow)
-                    .where(
-                        RiskReservationRow.environment == envelope.environment.value,
-                        RiskReservationRow.hashed_account == envelope.hashed_account,
-                        RiskReservationRow.state.in_(("ACTIVE", "SUBMITTED")),
-                    )
-                    .with_for_update()
-                )
+        )
+    )
+    reserved_exposure = tuple(
+        await session.scalars(
+            select(RiskReservationRow)
+            .where(
+                RiskReservationRow.environment == envelope.environment.value,
+                RiskReservationRow.hashed_account == envelope.hashed_account,
+                RiskReservationRow.state.in_(("ACTIVE", "SUBMITTED")),
             )
-            combined = _snapshot_with_reserved_exposure(
-                envelope.initial_risk_snapshot,
-                reserved_exposure,
+            .with_for_update()
+        )
+    )
+    combined = _snapshot_with_reserved_exposure(
+        envelope.initial_risk_snapshot,
+        reserved_exposure,
+    )
+    if not ManualRiskPolicy().evaluate(envelope.risk_request, combined).allowed:
+        raise PersistenceContractError("risk_reservation_rejected")
+    control = await session.scalar(
+        select(ExecutionControlRow)
+        .where(
+            ExecutionControlRow.environment == envelope.environment.value,
+            ExecutionControlRow.hashed_account == envelope.hashed_account,
+        )
+        .with_for_update()
+    )
+    expected_live_state = "LOCKED" if envelope.live_locked else "UNLOCKED"
+    if control is None:
+        session.add(
+            _execution_control_row(
+                envelope,
+                live_state=expected_live_state,
             )
-            if not ManualRiskPolicy().evaluate(envelope.risk_request, combined).allowed:
-                raise PersistenceContractError("risk_reservation_rejected")
-            control = await session.scalar(
-                select(ExecutionControlRow)
-                .where(
-                    ExecutionControlRow.environment == envelope.environment.value,
-                    ExecutionControlRow.hashed_account == envelope.hashed_account,
-                )
-                .with_for_update()
+        )
+    elif (
+        control.execution_attestation_id
+        != envelope.authority.execution_attestation_id
+        or control.live_epoch != envelope.authority.live_epoch
+        or control.risk_policy_epoch != envelope.authority.risk_policy_epoch
+        or control.live_state != expected_live_state
+    ):
+        raise PersistenceContractError("execution_control_authority_mismatch")
+    session.add(_intent_row(intent))
+    session.add(_payload_row(intent, envelope))
+    session.add(_reservation_row(intent, envelope))
+    for gate_leg, outbox in zip(plan.legs, messages, strict=True):
+        leg_id = _manual_leg_id(gate_leg)
+        exchange_order_id = _manual_exchange_order_id(gate_leg)
+        session.add(_order_leg_row(intent, gate_leg, leg_id=leg_id))
+        session.add(
+            _exchange_order_row(
+                intent,
+                gate_leg,
+                exchange_order_id=exchange_order_id,
+                leg_id=leg_id,
             )
-            expected_live_state = "LOCKED" if envelope.live_locked else "UNLOCKED"
-            if control is None:
-                session.add(
-                    _execution_control_row(
-                        envelope,
-                        live_state=expected_live_state,
-                    )
-                )
-            elif (
-                control.execution_attestation_id
-                != envelope.authority.execution_attestation_id
-                or control.live_epoch != envelope.authority.live_epoch
-                or control.risk_policy_epoch != envelope.authority.risk_policy_epoch
-                or control.live_state != expected_live_state
-            ):
-                raise PersistenceContractError("execution_control_authority_mismatch")
-            session.add(_intent_row(intent))
-            session.add(_payload_row(intent, envelope))
-            session.add(_reservation_row(intent, envelope))
-            for gate_leg, outbox in zip(plan.legs, messages, strict=True):
-                leg_id = _manual_leg_id(gate_leg)
-                exchange_order_id = _manual_exchange_order_id(gate_leg)
-                session.add(_order_leg_row(intent, gate_leg, leg_id=leg_id))
-                session.add(
-                    _exchange_order_row(
-                        intent,
-                        gate_leg,
-                        exchange_order_id=exchange_order_id,
-                        leg_id=leg_id,
-                    )
-                )
-                session.add(_outbox_row(outbox))
+        )
+        session.add(_outbox_row(outbox))
 
 
 class SqlAlchemyPreSendPayloadStore:  # pragma: no cover - PostgreSQL integration lane

@@ -279,6 +279,42 @@ class OrderPreview:
             }
         )
 
+    def to_canonical_bytes(self) -> bytes:
+        """Serialize the exact preview through the shared sealed-envelope codec."""
+        from money_pipe.execution.pre_send import _preview_mapping
+
+        return json.dumps(
+            {
+                "preview": _preview_mapping(self),
+                "schema": "ORDER_PREVIEW_V1",
+            },
+            ensure_ascii=False,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+    @classmethod
+    def from_canonical_bytes(cls, value: bytes) -> "OrderPreview":
+        """Strictly decode only the unique canonical representation."""
+        from money_pipe.execution.pre_send import _mapping, _preview_from_mapping
+
+        try:
+            if type(value) is not bytes:
+                raise TypeError
+            decoded = json.loads(value.decode("utf-8"))
+            root = _mapping(decoded)
+            if set(root) != {"preview", "schema"}:
+                raise ValueError
+            if root["schema"] != "ORDER_PREVIEW_V1":
+                raise ValueError
+            preview = _preview_from_mapping(_mapping(root["preview"]))
+            if preview.to_canonical_bytes() != value:
+                raise ValueError
+            return preview
+        except Exception:
+            raise PreviewError("canonical_preview_required") from None
+
     def to_risk_request(self, *, equity: Decimal) -> RiskRequest:
         """Translate the exact preview values into the MANUAL_V1 policy input."""
         return RiskRequest(
