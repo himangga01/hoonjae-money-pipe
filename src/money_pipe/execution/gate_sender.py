@@ -659,11 +659,54 @@ class ManualGateSender:
             raise ManualGateSenderError("manual_gate_outbox_required")
         mutation = await self._load_persisted_mutation(message)
         if (
-            mutation.identity.submission.leg_type is not OrderLegType.STOP
+            mutation.identity.submission.leg_type
+            not in {OrderLegType.STOP, OrderLegType.TARGET}
             or mutation.gate_order_id is None
         ):
             raise ManualGateSenderError("trigger_cancel_binding_required")
         leg = _persisted_gate_leg(mutation)
+        if mutation.identity.submission.leg_type is OrderLegType.TARGET:
+            try:
+                if leg.spot_order is not None:
+                    result = await self._client.cancel_spot_order(
+                        leg.spot_order,
+                        identity=leg.identity,
+                        gate_order_id=mutation.gate_order_id,
+                        capability=capability,
+                        request_expiry_ms=expiry_ms,
+                    )
+                elif leg.futures_order is not None:
+                    result = await self._client.cancel_futures_order(
+                        leg.futures_order,
+                        identity=leg.identity,
+                        gate_order_id=mutation.gate_order_id,
+                        capability=capability,
+                        request_expiry_ms=expiry_ms,
+                    )
+                else:
+                    raise ManualGateSenderError(
+                        "ordinary_target_cancel_binding_required"
+                    )
+                receipt = _send_result(_gate_order_result(message, leg, result))
+            except (
+                GateApiError,
+                GateContractError,
+                GateDefinitiveRejectionError,
+                GateOrderResultError,
+                GateSigningError,
+                OSError,
+                TimeoutError,
+            ):
+                raise TimeoutError("manual_gate_cancel_outcome_unknown") from None
+            gate_result = receipt.gate_order_result
+            if (
+                gate_result is None
+                or gate_result.gate_order_id != mutation.gate_order_id
+                or gate_result.venue_state
+                not in {VenueOrderState.CANCELLED, VenueOrderState.FILLED}
+            ):
+                raise TimeoutError("manual_gate_cancel_outcome_unknown")
+            return receipt
         try:
             if mutation.market is MarketType.SPOT:
                 if leg.spot_trigger_request is None:
@@ -701,11 +744,54 @@ class ManualGateSender:
         if isinstance(message, OutboxMessage) and message.kind is OutboxKind.GATE_CANCEL:
             mutation = await self._load_persisted_mutation(message)
             if (
-                mutation.identity.submission.leg_type is not OrderLegType.STOP
+                mutation.identity.submission.leg_type
+                not in {OrderLegType.STOP, OrderLegType.TARGET}
                 or mutation.gate_order_id is None
             ):
                 return ()
             leg = _persisted_gate_leg(mutation)
+            if mutation.identity.submission.leg_type is OrderLegType.TARGET:
+                sent_at = _request_started_at(message)
+                expiry_ms = _request_expiry_ms(message)
+                try:
+                    if leg.spot_order is not None:
+                        result = await self._client.reconcile_spot_order(
+                            leg.spot_order,
+                            identity=leg.identity,
+                            sent_at=sent_at,
+                            request_expiry_ms=expiry_ms,
+                            gate_order_id=mutation.gate_order_id,
+                        )
+                    elif leg.futures_order is not None:
+                        result = await self._client.reconcile_futures_order(
+                            leg.futures_order,
+                            identity=leg.identity,
+                            sent_at=sent_at,
+                            request_expiry_ms=expiry_ms,
+                            gate_order_id=mutation.gate_order_id,
+                        )
+                    else:
+                        return ()
+                    receipt = _send_result(
+                        _gate_order_result(message, leg, result)
+                    )
+                except (
+                    GateApiError,
+                    GateContractError,
+                    GateOrderResultError,
+                    OSError,
+                    TimeoutError,
+                ):
+                    return ()
+                gate_result = receipt.gate_order_result
+                if (
+                    gate_result is None
+                    or gate_result.gate_order_id != mutation.gate_order_id
+                    or gate_result.venue_state
+                    not in {VenueOrderState.CANCELLED, VenueOrderState.FILLED}
+                ):
+                    return ()
+                return (receipt,)
             try:
                 if mutation.market is MarketType.SPOT:
                     if leg.spot_trigger_request is None:
@@ -1327,7 +1413,7 @@ def _spot_result_fields(
         gate_id,
         result.order_left,
         fills,
-        result.status,
+        result.finish_as or result.status,
     )
 
 

@@ -77,7 +77,9 @@ from money_pipe.execution.authority import _mint_order_authority
 from money_pipe.execution.dispatcher import Dispatcher, DispatchOutcome
 from money_pipe.execution.outbox import InMemoryOutboxRepository
 from money_pipe.execution.gate_result import (
+    GateAuthoritativeOrderSnapshot,
     GateSubmissionOutcome,
+    NormalizedGateFill,
     VenueOrderState,
 )
 from money_pipe.execution.reconciliation import ReconciliationContext
@@ -1017,6 +1019,545 @@ async def test_gate_cancel_supports_exact_persisted_spot_stop_parent() -> None:
     assert [item[0] for item in client.cancelled] == ["9001"]
     assert recovered == (receipt,)
     assert client.created == []
+
+
+async def test_gate_cancel_spot_target_returns_authoritative_terminal_result() -> None:
+    envelope = _envelope()
+    identity = _identity(
+        leg_type=OrderLegType.TARGET,
+        side=OrderSide.SELL,
+        price="110",
+        quantity="2",
+    )
+    mutation = gate_sender.PersistedGateMutation(
+        payload_ref=envelope.payload_ref,
+        exchange_order_id=str(
+            uuid5(NAMESPACE_URL, "money-pipe:test:cancel-spot-target")
+        ),
+        intent_id=envelope.intent_id,
+        market=MarketType.SPOT,
+        symbol=envelope.symbol,
+        direction=PositionDirection.LONG,
+        identity=identity,
+        quantity_unit=VenueQuantityUnit.BASE_ASSET,
+        quanto_multiplier=Decimal(1),
+        gate_order_id="9001",
+    )
+
+    class Store(PayloadStore):
+        async def get_mutation(
+            self,
+            exchange_order_id: str,
+        ) -> gate_sender.PersistedGateMutation | None:
+            assert exchange_order_id == mutation.exchange_order_id
+            return mutation
+
+    snapshot = GateAuthoritativeOrderSnapshot.build(
+        gate_order_id="9001",
+        client_text=identity.client_text,
+        venue_state=VenueOrderState.CANCELLED,
+        requested_venue_quantity=Decimal("2"),
+        cumulative_venue_fill=Decimal(0),
+        left_venue_quantity=Decimal("2"),
+        fills=(),
+        finish_as="cancelled",
+        observed_at=envelope.preview.created_at,
+    )
+
+    class Client(RecordingGateClient):
+        async def cancel_spot_order(
+            self,
+            order: SpotOrder,
+            **kwargs: object,
+        ) -> SpotOrderSubmission:
+            assert kwargs["identity"] is mutation.identity
+            assert kwargs["gate_order_id"] == "9001"
+            self.created.append(
+                (
+                    order,
+                    kwargs["identity"],
+                    kwargs["capability"],
+                    kwargs["request_expiry_ms"],
+                )
+            )
+            return SpotOrderSubmission(
+                outcome=GateSubmissionOutcome.RECONCILED_TERMINAL,
+                snapshot=snapshot,
+                state=SpotOrderReconciliationState.FAILED,
+                order_id="9001",
+                status="cancelled",
+                finish_as="cancelled",
+                order_amount=Decimal("2"),
+                order_left=Decimal("2"),
+                filled_base=Decimal(0),
+                filled_quote=Decimal(0),
+            )
+
+    client = Client()
+    sender = gate_sender.ManualGateSender(
+        payload_store=Store(envelope),
+        client=cast(GateRestClient, client),
+    )
+    message = replace(
+        _message(envelope),
+        kind=gate_sender.OutboxKind.GATE_CANCEL,
+        exchange_order_id=mutation.exchange_order_id,
+        submission_sequence=2,
+        exposure_increasing=False,
+    )
+
+    receipt = await sender.send(
+        message,
+        payload_fingerprint=None,
+        capability=_mint_order_authority(),
+    )
+
+    assert receipt.gate_order_result is not None
+    assert receipt.external_reference == receipt.gate_order_result.result_hash
+    assert receipt.gate_order_result.gate_order_id == "9001"
+    assert receipt.gate_order_result.venue_state is VenueOrderState.CANCELLED
+    assert receipt.gate_order_result.order_left == Decimal("2")
+    assert receipt.gate_order_result.finish_as == "cancelled"
+    assert len(client.created) == 1
+
+
+@pytest.mark.parametrize("mode", ("working", "ambiguous"))
+async def test_gate_cancel_spot_target_does_not_ack_nonterminal_outcome(
+    mode: str,
+) -> None:
+    envelope = _envelope()
+    identity = _identity(
+        leg_type=OrderLegType.TARGET,
+        side=OrderSide.SELL,
+        price="110",
+        quantity="2",
+    )
+    mutation = gate_sender.PersistedGateMutation(
+        payload_ref=envelope.payload_ref,
+        exchange_order_id=str(
+            uuid5(
+                NAMESPACE_URL,
+                f"money-pipe:test:cancel-spot-target-{mode}",
+            )
+        ),
+        intent_id=envelope.intent_id,
+        market=MarketType.SPOT,
+        symbol=envelope.symbol,
+        direction=PositionDirection.LONG,
+        identity=identity,
+        quantity_unit=VenueQuantityUnit.BASE_ASSET,
+        quanto_multiplier=Decimal(1),
+        gate_order_id="9001",
+    )
+
+    class Store(PayloadStore):
+        async def get_mutation(
+            self,
+            exchange_order_id: str,
+        ) -> gate_sender.PersistedGateMutation | None:
+            assert exchange_order_id == mutation.exchange_order_id
+            return mutation
+
+    working_snapshot = GateAuthoritativeOrderSnapshot.build(
+        gate_order_id="9001",
+        client_text=identity.client_text,
+        venue_state=VenueOrderState.WORKING,
+        requested_venue_quantity=Decimal("2"),
+        cumulative_venue_fill=Decimal(0),
+        left_venue_quantity=Decimal("2"),
+        fills=(),
+        finish_as=None,
+        observed_at=envelope.preview.created_at,
+    )
+
+    class Client(RecordingGateClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.cancel_calls = 0
+
+        async def cancel_spot_order(
+            self,
+            order: SpotOrder,
+            **kwargs: object,
+        ) -> SpotOrderSubmission:
+            assert kwargs["identity"] is mutation.identity
+            assert kwargs["gate_order_id"] == "9001"
+            self.cancel_calls += 1
+            if mode == "ambiguous":
+                return SpotOrderSubmission(
+                    outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
+                    state=SpotOrderReconciliationState.AMBIGUOUS,
+                    order_id="9001",
+                )
+            return SpotOrderSubmission(
+                outcome=GateSubmissionOutcome.RECONCILED_OPEN,
+                snapshot=working_snapshot,
+                state=SpotOrderReconciliationState.ORDER_OPEN,
+                order_id="9001",
+                status="open",
+                order_amount=Decimal("2"),
+                order_left=Decimal("2"),
+                filled_base=Decimal(0),
+                filled_quote=Decimal(0),
+            )
+
+    client = Client()
+    sender = gate_sender.ManualGateSender(
+        payload_store=Store(envelope),
+        client=cast(GateRestClient, client),
+    )
+    message = replace(
+        _message(envelope),
+        kind=gate_sender.OutboxKind.GATE_CANCEL,
+        exchange_order_id=mutation.exchange_order_id,
+        submission_sequence=2,
+        exposure_increasing=False,
+    )
+
+    with pytest.raises(
+        TimeoutError,
+        match="^manual_gate_cancel_outcome_unknown$",
+    ):
+        await sender.send(
+            message,
+            payload_fingerprint=None,
+            capability=_mint_order_authority(),
+        )
+
+    assert client.cancel_calls == 1
+
+
+async def test_gate_cancel_spot_target_preserves_already_terminal_fill() -> None:
+    envelope = _envelope()
+    identity = _identity(
+        leg_type=OrderLegType.TARGET,
+        side=OrderSide.SELL,
+        price="110",
+        quantity="2",
+    )
+    mutation = gate_sender.PersistedGateMutation(
+        payload_ref=envelope.payload_ref,
+        exchange_order_id=str(
+            uuid5(NAMESPACE_URL, "money-pipe:test:cancel-spot-target-filled")
+        ),
+        intent_id=envelope.intent_id,
+        market=MarketType.SPOT,
+        symbol=envelope.symbol,
+        direction=PositionDirection.LONG,
+        identity=identity,
+        quantity_unit=VenueQuantityUnit.BASE_ASSET,
+        quanto_multiplier=Decimal(1),
+        gate_order_id="9001",
+    )
+
+    class Store(PayloadStore):
+        async def get_mutation(
+            self,
+            exchange_order_id: str,
+        ) -> gate_sender.PersistedGateMutation | None:
+            assert exchange_order_id == mutation.exchange_order_id
+            return mutation
+
+    event_time = Decimal(str(envelope.preview.created_at.timestamp()))
+    raw_fill = SpotFill(
+        fill_id="6001",
+        order_id="9001",
+        symbol=envelope.symbol,
+        side=OrderSide.SELL,
+        amount=Decimal("2"),
+        price=Decimal("109"),
+        fee=Decimal("0.01"),
+        fee_currency="USDT",
+        create_time=event_time,
+        deal=Decimal("218"),
+    )
+    normalized_fill = NormalizedGateFill(
+        gate_trade_id="6001",
+        quantity=Decimal("2"),
+        price=Decimal("109"),
+        fee_amount=Decimal("0.01"),
+        fee_currency="USDT",
+        event_time=event_time,
+    )
+    snapshot = GateAuthoritativeOrderSnapshot.build(
+        gate_order_id="9001",
+        client_text=identity.client_text,
+        venue_state=VenueOrderState.FILLED,
+        requested_venue_quantity=Decimal("2"),
+        cumulative_venue_fill=Decimal("2"),
+        left_venue_quantity=Decimal(0),
+        fills=(normalized_fill,),
+        finish_as="filled",
+        observed_at=envelope.preview.created_at,
+    )
+
+    class Client(RecordingGateClient):
+        async def cancel_spot_order(
+            self,
+            order: SpotOrder,
+            **kwargs: object,
+        ) -> SpotOrderSubmission:
+            assert kwargs["identity"] is mutation.identity
+            assert kwargs["gate_order_id"] == "9001"
+            return SpotOrderSubmission(
+                outcome=GateSubmissionOutcome.RECONCILED_TERMINAL,
+                snapshot=snapshot,
+                state=SpotOrderReconciliationState.RECONCILED,
+                order_id="9001",
+                fill_ids=("6001",),
+                status="closed",
+                finish_as="filled",
+                fills=(raw_fill,),
+                order_amount=Decimal("2"),
+                order_left=Decimal(0),
+                filled_base=Decimal("2"),
+                filled_quote=Decimal("218"),
+            )
+
+    sender = gate_sender.ManualGateSender(
+        payload_store=Store(envelope),
+        client=cast(GateRestClient, Client()),
+    )
+    message = replace(
+        _message(envelope),
+        kind=gate_sender.OutboxKind.GATE_CANCEL,
+        exchange_order_id=mutation.exchange_order_id,
+        submission_sequence=2,
+        exposure_increasing=False,
+    )
+
+    receipt = await sender.send(
+        message,
+        payload_fingerprint=None,
+        capability=_mint_order_authority(),
+    )
+
+    assert receipt.gate_order_result is not None
+    assert receipt.gate_order_result.venue_state is VenueOrderState.FILLED
+    assert receipt.gate_order_result.finish_as == "filled"
+
+
+async def test_unknown_spot_target_cancel_reconciles_same_id_without_delete() -> None:
+    envelope = _envelope()
+    identity = _identity(
+        leg_type=OrderLegType.TARGET,
+        side=OrderSide.SELL,
+        price="110",
+        quantity="2",
+    )
+    mutation = gate_sender.PersistedGateMutation(
+        payload_ref=envelope.payload_ref,
+        exchange_order_id=str(
+            uuid5(NAMESPACE_URL, "money-pipe:test:reconcile-spot-target-cancel")
+        ),
+        intent_id=envelope.intent_id,
+        market=MarketType.SPOT,
+        symbol=envelope.symbol,
+        direction=PositionDirection.LONG,
+        identity=identity,
+        quantity_unit=VenueQuantityUnit.BASE_ASSET,
+        quanto_multiplier=Decimal(1),
+        gate_order_id="9001",
+    )
+
+    class Store(PayloadStore):
+        async def get_mutation(
+            self,
+            exchange_order_id: str,
+        ) -> gate_sender.PersistedGateMutation | None:
+            assert exchange_order_id == mutation.exchange_order_id
+            return mutation
+
+    snapshot = GateAuthoritativeOrderSnapshot.build(
+        gate_order_id="9001",
+        client_text=identity.client_text,
+        venue_state=VenueOrderState.CANCELLED,
+        requested_venue_quantity=Decimal("2"),
+        cumulative_venue_fill=Decimal(0),
+        left_venue_quantity=Decimal("2"),
+        fills=(),
+        finish_as="cancelled",
+        observed_at=envelope.preview.created_at,
+    )
+
+    class Client(RecordingGateClient):
+        async def cancel_spot_order(self, *args: object, **kwargs: object):
+            raise AssertionError("unknown_cancel_must_not_delete_again")
+
+        async def reconcile_spot_order(
+            self,
+            order: SpotOrder,
+            **kwargs: object,
+        ) -> SpotOrderSubmission:
+            assert kwargs["identity"] is mutation.identity
+            assert kwargs["gate_order_id"] == "9001"
+            self.reconciled.append(
+                (
+                    order,
+                    kwargs["identity"],
+                    kwargs["sent_at"],
+                    kwargs["request_expiry_ms"],
+                )
+            )
+            return SpotOrderSubmission(
+                outcome=GateSubmissionOutcome.RECONCILED_TERMINAL,
+                snapshot=snapshot,
+                state=SpotOrderReconciliationState.FAILED,
+                order_id="9001",
+                status="cancelled",
+                finish_as="cancelled",
+                order_amount=Decimal("2"),
+                order_left=Decimal("2"),
+                filled_base=Decimal(0),
+                filled_quote=Decimal(0),
+            )
+
+    client = Client()
+    sender = gate_sender.ManualGateSender(
+        payload_store=Store(envelope),
+        client=cast(GateRestClient, client),
+    )
+    message = replace(
+        _message(envelope),
+        kind=gate_sender.OutboxKind.GATE_CANCEL,
+        exchange_order_id=mutation.exchange_order_id,
+        submission_sequence=2,
+        exposure_increasing=False,
+    )
+
+    recovered = await sender.reconcile(message)
+
+    assert len(recovered) == 1
+    assert recovered[0].gate_order_result is not None
+    assert recovered[0].gate_order_result.gate_order_id == "9001"
+    assert recovered[0].gate_order_result.venue_state is VenueOrderState.CANCELLED
+    assert len(client.reconciled) == 1
+    assert client.created == []
+
+
+async def test_gate_cancel_futures_target_preserves_already_terminal_fill() -> None:
+    terms = FuturesExecutionTerms(
+        symbol="SYN_USDT",
+        metadata_hash=METADATA_HASH,
+        quanto_multiplier=Decimal("0.001"),
+        contract_quantum=Decimal("1"),
+        contract_min=Decimal("1"),
+        contract_max=Decimal("1000000"),
+        price_tick=Decimal("0.01"),
+    )
+    envelope = _envelope(
+        preview=_preview(
+            market=MarketType.PERPETUAL,
+            leverage=Decimal("2"),
+            budget=Decimal("100"),
+            futures_execution_terms=terms,
+        )
+    )
+    identity = _identity(
+        leg_type=OrderLegType.TARGET,
+        side=OrderSide.SELL,
+        price="110",
+        quantity="2",
+    )
+    mutation = gate_sender.PersistedGateMutation(
+        payload_ref=envelope.payload_ref,
+        exchange_order_id=str(
+            uuid5(NAMESPACE_URL, "money-pipe:test:cancel-futures-target-filled")
+        ),
+        intent_id=envelope.intent_id,
+        market=MarketType.PERPETUAL,
+        symbol=envelope.symbol,
+        direction=PositionDirection.LONG,
+        identity=identity,
+        quantity_unit=VenueQuantityUnit.CONTRACT,
+        quanto_multiplier=terms.quanto_multiplier,
+        gate_order_id="9001",
+    )
+
+    class Store(PayloadStore):
+        async def get_mutation(
+            self,
+            exchange_order_id: str,
+        ) -> gate_sender.PersistedGateMutation | None:
+            assert exchange_order_id == mutation.exchange_order_id
+            return mutation
+
+    event_time = Decimal(str(envelope.preview.created_at.timestamp()))
+    raw_fill = FuturesFill(
+        fill_id="6001",
+        order_id="9001",
+        contract=envelope.symbol,
+        size=Decimal("-2"),
+        price=Decimal("109"),
+        fee=Decimal("0.01"),
+        create_time=event_time,
+    )
+    normalized_fill = NormalizedGateFill(
+        gate_trade_id="6001",
+        quantity=Decimal("2"),
+        price=Decimal("109"),
+        fee_amount=Decimal("0.01"),
+        fee_currency="USDT",
+        event_time=event_time,
+    )
+    snapshot = GateAuthoritativeOrderSnapshot.build(
+        gate_order_id="9001",
+        client_text=identity.client_text,
+        venue_state=VenueOrderState.FILLED,
+        requested_venue_quantity=Decimal("2"),
+        cumulative_venue_fill=Decimal("2"),
+        left_venue_quantity=Decimal(0),
+        fills=(normalized_fill,),
+        finish_as="filled",
+        observed_at=envelope.preview.created_at,
+    )
+
+    class Client(RecordingGateClient):
+        async def cancel_futures_order(
+            self,
+            order: object,
+            **kwargs: object,
+        ) -> FuturesOrderSubmission:
+            assert kwargs["identity"] is mutation.identity
+            assert kwargs["gate_order_id"] == "9001"
+            assert getattr(order, "reduce_only") is True
+            return FuturesOrderSubmission(
+                outcome=GateSubmissionOutcome.RECONCILED_TERMINAL,
+                snapshot=snapshot,
+                state=FuturesOrderReconciliationState.RECONCILED,
+                order_id="9001",
+                fill_ids=("6001",),
+                finish_as="filled",
+                fills=(raw_fill,),
+                order_size=Decimal("-2"),
+                order_left=Decimal(0),
+                position_size=Decimal(0),
+            )
+
+    sender = gate_sender.ManualGateSender(
+        payload_store=Store(envelope),
+        client=cast(GateRestClient, Client()),
+    )
+    message = replace(
+        _message(envelope),
+        kind=gate_sender.OutboxKind.GATE_CANCEL,
+        exchange_order_id=mutation.exchange_order_id,
+        submission_sequence=2,
+        exposure_increasing=False,
+    )
+
+    receipt = await sender.send(
+        message,
+        payload_fingerprint=None,
+        capability=_mint_order_authority(),
+    )
+
+    assert receipt.gate_order_result is not None
+    assert receipt.gate_order_result.gate_order_id == "9001"
+    assert receipt.gate_order_result.venue_state is VenueOrderState.FILLED
+    assert receipt.gate_order_result.cumulative_fill == Decimal("2")
+    assert receipt.gate_order_result.order_left == 0
+    assert receipt.gate_order_result.finish_as == "filled"
 
 
 async def test_gate_client_cancels_exact_futures_trigger_parent() -> None:

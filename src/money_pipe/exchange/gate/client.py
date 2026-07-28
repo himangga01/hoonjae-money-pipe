@@ -433,12 +433,63 @@ class GateRestClient:
             semantic_side=identity.submission.side,
             economic_quantity=economic_quantity,
         )
+        if gate_order_id is not None:
+            return await self._read_exact_futures_order(
+                order,
+                identity=identity,
+                economic_quantity=economic_quantity,
+                gate_order_id=gate_order_id,
+            )
         return await self._reconcile_futures_order_unknown(
             order,
             identity=identity,
             economic_quantity=economic_quantity,
             sent_at_seconds=_reconciliation_sent_at(sent_at, request_expiry_ms),
             request_expiry_ms=request_expiry_ms,
+            gate_order_id=gate_order_id,
+        )
+
+    async def cancel_futures_order(
+        self,
+        order: FuturesOrder,
+        *,
+        identity: LogicalSubmissionIdentity,
+        gate_order_id: str,
+        capability: OrderAuthorityCapability,
+        request_expiry_ms: int,
+    ) -> FuturesOrderSubmission:
+        """Cancel one exact ordinary futures order and resolve terminal truth."""
+        require_order_authority(capability)
+        _require_identifier(gate_order_id)
+        economic_quantity = identity.submission.quantized_quantity
+        _validate_futures_order(
+            order,
+            identity,
+            allow_full_close=True,
+            semantic_side=identity.submission.side,
+            economic_quantity=economic_quantity,
+        )
+        try:
+            response = await self._request(
+                "DELETE",
+                f"/futures/usdt/orders/{gate_order_id}",
+                capability=capability,
+                query="",
+                request_expiry_ms=request_expiry_ms,
+                now=self._clock(),
+            )
+        except GateUnknownOutcomeError, ConnectionError, OSError, TimeoutError:
+            return await self._read_exact_futures_order(
+                order,
+                identity=identity,
+                economic_quantity=economic_quantity,
+                gate_order_id=gate_order_id,
+            )
+        return await self._resolve_exact_futures_order_payload(
+            _mapping(response.payload),
+            order,
+            identity=identity,
+            economic_quantity=economic_quantity,
             gate_order_id=gate_order_id,
         )
 
@@ -625,11 +676,52 @@ class GateRestClient:
         if gate_order_id is not None:
             _require_identifier(gate_order_id)
         _validate_spot_order(order, identity)
+        if gate_order_id is not None:
+            return await self._read_exact_spot_order(
+                order,
+                identity=identity,
+                gate_order_id=gate_order_id,
+            )
         return await self._reconcile_spot_order_unknown(
             order,
             identity=identity,
             sent_at_seconds=_reconciliation_sent_at(sent_at, request_expiry_ms),
             request_expiry_ms=request_expiry_ms,
+            gate_order_id=gate_order_id,
+        )
+
+    async def cancel_spot_order(
+        self,
+        order: SpotOrder,
+        *,
+        identity: LogicalSubmissionIdentity,
+        gate_order_id: str,
+        capability: OrderAuthorityCapability,
+        request_expiry_ms: int,
+    ) -> SpotOrderSubmission:
+        """Cancel one exact ordinary spot order and resolve its terminal truth."""
+        require_order_authority(capability)
+        _require_identifier(gate_order_id)
+        _validate_spot_order(order, identity)
+        try:
+            response = await self._request(
+                "DELETE",
+                f"/spot/orders/{gate_order_id}",
+                capability=capability,
+                query=f"currency_pair={order.symbol}&account=spot",
+                request_expiry_ms=request_expiry_ms,
+                now=self._clock(),
+            )
+        except GateUnknownOutcomeError, ConnectionError, OSError, TimeoutError:
+            return await self._read_exact_spot_order(
+                order,
+                identity=identity,
+                gate_order_id=gate_order_id,
+            )
+        return await self._resolve_exact_spot_order_payload(
+            _mapping(response.payload),
+            order,
+            identity=identity,
             gate_order_id=gate_order_id,
         )
 
@@ -1187,6 +1279,7 @@ class GateRestClient:
         status = observed.get("status")
         if not isinstance(status, str) or status not in ("open", "closed", "cancelled"):
             raise GateApiError("spot_order_status_required")
+        finish_as = _optional_status(observed.get("finish_as"))
         amount = _required_order_decimal(
             observed.get("amount"),
             "valid_spot_order_amount_required",
@@ -1294,7 +1387,11 @@ class GateRestClient:
                     )
                     for fill in fills
                 ),
-                finish_as=("cancelled" if status == "cancelled" else None),
+                finish_as=(
+                    finish_as
+                    if finish_as is not None
+                    else ("cancelled" if status == "cancelled" else None)
+                ),
                 observed_at=ensure_utc(self._clock()),
             )
         return SpotOrderSubmission(
@@ -1302,6 +1399,7 @@ class GateRestClient:
             order_id=order_id,
             fill_ids=tuple(fill.fill_id for fill in fills),
             status=status,
+            finish_as=finish_as,
             fills=fills,
             order_amount=amount,
             order_left=left,
@@ -1312,6 +1410,55 @@ class GateRestClient:
             outcome=outcome,
             snapshot=snapshot,
         )
+
+    async def _resolve_exact_spot_order_payload(
+        self,
+        observed: Mapping[str, object],
+        requested: SpotOrder,
+        *,
+        identity: LogicalSubmissionIdentity,
+        gate_order_id: str,
+    ) -> SpotOrderSubmission:
+        observed_id = _identifier(observed, "id", "id")
+        if observed_id != gate_order_id:
+            raise GateApiError("order_identifier_mismatch")
+        if not _matches_spot_order_projection(
+            observed,
+            requested,
+            client_text=identity.client_text,
+        ):
+            return SpotOrderSubmission(
+                state=SpotOrderReconciliationState.AMBIGUOUS,
+                order_id=gate_order_id,
+                outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
+            )
+        return await self._resolve_spot_order(
+            observed,
+            requested,
+            identity=identity,
+        )
+
+    async def _read_exact_spot_order(
+        self,
+        requested: SpotOrder,
+        *,
+        identity: LogicalSubmissionIdentity,
+        gate_order_id: str,
+    ) -> SpotOrderSubmission:
+        try:
+            response = await self.request(
+                f"/spot/orders/{gate_order_id}",
+                query=f"currency_pair={requested.symbol}&account=spot",
+            )
+            observed = _mapping(response.payload)
+            return await self._resolve_exact_spot_order_payload(
+                observed,
+                requested,
+                identity=identity,
+                gate_order_id=gate_order_id,
+            )
+        except (GateReadUnavailableError, GateSigningError) as error:
+            return _spot_read_unavailable(_read_error_label(error))
 
     async def _list_spot_fills(
         self,
@@ -1555,6 +1702,54 @@ class GateRestClient:
             outcome=outcome,
             snapshot=snapshot,
         )
+
+    async def _resolve_exact_futures_order_payload(
+        self,
+        observed: Mapping[str, object],
+        requested: FuturesOrder,
+        *,
+        identity: LogicalSubmissionIdentity,
+        economic_quantity: Decimal,
+        gate_order_id: str,
+    ) -> FuturesOrderSubmission:
+        observed_id = _identifier(observed, "id_string", "id")
+        if observed_id != gate_order_id:
+            raise GateApiError("order_identifier_mismatch")
+        if not _matches_futures_order_projection(observed, requested):
+            return FuturesOrderSubmission(
+                state=FuturesOrderReconciliationState.AMBIGUOUS,
+                order_id=gate_order_id,
+                outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
+            )
+        return await self._resolve_futures_order(
+            observed,
+            requested,
+            identity=identity,
+            economic_quantity=economic_quantity,
+        )
+
+    async def _read_exact_futures_order(
+        self,
+        requested: FuturesOrder,
+        *,
+        identity: LogicalSubmissionIdentity,
+        economic_quantity: Decimal,
+        gate_order_id: str,
+    ) -> FuturesOrderSubmission:
+        try:
+            response = await self.request(
+                f"/futures/usdt/orders/{gate_order_id}"
+            )
+            observed = _mapping(response.payload)
+            return await self._resolve_exact_futures_order_payload(
+                observed,
+                requested,
+                identity=identity,
+                economic_quantity=economic_quantity,
+                gate_order_id=gate_order_id,
+            )
+        except (GateReadUnavailableError, GateSigningError) as error:
+            return _futures_read_unavailable(_read_error_label(error))
 
     async def _list_price_orders(
         self,
@@ -1860,6 +2055,13 @@ def _matches_futures_order(
     expiry_seconds = Decimal(request_expiry_ms) / Decimal(1_000)
     if created < sent_at_seconds or created > expiry_seconds:
         return False
+    return _matches_futures_order_projection(observed, requested)
+
+
+def _matches_futures_order_projection(
+    observed: Mapping[str, object],
+    requested: FuturesOrder,
+) -> bool:
     return (
         observed.get("contract") == requested.contract
         and observed.get("text") == requested.text
@@ -1886,6 +2088,19 @@ def _matches_spot_order(
         request_expiry_ms=request_expiry_ms,
     ):
         return False
+    return _matches_spot_order_projection(
+        observed,
+        requested,
+        client_text=client_text,
+    )
+
+
+def _matches_spot_order_projection(
+    observed: Mapping[str, object],
+    requested: SpotOrder,
+    *,
+    client_text: str,
+) -> bool:
     return (
         observed.get("currency_pair") == requested.symbol
         and observed.get("type") == "limit"
