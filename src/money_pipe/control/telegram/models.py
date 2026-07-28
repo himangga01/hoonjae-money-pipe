@@ -1,0 +1,109 @@
+"""Immutable, secret-conscious Telegram update DTOs."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+
+from money_pipe.domain.errors import SafeDomainError
+from money_pipe.domain.values import ensure_utc
+
+
+class TelegramModelError(SafeDomainError):
+    """A Telegram payload cannot cross the deterministic ingress boundary."""
+
+
+class TelegramUpdateKind(StrEnum):
+    """Only MESSAGE and CALLBACK_QUERY may become control commands."""
+
+    MESSAGE = "MESSAGE"
+    CALLBACK_QUERY = "CALLBACK_QUERY"
+    EDITED_MESSAGE = "EDITED_MESSAGE"
+    CHANNEL_POST = "CHANNEL_POST"
+    BUSINESS_MESSAGE = "BUSINESS_MESSAGE"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class TelegramUpdate:
+    """Raw in-memory Bot API fields; representation never reveals numeric IDs."""
+
+    update_id: int
+    kind: TelegramUpdateKind
+    user_id: int | None
+    chat_id: int | None
+    chat_type: str
+    received_at: datetime
+    text: str | None = None
+    callback_query_id: str | None = None
+    callback_data: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.update_id, bool)
+            or not isinstance(self.update_id, int)
+            or self.update_id < 0
+        ):
+            raise TelegramModelError("nonnegative_update_id_required")
+        if not isinstance(self.kind, TelegramUpdateKind):
+            raise TelegramModelError("telegram_update_kind_required")
+        for value in (self.user_id, self.chat_id):
+            if value is not None and (
+                isinstance(value, bool) or not isinstance(value, int) or value == 0
+            ):
+                raise TelegramModelError("numeric_telegram_identity_required")
+        if not isinstance(self.chat_type, str) or not self.chat_type:
+            raise TelegramModelError("telegram_chat_type_required")
+        try:
+            ensure_utc(self.received_at)
+        except TypeError, ValueError:
+            raise TelegramModelError("utc_telegram_received_at_required") from None
+        if self.kind is TelegramUpdateKind.MESSAGE:
+            if not isinstance(self.text, str) or not self.text:
+                raise TelegramModelError("telegram_message_text_required")
+            if self.callback_query_id is not None or self.callback_data is not None:
+                raise TelegramModelError("telegram_message_callback_forbidden")
+        elif self.kind is TelegramUpdateKind.CALLBACK_QUERY:
+            if (
+                not isinstance(self.callback_query_id, str)
+                or not self.callback_query_id
+                or not isinstance(self.callback_data, str)
+                or not self.callback_data
+            ):
+                raise TelegramModelError("telegram_callback_payload_required")
+
+    def __repr__(self) -> str:
+        return (
+            "TelegramUpdate("
+            f"update_id={self.update_id}, kind={self.kind.value!r}, "
+            "identity=<redacted>)"
+        )
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class AuthorizedTelegramUpdate:
+    """Authenticated update with only hashed identity references."""
+
+    update_id: int
+    kind: TelegramUpdateKind
+    principal_ref: str
+    chat_ref: str
+    received_at: datetime
+    text: str | None = None
+    callback_query_id: str | None = None
+    callback_data: str | None = None
+
+    def __repr__(self) -> str:
+        return (
+            "AuthorizedTelegramUpdate("
+            f"update_id={self.update_id}, kind={self.kind.value!r}, "
+            "identity=<hashed>)"
+        )
+
+
+__all__ = [
+    "AuthorizedTelegramUpdate",
+    "TelegramModelError",
+    "TelegramUpdate",
+    "TelegramUpdateKind",
+]
