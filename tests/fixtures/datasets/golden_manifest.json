@@ -1,0 +1,39 @@
+{
+  "expected_dataset_id": "sha256:d45458145fe8293c490e1049c1425d288f6598c72760c69df42392c6875eeed3",
+  "manifest": {
+    "source": "gate",
+    "market": "BTC_USDT",
+    "market_kind": "SPOT",
+    "cutoff_at": "2026-01-01T00:00:00Z",
+    "files": [
+      {
+        "path": "btc/2025-01.parquet",
+        "byte_length": 128,
+        "sha256": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "row_count": 24,
+        "schema_fingerprint": "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "event_time": {
+          "start": "2025-01-01T00:00:00Z",
+          "end": "2025-01-02T00:00:00Z"
+        },
+        "available_at": {
+          "start": "2025-01-01T00:00:00Z",
+          "end": "2025-01-02T00:00:00Z"
+        }
+      }
+    ],
+    "ingestion_commit": "sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "image_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "writer": {
+      "name": "duckdb",
+      "version": "1.5.4",
+      "options": [
+        "data_page_v2",
+        "zstd"
+      ]
+    },
+    "timezone": "UTC",
+    "parent_hash": null,
+    "schema_version": "DATASET_MANIFEST_V1"
+  }
+}

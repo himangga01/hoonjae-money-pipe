@@ -1,0 +1,47 @@
+{
+  "evidence_type": "automated",
+  "target": "BOUNDED_LIVE_CANDIDATE",
+  "evidence": {
+    "hashes": {
+      "dataset_hash": "sha256:1111111111111111111111111111111111111111111111111111111111111111",
+      "strategy_hash": "sha256:2222222222222222222222222222222222222222222222222222222222222222",
+      "risk_policy_hash": "sha256:3333333333333333333333333333333333333333333333333333333333333333",
+      "backtest_hash": "sha256:4444444444444444444444444444444444444444444444444444444444444444",
+      "score_formula_hash": "sha256:5555555555555555555555555555555555555555555555555555555555555555",
+      "scorecard_hash": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
+      "promotion_policy_hash": "sha256:7777777777777777777777777777777777777777777777777777777777777777",
+      "registry_hash": "sha256:8888888888888888888888888888888888888888888888888888888888888888"
+    },
+    "positive_folds": 6,
+    "total_folds": 10,
+    "dsr_probability": "0.94",
+    "pbo": "0.21",
+    "frozen_score": "79",
+    "holdout": {
+      "calendar_days": 364,
+      "completed_trades": 29,
+      "base_net_return": "0",
+      "stress_net_returns": [
+        "0",
+        "-0.01",
+        "-0.02",
+        "-0.03"
+      ],
+      "profit_factor": "1.19",
+      "sharpe": "0.99",
+      "max_drawdown": "0.21",
+      "liquidation_count": 0,
+      "adl_count": 0
+    },
+    "registry": {
+      "preregistered": false,
+      "all_attempts_complete": false,
+      "sequence_matches": false,
+      "code_and_data_match": false,
+      "matrix_hash_matches": false
+    },
+    "testnet": null,
+    "bounded_exposure_usdt": null,
+    "approval": null
+  }
+}
