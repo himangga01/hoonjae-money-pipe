@@ -1,0 +1,17 @@
+{
+  "schema": "RESEARCH_EGRESS_V1",
+  "default_action": "DENY",
+  "allowed_destinations": [
+    {
+      "service": "postgres-research",
+      "protocol": "tcp",
+      "port": 5432,
+      "purpose": "research-data-only"
+    }
+  ],
+  "exchange_endpoints_allowed": false,
+  "docker_socket_allowed": false,
+  "live_secret_network_allowed": false,
+  "operational_database_allowed": false,
+  "promotion_write_allowed": false
+}
