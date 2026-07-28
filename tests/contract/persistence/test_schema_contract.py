@@ -1,5 +1,6 @@
 """Static PostgreSQL schema contract for durable trading authority."""
 
+import hashlib
 from pathlib import Path
 
 from sqlalchemy import CheckConstraint, DateTime, Float, Index, Numeric, UniqueConstraint
@@ -8,6 +9,9 @@ from sqlalchemy.schema import CreateIndex, CreateTable
 
 from money_pipe.persistence.base import Base
 from money_pipe.persistence.models import CORE_TABLE_NAMES
+
+MIGRATIONS = Path(__file__).parents[3] / "alembic" / "versions"
+FROZEN_0001_SHA256 = "eb8eb19b841f2724116a282b6bb245fd08a22b9d7788576b06dbe477720274ef"
 
 
 def constraint_names(table_name: str, constraint_type: type[object]) -> set[str]:
@@ -22,6 +26,137 @@ def constraint_names(table_name: str, constraint_type: type[object]) -> set[str]
 def index_by_name(table_name: str, name: str) -> Index:
     table = Base.metadata.tables[table_name]
     return next(index for index in table.indexes if index.name == name)
+
+
+def test_0001_core_schema_is_frozen() -> None:
+    migration = (MIGRATIONS / "0001_core_schema.py").read_text(encoding="utf-8")
+    normalized = migration.replace("\r\n", "\n").encode()
+    assert hashlib.sha256(normalized).hexdigest() == FROZEN_0001_SHA256
+
+
+def test_0002_is_the_only_manual_execution_safety_revision() -> None:
+    revision = MIGRATIONS / "0002_manual_execution_safety.py"
+    assert revision.exists(), "manual execution safety requires a forward Alembic revision"
+    migration = revision.read_text(encoding="utf-8")
+    assert 'revision = "0002_manual_execution_safety"' in migration
+    assert 'down_revision = "0001_core_schema"' in migration
+    assert "CREATE TABLE manual_order_payload" in migration
+    assert "CREATE TABLE order_reconciliation" in migration
+
+
+def test_manual_execution_safety_tables_are_durable_model_contracts() -> None:
+    assert {
+        "telegram_update_receipt",
+        "manual_preview",
+        "manual_confirmation",
+        "execution_control",
+        "execution_incident",
+        "order_reconciliation",
+    } <= set(Base.metadata.tables)
+
+
+def test_manual_confirmation_persists_hashes_and_references_only() -> None:
+    table = Base.metadata.tables["manual_confirmation"]
+    assert {"preview_id", "nonce_hash", "telegram_receipt_ref"} <= set(table.columns.keys())
+    assert {"nonce", "raw_text", "telegram_user_id", "telegram_chat_id"}.isdisjoint(
+        table.columns
+    )
+    assert "uq_manual_confirmation_preview_nonce" in constraint_names(
+        "manual_confirmation",
+        UniqueConstraint,
+    )
+
+
+def test_execution_control_and_reconciliation_have_single_account_and_order_owners() -> None:
+    control = Base.metadata.tables["execution_control"]
+    assert {
+        "environment",
+        "hashed_account",
+        "execution_attestation_id",
+        "live_state",
+        "live_epoch",
+        "risk_policy_epoch",
+        "state",
+        "incident_epoch",
+        "version",
+    } <= set(control.columns.keys())
+    assert "uq_execution_control_account" in constraint_names(
+        "execution_control",
+        UniqueConstraint,
+    )
+
+    reconciliation = Base.metadata.tables["order_reconciliation"]
+    assert reconciliation.primary_key.columns.keys() == ["exchange_order_id"]
+    assert {
+        "next_poll_at",
+        "lease_owner",
+        "lease_until",
+        "fencing_token",
+        "fill_stable_after",
+        "last_snapshot_hash",
+        "same_snapshot_count",
+        "completed_at",
+    } <= set(reconciliation.columns.keys())
+
+
+def test_execution_rows_preserve_venue_quantity_and_authoritative_evidence() -> None:
+    assert {
+        "requested_venue_quantity",
+        "venue_quantity_unit",
+        "quanto_multiplier",
+        "venue_state",
+        "cumulative_venue_fill",
+        "finish_as",
+        "terminal_at",
+        "last_reconciled_at",
+    } <= set(Base.metadata.tables["exchange_order"].columns.keys())
+    assert {
+        "venue_state",
+        "cumulative_venue_fill",
+        "evidence_source",
+        "result_hash",
+    } <= set(Base.metadata.tables["exchange_order_update"].columns.keys())
+    assert {
+        "venue_quantity",
+        "quantity_unit",
+        "quote_quantity",
+        "close_venue_quantity",
+        "liquidity_role",
+        "settle_currency",
+        "point_fee_amount",
+        "point_fee_currency",
+        "gt_fee_amount",
+        "gt_fee_currency",
+        "rebate_amount",
+        "rebate_currency",
+    } <= set(Base.metadata.tables["fill"].columns.keys())
+    assert {
+        "quantity_unit",
+        "next_exit_sequence",
+        "active_stop_exchange_order_id",
+        "pending_stop_exchange_order_id",
+        "updated_at",
+    } <= set(Base.metadata.tables["protection_generation"].columns.keys())
+    assert {"quantity_unit", "reduce_only"} <= set(
+        Base.metadata.tables["exit_attempt"].columns.keys()
+    )
+    for table_name, column_name in (
+        ("exchange_order", "venue_quantity_unit"),
+        ("fill", "quantity_unit"),
+        ("protection_generation", "quantity_unit"),
+        ("exit_attempt", "quantity_unit"),
+    ):
+        assert Base.metadata.tables[table_name].columns[column_name].nullable is False
+
+
+def test_only_one_nonclosed_protection_generation_can_own_an_intent() -> None:
+    active = index_by_name(
+        "protection_generation",
+        "uq_active_protection_generation",
+    )
+    assert active.unique is True
+    predicate = str(active.dialect_options["postgresql"]["where"])
+    assert "state NOT IN ('CLOSED', 'SUPERSEDED')" in predicate
 
 
 def test_core_tables_cover_execution_provenance_audit_and_outbox() -> None:
@@ -41,6 +176,8 @@ def test_core_tables_cover_execution_provenance_audit_and_outbox() -> None:
         "fill",
         "owned_quantity_ledger",
         "outbox_message",
+        "manual_order_payload",
+        "risk_reservation",
         "redacted_payload",
         "audit_event",
         "tombstone",
@@ -73,6 +210,43 @@ def test_unique_fill_update_outbox_and_client_mapping_constraints() -> None:
     assert "uq_owned_ledger_source" in constraint_names("owned_quantity_ledger", UniqueConstraint)
 
 
+def test_gate_outbox_rows_bind_one_order_and_one_ordered_submission() -> None:
+    table = Base.metadata.tables["outbox_message"]
+    assert {
+        "exchange_order_id",
+        "submission_sequence",
+        "request_started_at",
+    } <= set(table.columns.keys())
+    assert {
+        foreign_key.target_fullname
+        for foreign_key in table.columns.exchange_order_id.foreign_keys
+    } == {"exchange_order.exchange_order_id"}
+
+    order_binding = index_by_name("outbox_message", "uq_outbox_gate_exchange_order")
+    sequence_binding = index_by_name(
+        "outbox_message",
+        "uq_outbox_gate_submission_sequence",
+    )
+    dispatch_order = index_by_name("outbox_message", "ix_outbox_intent_submission")
+    assert order_binding.unique is True
+    assert sequence_binding.unique is True
+    assert dispatch_order.unique is False
+    assert "kind = 'GATE_ORDER'" in str(
+        order_binding.dialect_options["postgresql"]["where"]
+    )
+    assert "kind = 'GATE_ORDER'" in str(
+        sequence_binding.dialect_options["postgresql"]["where"]
+    )
+    migration = (MIGRATIONS / "0002_manual_execution_safety.py").read_text(
+        encoding="utf-8"
+    )
+    assert "exchange_order_id UUID" in migration
+    assert "submission_sequence INTEGER DEFAULT 0 NOT NULL" in migration
+    assert "request_started_at TIMESTAMP WITH TIME ZONE" in migration
+    assert "CREATE UNIQUE INDEX uq_outbox_gate_exchange_order" in migration
+    assert "CREATE UNIQUE INDEX uq_outbox_gate_submission_sequence" in migration
+
+
 def test_partial_unique_indexes_enforce_active_owner_and_open_fenced_close() -> None:
     spot = index_by_name("order_intent", "uq_active_spot_owner")
     perpetual = index_by_name("order_intent", "uq_active_perpetual_owner")
@@ -86,6 +260,48 @@ def test_partial_unique_indexes_enforce_active_owner_and_open_fenced_close() -> 
     assert "market_type = 'SPOT'" in str(spot.dialect_options["postgresql"]["where"])
     assert "market_type = 'PERPETUAL'" in str(perpetual.dialect_options["postgresql"]["where"])
     assert "state = 'OPEN'" in str(close.dialect_options["postgresql"]["where"])
+
+
+def test_manual_payload_and_durable_risk_reservation_are_restart_safe() -> None:
+    payload_columns = set(Base.metadata.tables["manual_order_payload"].columns.keys())
+    assert {
+        "payload_ref",
+        "intent_id",
+        "payload_hash",
+        "canonical_payload",
+        "created_at",
+    } <= payload_columns
+
+    reservation_columns = set(Base.metadata.tables["risk_reservation"].columns.keys())
+    assert {
+        "reservation_id",
+        "intent_id",
+        "preview_id",
+        "environment",
+        "hashed_account",
+        "market_type",
+        "owner_key",
+        "planned_loss",
+        "gap_stressed_loss",
+        "spot_budget",
+        "futures_margin",
+        "futures_notional",
+        "state",
+        "created_at",
+        "released_at",
+    } <= reservation_columns
+
+    active_owner = index_by_name("risk_reservation", "uq_active_risk_reservation_owner")
+    assert active_owner.unique is True
+    owner_predicate = str(active_owner.dialect_options["postgresql"]["where"])
+    assert "state IN ('ACTIVE', 'SUBMITTED')" in owner_predicate
+
+    migration = (MIGRATIONS / "0002_manual_execution_safety.py").read_text(
+        encoding="utf-8"
+    )
+    assert "CREATE TABLE manual_order_payload" in migration
+    assert "CREATE TABLE risk_reservation" in migration
+    assert "WHERE state IN ('ACTIVE', 'SUBMITTED')" in migration
 
 
 def test_intent_and_outbox_preserve_all_promotion_authority_epochs() -> None:

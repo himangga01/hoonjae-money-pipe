@@ -20,7 +20,7 @@ from sqlalchemy import (
     text,
 )
 from sqlalchemy.dialects.postgresql import ARRAY
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, mapped_column, synonym
 
 from money_pipe.persistence.base import Base
 
@@ -253,15 +253,45 @@ class ProtectionGenerationRow(Base):
     lease_until: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
     protected_quantity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
     stop_trigger: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    quantity_unit: Mapped[str] = mapped_column(String(16), nullable=False)
+    next_exit_sequence: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    active_stop_exchange_order_id: Mapped[str | None] = mapped_column(
+        ID,
+        ForeignKey("exchange_order.exchange_order_id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    pending_stop_exchange_order_id: Mapped[str | None] = mapped_column(
+        ID,
+        ForeignKey("exchange_order.exchange_order_id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    updated_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("intent_id", "generation", name="uq_protection_generation"),
         CheckConstraint(
             "generation >= 0 AND fencing_token >= 0 AND protected_quantity >= 0 "
-            "AND stop_trigger > 0",
+            "AND stop_trigger > 0 AND next_exit_sequence >= 0",
             name="nonnegative_values",
         ),
+        CheckConstraint(
+            "quantity_unit IS NULL OR quantity_unit IN ('BASE_ASSET', 'CONTRACT')",
+            name="quantity_unit",
+        ),
     )
+
+
+Index(
+    "uq_active_protection_generation",
+    ProtectionGenerationRow.intent_id,
+    unique=True,
+    postgresql_where=text("state NOT IN ('CLOSED', 'SUPERSEDED')"),
+)
 
 
 class ExitAttemptRow(Base):
@@ -279,6 +309,13 @@ class ExitAttemptRow(Base):
     authoritative_owned_quantity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
     requested_quantity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
     request_fingerprint: Mapped[str] = mapped_column(HASH, nullable=False)
+    quantity_unit: Mapped[str] = mapped_column(String(16), nullable=False)
+    reduce_only: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+        server_default=text("false"),
+    )
 
     __table_args__ = (
         UniqueConstraint(
@@ -291,6 +328,10 @@ class ExitAttemptRow(Base):
             "protection_generation >= 0 AND sequence >= 0 "
             "AND authoritative_owned_quantity >= 0 AND requested_quantity >= 0",
             name="nonnegative_values",
+        ),
+        CheckConstraint(
+            "quantity_unit IS NULL OR quantity_unit IN ('BASE_ASSET', 'CONTRACT')",
+            name="quantity_unit",
         ),
     )
 
@@ -329,8 +370,21 @@ class ExchangeOrderRow(Base):
     side: Mapped[str] = mapped_column(String(8), nullable=False)
     action: Mapped[str] = mapped_column(String(16), nullable=False)
     price: Mapped[Decimal | None] = mapped_column(AMOUNT, nullable=True)
-    quantity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
-    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    requested_venue_quantity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    quantity = synonym("requested_venue_quantity")
+    venue_quantity_unit: Mapped[str] = mapped_column(String(16), nullable=False)
+    quanto_multiplier: Mapped[Decimal | None] = mapped_column(AMOUNT, nullable=True)
+    venue_state: Mapped[str] = mapped_column(String(32), nullable=False)
+    state = synonym("venue_state")
+    cumulative_venue_fill: Mapped[Decimal] = mapped_column(
+        AMOUNT,
+        nullable=False,
+        default=Decimal(0),
+        server_default=text("0"),
+    )
+    finish_as: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    terminal_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
+    last_reconciled_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
     version: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
 
@@ -340,7 +394,21 @@ class ExchangeOrderRow(Base):
             "logical_submission_hash",
             name="uq_exchange_order_logical_hash",
         ),
-        CheckConstraint("quantity > 0 AND version >= 0", name="positive_quantity_version"),
+        CheckConstraint(
+            "requested_venue_quantity > 0 AND cumulative_venue_fill >= 0 AND version >= 0",
+            name="positive_quantity_version",
+        ),
+        CheckConstraint(
+            "venue_quantity_unit IS NULL "
+            "OR venue_quantity_unit IN ('BASE_ASSET', 'CONTRACT')",
+            name="quantity_unit",
+        ),
+        CheckConstraint(
+            "(venue_quantity_unit <> 'BASE_ASSET' OR quanto_multiplier IS NULL "
+            "OR quanto_multiplier = 1) "
+            "AND (quanto_multiplier IS NULL OR quanto_multiplier > 0)",
+            name="quantity_multiplier",
+        ),
     )
 
 
@@ -355,8 +423,17 @@ class ExchangeOrderUpdateRow(Base):
     )
     exchange_update_id: Mapped[str] = mapped_column(String(128), nullable=False)
     exchange_version: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    state: Mapped[str] = mapped_column(String(32), nullable=False)
-    cumulative_fill: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    venue_state: Mapped[str] = mapped_column(String(32), nullable=False)
+    state = synonym("venue_state")
+    cumulative_venue_fill: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    cumulative_fill = synonym("cumulative_venue_fill")
+    evidence_source: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="POST_RESPONSE",
+        server_default=text("'POST_RESPONSE'"),
+    )
+    result_hash: Mapped[str | None] = mapped_column(HASH, nullable=True)
     event_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
 
     __table_args__ = (
@@ -366,9 +443,18 @@ class ExchangeOrderUpdateRow(Base):
             "exchange_version",
             name="uq_exchange_order_update_version",
         ),
+        UniqueConstraint(
+            "exchange_order_id",
+            "result_hash",
+            name="uq_exchange_order_update_result_hash",
+        ),
         CheckConstraint(
-            "exchange_version >= 0 AND cumulative_fill >= 0",
+            "exchange_version >= 0 AND cumulative_venue_fill >= 0",
             name="nonnegative_values",
+        ),
+        CheckConstraint(
+            "evidence_source IN ('POST_RESPONSE', 'AUTHORITATIVE_READ')",
+            name="evidence_source",
         ),
     )
 
@@ -391,9 +477,36 @@ class FillRow(Base):
         nullable=False,
     )
     price: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
-    quantity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    venue_quantity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    quantity = synonym("venue_quantity")
+    quantity_unit: Mapped[str] = mapped_column(String(16), nullable=False)
+    quote_quantity: Mapped[Decimal | None] = mapped_column(AMOUNT, nullable=True)
+    close_venue_quantity: Mapped[Decimal | None] = mapped_column(AMOUNT, nullable=True)
+    liquidity_role: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    settle_currency: Mapped[str | None] = mapped_column(String(32), nullable=True)
     fee_amount: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
     fee_currency: Mapped[str] = mapped_column(String(32), nullable=False)
+    point_fee_amount: Mapped[Decimal] = mapped_column(
+        AMOUNT,
+        nullable=False,
+        default=Decimal(0),
+        server_default=text("0"),
+    )
+    point_fee_currency: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    gt_fee_amount: Mapped[Decimal] = mapped_column(
+        AMOUNT,
+        nullable=False,
+        default=Decimal(0),
+        server_default=text("0"),
+    )
+    gt_fee_currency: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    rebate_amount: Mapped[Decimal] = mapped_column(
+        AMOUNT,
+        nullable=False,
+        default=Decimal(0),
+        server_default=text("0"),
+    )
+    rebate_currency: Mapped[str | None] = mapped_column(String(32), nullable=True)
     event_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
     received_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
 
@@ -404,7 +517,20 @@ class FillRow(Base):
             "gate_trade_id",
             name="uq_fill_venue_identity",
         ),
-        CheckConstraint("price > 0 AND quantity > 0", name="positive_price_quantity"),
+        CheckConstraint(
+            "price > 0 AND venue_quantity > 0 "
+            "AND (quote_quantity IS NULL OR quote_quantity >= 0) "
+            "AND (close_venue_quantity IS NULL OR close_venue_quantity >= 0)",
+            name="positive_price_quantity",
+        ),
+        CheckConstraint(
+            "quantity_unit IS NULL OR quantity_unit IN ('BASE_ASSET', 'CONTRACT')",
+            name="quantity_unit",
+        ),
+        CheckConstraint(
+            "point_fee_amount >= 0 AND gt_fee_amount >= 0 AND rebate_amount >= 0",
+            name="nonnegative_costs",
+        ),
     )
 
 
@@ -443,6 +569,17 @@ class OutboxMessageRow(Base):
         ForeignKey("order_intent.intent_id", ondelete="RESTRICT"),
         nullable=False,
     )
+    exchange_order_id: Mapped[str | None] = mapped_column(
+        ID,
+        ForeignKey("exchange_order.exchange_order_id", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    submission_sequence: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
     idempotency_key: Mapped[str] = mapped_column(String(200), nullable=False)
     kind: Mapped[str] = mapped_column(String(32), nullable=False)
     payload_ref: Mapped[str] = mapped_column(String(180), nullable=False)
@@ -467,6 +604,7 @@ class OutboxMessageRow(Base):
     )
     next_retry_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
     fixed_request_expiry: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
+    request_started_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
     created_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
     acked_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
     external_reference: Mapped[str | None] = mapped_column(String(180), nullable=True)
@@ -479,7 +617,8 @@ class OutboxMessageRow(Base):
             name="state",
         ),
         CheckConstraint(
-            "live_epoch >= 0 AND risk_policy_epoch >= 0 AND fencing_token >= 0 AND attempt >= 0",
+            "live_epoch >= 0 AND risk_policy_epoch >= 0 AND fencing_token >= 0 "
+            "AND attempt >= 0 AND submission_sequence >= 0",
             name="nonnegative_epochs",
         ),
     )
@@ -489,6 +628,356 @@ Index(
     "ix_outbox_dispatchable",
     OutboxMessageRow.state,
     OutboxMessageRow.next_retry_at,
+)
+Index(
+    "uq_outbox_gate_exchange_order",
+    OutboxMessageRow.exchange_order_id,
+    unique=True,
+    postgresql_where=text("kind = 'GATE_ORDER'"),
+)
+Index(
+    "uq_outbox_gate_submission_sequence",
+    OutboxMessageRow.intent_id,
+    OutboxMessageRow.submission_sequence,
+    unique=True,
+    postgresql_where=text("kind = 'GATE_ORDER'"),
+)
+Index(
+    "ix_outbox_intent_submission",
+    OutboxMessageRow.intent_id,
+    OutboxMessageRow.submission_sequence,
+    OutboxMessageRow.state,
+)
+
+
+class ManualOrderPayloadRow(Base):
+    __tablename__ = "manual_order_payload"
+
+    payload_ref: Mapped[str] = mapped_column(String(180), primary_key=True)
+    intent_id: Mapped[str] = mapped_column(
+        ID,
+        ForeignKey("order_intent.intent_id", ondelete="RESTRICT"),
+        nullable=False,
+        unique=True,
+    )
+    payload_hash: Mapped[str] = mapped_column(HASH, nullable=False, unique=True)
+    canonical_payload: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+
+class RiskReservationRow(Base):
+    __tablename__ = "risk_reservation"
+
+    reservation_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    intent_id: Mapped[str] = mapped_column(
+        ID,
+        ForeignKey("order_intent.intent_id", ondelete="RESTRICT"),
+        nullable=False,
+        unique=True,
+    )
+    preview_id: Mapped[str] = mapped_column(ID, nullable=False, unique=True)
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    hashed_account: Mapped[str] = mapped_column(HASH, nullable=False)
+    market_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    owner_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    planned_loss: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    gap_stressed_loss: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    spot_budget: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    futures_margin: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    futures_notional: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    leverage: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    released_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "environment IN ('TESTNET', 'LIVE')",
+            name="environment",
+        ),
+        CheckConstraint(
+            "market_type IN ('SPOT', 'PERPETUAL')",
+            name="market_type",
+        ),
+        CheckConstraint(
+            "state IN ('ACTIVE', 'SUBMITTED', 'RELEASED')",
+            name="state",
+        ),
+        CheckConstraint(
+            "planned_loss >= 0 AND gap_stressed_loss >= 0 AND spot_budget >= 0 "
+            "AND futures_margin >= 0 AND futures_notional >= 0 AND leverage > 0",
+            name="nonnegative_exposure",
+        ),
+    )
+
+
+Index(
+    "uq_active_risk_reservation_owner",
+    RiskReservationRow.environment,
+    RiskReservationRow.hashed_account,
+    RiskReservationRow.market_type,
+    RiskReservationRow.owner_key,
+    unique=True,
+    postgresql_where=text("state IN ('ACTIVE', 'SUBMITTED')"),
+)
+Index(
+    "ix_active_risk_reservation_account",
+    RiskReservationRow.environment,
+    RiskReservationRow.hashed_account,
+    RiskReservationRow.state,
+)
+
+
+class TelegramUpdateReceiptRow(Base):
+    __tablename__ = "telegram_update_receipt"
+
+    receipt_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    update_id: Mapped[int] = mapped_column(BigInteger, nullable=False, unique=True)
+    update_kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    callback_query_id: Mapped[str | None] = mapped_column(HASH, nullable=True, unique=True)
+    telegram_receipt_ref: Mapped[str] = mapped_column(HASH, nullable=False, unique=True)
+    principal_ref: Mapped[str] = mapped_column(HASH, nullable=False)
+    chat_ref: Mapped[str] = mapped_column(HASH, nullable=False)
+    processing_state: Mapped[str] = mapped_column(String(32), nullable=False)
+    received_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    committed_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
+
+    __table_args__ = (
+        CheckConstraint("update_id >= 0", name="nonnegative_update_id"),
+        CheckConstraint(
+            "callback_query_id IS NULL "
+            "OR callback_query_id ~ '^sha256:[0-9a-f]{64}$'",
+            name="callback_query_ref",
+        ),
+        CheckConstraint(
+            "processing_state IN "
+            "('RECEIVED', 'REJECTED', 'PREVIEW_ISSUED', 'INTENT_PERSISTED')",
+            name="processing_state",
+        ),
+        CheckConstraint(
+            "(processing_state = 'RECEIVED' AND committed_at IS NULL) "
+            "OR (processing_state <> 'RECEIVED' AND committed_at IS NOT NULL)",
+            name="committed_state",
+        ),
+    )
+
+
+class ManualPreviewRow(Base):
+    __tablename__ = "manual_preview"
+
+    preview_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    telegram_receipt_ref: Mapped[str] = mapped_column(
+        HASH,
+        ForeignKey(
+            "telegram_update_receipt.telegram_receipt_ref",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+        unique=True,
+    )
+    preview_hash: Mapped[str] = mapped_column(HASH, nullable=False, unique=True)
+    parser_result_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    canonical_preview: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    execution_attestation_id: Mapped[str] = mapped_column(HASH, nullable=False)
+    live_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    risk_policy_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    hashed_account: Mapped[str] = mapped_column(HASH, nullable=False)
+    principal_ref: Mapped[str] = mapped_column(HASH, nullable=False)
+    chat_ref: Mapped[str] = mapped_column(HASH, nullable=False)
+    expires_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "live_epoch >= 0 AND risk_policy_epoch >= 0",
+            name="nonnegative_epochs",
+        ),
+        CheckConstraint("expires_at > created_at", name="positive_ttl"),
+    )
+
+
+class ManualConfirmationRow(Base):
+    __tablename__ = "manual_confirmation"
+
+    confirmation_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    preview_id: Mapped[str] = mapped_column(
+        ID,
+        ForeignKey("manual_preview.preview_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    nonce_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    telegram_receipt_ref: Mapped[str] = mapped_column(
+        HASH,
+        ForeignKey(
+            "telegram_update_receipt.telegram_receipt_ref",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+        unique=True,
+    )
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    intent_id: Mapped[str | None] = mapped_column(
+        ID,
+        ForeignKey("order_intent.intent_id", ondelete="RESTRICT"),
+        nullable=True,
+        unique=True,
+    )
+    expires_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    consumed_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    version: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+
+    __table_args__ = (
+        UniqueConstraint(
+            "preview_id",
+            "nonce_hash",
+            name="uq_manual_confirmation_preview_nonce",
+        ),
+        CheckConstraint(
+            "state IN ('PENDING', 'CONSUMED', 'EXPIRED', 'INVALIDATED')",
+            name="state",
+        ),
+        CheckConstraint(
+            "expires_at > created_at AND version >= 0",
+            name="positive_ttl_version",
+        ),
+        CheckConstraint(
+            "(state = 'CONSUMED' AND consumed_at IS NOT NULL AND intent_id IS NOT NULL) "
+            "OR (state <> 'CONSUMED' AND consumed_at IS NULL AND intent_id IS NULL)",
+            name="consumption_state",
+        ),
+    )
+
+
+class ExecutionControlRow(Base):
+    __tablename__ = "execution_control"
+
+    execution_control_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    hashed_account: Mapped[str] = mapped_column(HASH, nullable=False)
+    execution_attestation_id: Mapped[str] = mapped_column(HASH, nullable=False)
+    live_state: Mapped[str] = mapped_column(String(16), nullable=False)
+    live_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    risk_policy_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    state: Mapped[str] = mapped_column(String(32), nullable=False)
+    incident_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    version: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "environment",
+            "hashed_account",
+            name="uq_execution_control_account",
+        ),
+        CheckConstraint(
+            "environment IN ('TESTNET', 'LIVE')",
+            name="environment",
+        ),
+        CheckConstraint(
+            "state IN ('RUNNING', 'PAUSE_NEW_EXPOSURE', 'LATCHED_CRITICAL')",
+            name="state",
+        ),
+        CheckConstraint(
+            "live_epoch >= 0 AND risk_policy_epoch >= 0 "
+            "AND incident_epoch >= 0 AND version >= 0",
+            name="nonnegative_epochs",
+        ),
+    )
+
+
+class ExecutionIncidentRow(Base):
+    __tablename__ = "execution_incident"
+
+    incident_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    execution_control_id: Mapped[str] = mapped_column(
+        ID,
+        ForeignKey("execution_control.execution_control_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+    correlation_ref: Mapped[str] = mapped_column(HASH, nullable=False)
+    reason: Mapped[str] = mapped_column(String(64), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    opened_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    resolved_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "execution_control_id",
+            "correlation_ref",
+            "reason",
+            name="uq_execution_incident_identity",
+        ),
+        CheckConstraint("state IN ('OPEN', 'RESOLVED')", name="state"),
+        CheckConstraint(
+            "(state = 'OPEN' AND resolved_at IS NULL) "
+            "OR (state = 'RESOLVED' AND resolved_at IS NOT NULL "
+            "AND resolved_at >= opened_at)",
+            name="resolution_state",
+        ),
+    )
+
+
+class OrderReconciliationRow(Base):
+    __tablename__ = "order_reconciliation"
+
+    exchange_order_id: Mapped[str] = mapped_column(
+        ID,
+        ForeignKey("exchange_order.exchange_order_id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    next_poll_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
+    lease_owner: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    lease_until: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
+    fencing_token: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    fill_stable_after: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
+    last_snapshot_hash: Mapped[str | None] = mapped_column(HASH, nullable=True)
+    same_snapshot_count: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    last_error_label: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_polled_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
+    completed_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "fencing_token >= 0 AND same_snapshot_count >= 0",
+            name="nonnegative_fence_count",
+        ),
+        CheckConstraint(
+            "(lease_owner IS NULL AND lease_until IS NULL) "
+            "OR (lease_owner IS NOT NULL AND lease_until IS NOT NULL)",
+            name="lease_pair",
+        ),
+        CheckConstraint(
+            "(completed_at IS NULL) OR "
+            "(next_poll_at IS NULL AND lease_owner IS NULL AND lease_until IS NULL)",
+            name="completion_state",
+        ),
+    )
+
+
+Index(
+    "ix_order_reconciliation_due",
+    OrderReconciliationRow.next_poll_at,
+    unique=False,
+    postgresql_where=text("completed_at IS NULL"),
 )
 
 
@@ -565,13 +1054,20 @@ CORE_TABLE_NAMES = frozenset(
         "audit_anchor",
         "audit_event",
         "dataset_snapshot",
+        "execution_control",
+        "execution_incident",
         "exchange_order",
         "exchange_order_update",
         "exit_attempt",
         "fill",
+        "manual_confirmation",
         "order_intent",
         "order_leg",
+        "order_reconciliation",
         "outbox_message",
+        "manual_order_payload",
+        "manual_preview",
+        "risk_reservation",
         "owned_quantity_ledger",
         "promotion_decision",
         "protection_generation",
@@ -579,6 +1075,7 @@ CORE_TABLE_NAMES = frozenset(
         "risk_policy_version",
         "scorecard",
         "strategy_version",
+        "telegram_update_receipt",
         "tombstone",
     }
 )
