@@ -260,7 +260,10 @@ class Dispatcher:
         try:
             message = await self._repository.get(claim.outbox_id)
             if (
-                message.kind is not OutboxKind.GATE_ORDER
+                message.kind not in {
+                    OutboxKind.GATE_ORDER,
+                    OutboxKind.GATE_CANCEL,
+                }
                 or message.claim_owner != claim.claim_owner
                 or message.fencing_token != claim.fencing_token
             ):

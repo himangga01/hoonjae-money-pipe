@@ -5,10 +5,10 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Protocol
-from uuid import NAMESPACE_URL, uuid5
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from money_pipe.config import Environment, is_canonical_sha256_reference
 from money_pipe.domain.enums import (
@@ -32,10 +32,14 @@ from money_pipe.exchange.gate.models import (
     FuturesOrderReconciliationState,
     FuturesOrderSubmission,
     GateContractError,
+    ReduceOnlyOrder,
     SpotFill,
     SpotOrder,
     SpotOrderReconciliationState,
     SpotOrderSubmission,
+    TriggerReconciliationState,
+    TriggerRequest,
+    TriggerSubmission,
 )
 from money_pipe.exchange.gate.signing import GateSigningError
 from money_pipe.execution.authority import (
@@ -44,6 +48,7 @@ from money_pipe.execution.authority import (
 )
 from money_pipe.execution.dispatcher import SendResult
 from money_pipe.execution.gate_result import (
+    GateAuthoritativeOrderSnapshot,
     GateCost,
     GateCostKind,
     GateOrderDisposition,
@@ -72,6 +77,79 @@ class ManualGateSenderError(SafeDomainError):
 
 class ManualPayloadStore(Protocol):
     async def get(self, payload_ref: str) -> ManualPreSendEnvelope | None: ...
+
+    async def get_mutation(
+        self,
+        exchange_order_id: str,
+    ) -> PersistedGateMutation | None: ...
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedGateMutation:
+    """Exact protection mutation reconstructed from durable order identity rows."""
+
+    payload_ref: str
+    exchange_order_id: str
+    intent_id: str
+    market: MarketType
+    symbol: str
+    direction: PositionDirection
+    identity: LogicalSubmissionIdentity
+    quantity_unit: VenueQuantityUnit
+    quanto_multiplier: Decimal
+    gate_order_id: str | None
+
+    def __post_init__(self) -> None:
+        try:
+            parsed_exchange_order_id = UUID(self.exchange_order_id)
+            canonical_exchange_order_id = str(parsed_exchange_order_id)
+            canonical_intent_id = str(UUID(self.intent_id))
+        except (AttributeError, TypeError, ValueError):
+            raise ManualGateSenderError("canonical_persisted_mutation_id_required") from None
+        submission = getattr(self.identity, "submission", None)
+        expected_side = (
+            OrderSide.SELL
+            if self.direction is PositionDirection.LONG
+            else OrderSide.BUY
+        )
+        if (
+            canonical_exchange_order_id != self.exchange_order_id
+            or parsed_exchange_order_id.version != 5
+            or canonical_intent_id != self.intent_id
+            or not isinstance(self.payload_ref, str)
+            or not self.payload_ref.startswith("payload:")
+            or not isinstance(self.market, MarketType)
+            or not isinstance(self.symbol, str)
+            or not self.symbol
+            or not isinstance(self.direction, PositionDirection)
+            or not isinstance(self.identity, LogicalSubmissionIdentity)
+            or submission.intent_id != self.intent_id
+            or submission.environment is not Environment.TESTNET
+            or submission.leg_type not in {OrderLegType.STOP, OrderLegType.TARGET}
+            or submission.action is not SubmissionAction.CLOSE
+            or submission.side is not expected_side
+            or submission.quantized_price is None
+            or not isinstance(self.quantity_unit, VenueQuantityUnit)
+            or not isinstance(self.quanto_multiplier, Decimal)
+            or not self.quanto_multiplier.is_finite()
+            or self.quanto_multiplier <= 0
+        ):
+            raise ManualGateSenderError("persisted_gate_mutation_mismatch")
+        if self.market is MarketType.SPOT:
+            if (
+                self.direction is not PositionDirection.LONG
+                or self.quantity_unit is not VenueQuantityUnit.BASE_ASSET
+                or self.quanto_multiplier != Decimal(1)
+            ):
+                raise ManualGateSenderError("persisted_gate_mutation_mismatch")
+        elif self.quantity_unit is not VenueQuantityUnit.CONTRACT:
+            raise ManualGateSenderError("persisted_gate_mutation_mismatch")
+        if self.gate_order_id is not None and (
+            not isinstance(self.gate_order_id, str)
+            or not self.gate_order_id.isascii()
+            or not self.gate_order_id.isdigit()
+        ):
+            raise ManualGateSenderError("canonical_persisted_gate_order_id_required")
 
 
 class ManualGateOrderReader:
@@ -111,13 +189,34 @@ class ManualGateOrderReader:
             )
         plan = build_manual_gate_plan(envelope)
         if context.submission_sequence >= len(plan.legs):
-            return GateOrderReadResult(
-                outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
-                error_label="RECONCILIATION_CONTEXT_MISMATCH",
-            )
-        leg = plan.legs[context.submission_sequence]
+            loader = getattr(self._payload_store, "get_mutation", None)
+            if loader is None:
+                return GateOrderReadResult(
+                    outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+                    error_label="PERSISTED_MUTATION_UNAVAILABLE",
+                )
+            try:
+                mutation = await loader(context.exchange_order_id)
+            except Exception:
+                mutation = None
+            if (
+                not isinstance(mutation, PersistedGateMutation)
+                or mutation.payload_ref != context.payload_ref
+                or mutation.exchange_order_id != context.exchange_order_id
+                or mutation.intent_id != envelope.intent_id
+            ):
+                return GateOrderReadResult(
+                    outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+                    error_label="RECONCILIATION_CONTEXT_MISMATCH",
+                )
+            leg = _persisted_gate_leg(mutation)
+        else:
+            leg = plan.legs[context.submission_sequence]
+        expected_exchange_order_id = (
+            leg.exchange_order_id or manual_exchange_order_id(leg.identity)
+        )
         if (
-            manual_exchange_order_id(leg.identity) != context.exchange_order_id
+            expected_exchange_order_id != context.exchange_order_id
             or leg.identity.client_text != context.client_text
         ):
             return GateOrderReadResult(
@@ -128,6 +227,24 @@ class ManualGateOrderReader:
         request_expiry_ms = (
             int(expiry.timestamp()) * 1_000 + expiry.microsecond // 1_000
         )
+        if leg.trigger_request is not None:
+            if context.gate_order_id is None:
+                return GateOrderReadResult(
+                    outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+                    error_label="TRIGGER_PARENT_ID_UNAVAILABLE",
+                )
+            try:
+                result = await self._client.resolve_trigger(context.gate_order_id)
+                return _trigger_read_result(
+                    result,
+                    leg,
+                    observed_at=datetime.now(UTC),
+                )
+            except Exception:
+                return GateOrderReadResult(
+                    outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+                    error_label="TRIGGER_READ_UNAVAILABLE",
+                )
         if leg.spot_order is not None:
             return await self._client.reconcile_spot_order(
                 leg.spot_order,
@@ -177,13 +294,25 @@ class ManualGateLeg:
     futures_order: FuturesOrder | None
     quantity_unit: VenueQuantityUnit = VenueQuantityUnit.BASE_ASSET
     quanto_multiplier: Decimal = Decimal(1)
+    exchange_order_id: str | None = None
+    trigger_request: TriggerRequest | None = None
 
     def __post_init__(self) -> None:
         if isinstance(self.index, bool) or not isinstance(self.index, int) or self.index < 0:
             raise ManualGateSenderError("nonnegative_gate_leg_index_required")
         if not isinstance(self.identity, LogicalSubmissionIdentity):
             raise ManualGateSenderError("logical_submission_identity_required")
-        if (self.spot_order is None) == (self.futures_order is None):
+        if (
+            sum(
+                item is not None
+                for item in (
+                    self.spot_order,
+                    self.futures_order,
+                    self.trigger_request,
+                )
+            )
+            != 1
+        ):
             raise ManualGateSenderError("single_gate_order_dto_required")
         if not isinstance(self.quantity_unit, VenueQuantityUnit):
             raise ManualGateSenderError("venue_quantity_unit_required")
@@ -202,6 +331,19 @@ class ManualGateLeg:
             raise ManualGateSenderError("spot_quantity_binding_mismatch")
         if self.futures_order is not None and self.quantity_unit is not VenueQuantityUnit.CONTRACT:
             raise ManualGateSenderError("futures_quantity_binding_mismatch")
+        if (
+            self.trigger_request is not None
+            and self.quantity_unit is not VenueQuantityUnit.CONTRACT
+        ):
+            raise ManualGateSenderError("futures_quantity_binding_mismatch")
+        if self.exchange_order_id is not None:
+            try:
+                if str(UUID(self.exchange_order_id)) != self.exchange_order_id:
+                    raise ValueError
+            except (AttributeError, TypeError, ValueError):
+                raise ManualGateSenderError(
+                    "canonical_exchange_order_id_required"
+                ) from None
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,6 +488,80 @@ def build_manual_gate_plan(envelope: ManualPreSendEnvelope) -> VerifiedManualGat
     )
 
 
+def _persisted_gate_leg(mutation: PersistedGateMutation) -> ManualGateLeg:
+    submission = mutation.identity.submission
+    if submission.leg_type is OrderLegType.STOP:
+        if mutation.market is MarketType.SPOT:
+            raise ManualGateSenderError("spot_stop_price_trigger_unsupported")
+        signed_quantity = (
+            submission.quantized_quantity
+            if submission.side is OrderSide.BUY
+            else -submission.quantized_quantity
+        )
+        return ManualGateLeg(
+            submission.leg_index,
+            mutation.identity,
+            None,
+            None,
+            mutation.quantity_unit,
+            mutation.quanto_multiplier,
+            mutation.exchange_order_id,
+            TriggerRequest.stop(
+                contract=mutation.symbol,
+                signed_size=canonical_decimal_text(signed_quantity),
+                trigger_price=canonical_decimal_text(submission.quantized_price),
+                position=mutation.direction.value,
+                expiration_seconds=86_400,
+            ),
+        )
+    if submission.leg_type is not OrderLegType.TARGET:
+        raise ManualGateSenderError("persisted_gate_mutation_mismatch")
+    price = submission.quantized_price
+    if price is None:
+        raise ManualGateSenderError("persisted_gate_mutation_mismatch")
+    if mutation.market is MarketType.SPOT:
+        gross_quote = submission.quantized_quantity * price
+        return ManualGateLeg(
+            submission.leg_index,
+            mutation.identity,
+            SpotOrder(
+                symbol=mutation.symbol,
+                side=submission.side.value,
+                amount=submission.quantized_quantity,
+                price=price,
+                gross_quote=gross_quote,
+                fee_quote=Decimal(0),
+                all_in_quote=gross_quote,
+            ),
+            None,
+            mutation.quantity_unit,
+            mutation.quanto_multiplier,
+            mutation.exchange_order_id,
+        )
+    signed_quantity = (
+        submission.quantized_quantity
+        if submission.side is OrderSide.BUY
+        else -submission.quantized_quantity
+    )
+    return ManualGateLeg(
+        submission.leg_index,
+        mutation.identity,
+        None,
+        FuturesOrder(
+            contract=mutation.symbol,
+            size=signed_quantity,
+            price=price,
+            text=mutation.identity.client_text,
+            tif="gtc",
+            reduce_only=True,
+            close=False,
+        ),
+        mutation.quantity_unit,
+        mutation.quanto_multiplier,
+        mutation.exchange_order_id,
+    )
+
+
 class ManualGateSender:
     """Load, rebind, submit, and read-only reconcile a durable manual plan."""
 
@@ -364,6 +580,8 @@ class ManualGateSender:
     ) -> SendResult:
         """Perform exactly one persisted logical-leg write under its UNKNOWN fence."""
         require_order_authority(capability)
+        if isinstance(message, OutboxMessage) and message.kind is OutboxKind.GATE_CANCEL:
+            return await self._send_cancel(message, capability=capability)
         leg = await self._load_leg(message, payload_fingerprint=payload_fingerprint)
         _request_started_at(message)
         expiry_ms = _request_expiry_ms(message)
@@ -387,14 +605,91 @@ class ManualGateSender:
         ):
             raise TimeoutError("manual_gate_outcome_unknown") from None
 
+    async def _send_cancel(
+        self,
+        message: OutboxMessage,
+        *,
+        capability: OrderAuthorityCapability,
+    ) -> SendResult:
+        _request_started_at(message)
+        expiry_ms = _request_expiry_ms(message)
+        if getattr(self._payload_store, "get_mutation", None) is None:
+            raise ManualGateSenderError("manual_gate_outbox_required")
+        mutation = await self._load_persisted_mutation(message)
+        if (
+            mutation.market is not MarketType.PERPETUAL
+            or mutation.identity.submission.leg_type is not OrderLegType.STOP
+            or mutation.gate_order_id is None
+        ):
+            raise ManualGateSenderError("futures_trigger_cancel_binding_required")
+        try:
+            result = await self._client.cancel_futures_trigger(
+                mutation.gate_order_id,
+                capability=capability,
+                request_expiry_ms=expiry_ms,
+            )
+        except (
+            GateApiError,
+            GateContractError,
+            GateDefinitiveRejectionError,
+            GateSigningError,
+            OSError,
+            TimeoutError,
+        ):
+            raise TimeoutError("manual_gate_cancel_outcome_unknown") from None
+        if (
+            not isinstance(result, TriggerSubmission)
+            or result.parent_id != mutation.gate_order_id
+            or result.state is not TriggerReconciliationState.FAILED
+            or result.parent_finish_as != "cancelled"
+        ):
+            raise TimeoutError("manual_gate_cancel_outcome_unknown")
+        return SendResult(
+            external_reference=_cancel_result_hash(message, mutation),
+        )
+
     async def reconcile(self, message: OutboxMessage) -> tuple[SendResult, ...]:
         """Resolve a restart only by reads; never issue a replacement POST."""
+        if isinstance(message, OutboxMessage) and message.kind is OutboxKind.GATE_CANCEL:
+            mutation = await self._load_persisted_mutation(message)
+            if (
+                mutation.market is not MarketType.PERPETUAL
+                or mutation.identity.submission.leg_type is not OrderLegType.STOP
+                or mutation.gate_order_id is None
+            ):
+                return ()
+            try:
+                result = await self._client.resolve_trigger(mutation.gate_order_id)
+            except Exception:
+                return ()
+            if (
+                not isinstance(result, TriggerSubmission)
+                or result.parent_id != mutation.gate_order_id
+                or result.state is not TriggerReconciliationState.FAILED
+                or result.parent_finish_as != "cancelled"
+            ):
+                return ()
+            return (
+                SendResult(
+                    external_reference=_cancel_result_hash(message, mutation),
+                ),
+            )
         leg = await self._load_leg(message, payload_fingerprint=None)
         sent_at = _request_started_at(message)
         expiry_ms = _request_expiry_ms(message)
         try:
-            result: SpotOrderSubmission | FuturesOrderSubmission
-            if leg.spot_order is not None:
+            result: (
+                SpotOrderSubmission
+                | FuturesOrderSubmission
+                | TriggerSubmission
+            )
+            if leg.trigger_request is not None:
+                result = await self._client.reconcile_trigger(
+                    leg.trigger_request,
+                    sent_at=sent_at,
+                    request_expiry_ms=expiry_ms,
+                )
+            elif leg.spot_order is not None:
                 result = await self._client.reconcile_spot_order(
                     leg.spot_order,
                     identity=leg.identity,
@@ -440,7 +735,7 @@ class ManualGateSender:
             raise ManualGateSenderError("manual_gate_payload_mismatch")
         sequence = message.submission_sequence
         if sequence >= len(plan.legs):
-            raise ManualGateSenderError("manual_gate_submission_sequence_mismatch")
+            return await self._load_protection_leg(message)
         leg = plan.legs[sequence]
         if (
             leg.index != sequence
@@ -450,13 +745,46 @@ class ManualGateSender:
             raise ManualGateSenderError("manual_gate_exchange_order_mismatch")
         return leg
 
+    async def _load_protection_leg(self, message: OutboxMessage) -> ManualGateLeg:
+        mutation = await self._load_persisted_mutation(message)
+        return _persisted_gate_leg(mutation)
+
+    async def _load_persisted_mutation(
+        self,
+        message: OutboxMessage,
+    ) -> PersistedGateMutation:
+        if message.exchange_order_id is None:
+            raise ManualGateSenderError("manual_gate_exchange_order_mismatch")
+        loader = getattr(self._payload_store, "get_mutation", None)
+        if loader is None:
+            raise ManualGateSenderError("persisted_gate_mutation_unavailable")
+        try:
+            mutation = await loader(message.exchange_order_id)
+        except Exception:
+            raise ManualGateSenderError("persisted_gate_mutation_unavailable") from None
+        if not isinstance(mutation, PersistedGateMutation):
+            raise ManualGateSenderError("persisted_gate_mutation_not_found")
+        if (
+            mutation.payload_ref != message.payload_ref
+            or mutation.intent_id != message.intent_id
+            or mutation.exchange_order_id != message.exchange_order_id
+        ):
+            raise ManualGateSenderError("persisted_gate_mutation_mismatch")
+        return mutation
+
     async def _create_leg(
         self,
         leg: ManualGateLeg,
         *,
         capability: OrderAuthorityCapability,
         request_expiry_ms: int,
-    ) -> SpotOrderSubmission | FuturesOrderSubmission:
+    ) -> SpotOrderSubmission | FuturesOrderSubmission | TriggerSubmission:
+        if leg.trigger_request is not None:
+            return await self._client.create_trigger(
+                leg.trigger_request,
+                capability=capability,
+                request_expiry_ms=request_expiry_ms,
+            )
         if leg.spot_order is not None:
             return await self._client.create_spot_order(
                 leg.spot_order,
@@ -466,6 +794,24 @@ class ManualGateSender:
             )
         if leg.futures_order is None:
             raise ManualGateSenderError("single_gate_order_dto_required")
+        if leg.identity.submission.action is SubmissionAction.CLOSE:
+            order = leg.futures_order
+            return await self._client.create_reduce_only_order(
+                ReduceOnlyOrder(
+                    contract=order.contract,
+                    size=order.size,
+                    price=order.price,
+                    text=order.text,
+                    side=leg.identity.submission.side,
+                    economic_quantity=leg.identity.submission.quantized_quantity,
+                    reduce_only=True,
+                    close=False,
+                    tif=order.tif,
+                ),
+                identity=leg.identity,
+                capability=capability,
+                request_expiry_ms=request_expiry_ms,
+            )
         return await self._client.create_futures_order(
             leg.futures_order,
             identity=leg.identity,
@@ -523,12 +869,16 @@ def _rejection_result(
 def _gate_order_result(
     message: OutboxMessage,
     leg: ManualGateLeg,
-    submission: SpotOrderSubmission | FuturesOrderSubmission,
+    submission: SpotOrderSubmission | FuturesOrderSubmission | TriggerSubmission,
 ) -> GateOrderResult:
-    if submission.outcome is GateSubmissionOutcome.READ_UNAVAILABLE:
+    if (
+        not isinstance(submission, TriggerSubmission)
+        and submission.outcome is GateSubmissionOutcome.READ_UNAVAILABLE
+    ):
         raise TimeoutError("manual_gate_read_unavailable")
     if (
-        submission.outcome is GateSubmissionOutcome.SUBMISSION_UNKNOWN
+        not isinstance(submission, TriggerSubmission)
+        and submission.outcome is GateSubmissionOutcome.SUBMISSION_UNKNOWN
         and submission.state
         in {
             SpotOrderReconciliationState.AMBIGUOUS,
@@ -538,7 +888,14 @@ def _gate_order_result(
         raise TimeoutError("manual_gate_outcome_unknown")
     exchange_order_id = _bound_exchange_order_id(message, leg)
     requested_quantity = leg.identity.submission.quantized_quantity
-    if isinstance(submission, SpotOrderSubmission):
+    if isinstance(submission, TriggerSubmission):
+        venue_state, gate_id, left, fills, finish_as = _trigger_result_fields(
+            submission,
+            leg,
+            requested_quantity,
+        )
+        costs = _futures_trigger_costs(submission)
+    elif isinstance(submission, SpotOrderSubmission):
         venue_state, gate_id, left, fills, finish_as = _spot_result_fields(
             submission,
             leg,
@@ -577,6 +934,133 @@ def _gate_order_result(
         finish_as=finish_as,
         disposition=disposition,
     )
+
+
+def _trigger_result_fields(
+    result: TriggerSubmission,
+    leg: ManualGateLeg,
+    requested: Decimal,
+) -> tuple[
+    VenueOrderState | GateVenueState,
+    str,
+    Decimal,
+    tuple[NormalizedGateFill, ...],
+    str | None,
+]:
+    if leg.trigger_request is None:
+        raise GateOrderResultError("futures_trigger_request_required")
+    gate_id = _required_gate_id(result.parent_id)
+    if result.state is TriggerReconciliationState.SUBMITTED:
+        _require_empty_submission_evidence(
+            result.child_trade_id,
+            result.fill_ids,
+            result.parent_finish_as,
+            result.child_finish_as,
+            result.fills,
+            result.order_size,
+            result.order_left,
+            result.position_size,
+        )
+        return GateVenueState.SUBMITTED, gate_id, requested, (), None
+    if result.state is TriggerReconciliationState.PARENT_OPEN:
+        return VenueOrderState.WORKING, gate_id, requested, (), None
+    if result.state is TriggerReconciliationState.AMBIGUOUS:
+        raise TimeoutError("manual_gate_outcome_unknown")
+    if result.fills and result.child_trade_id is None:
+        raise GateOrderResultError("authoritative_trigger_child_id_required")
+    fill_order_id = result.child_trade_id or gate_id
+    fills = tuple(
+        _normalize_futures_fill(fill, fill_order_id, leg)
+        for fill in result.fills
+    )
+    cumulative = sum((fill.quantity for fill in fills), start=Decimal(0))
+    if result.fill_ids != tuple(fill.gate_trade_id for fill in fills):
+        raise GateOrderResultError("authoritative_futures_fill_ids_required")
+    left = requested - cumulative
+    if left < 0:
+        raise GateOrderResultError("authoritative_futures_order_left_required")
+    if result.state is TriggerReconciliationState.CHILD_OPEN:
+        state = (
+            VenueOrderState.WORKING
+            if cumulative.is_zero()
+            else VenueOrderState.PARTIALLY_FILLED
+        )
+        return state, gate_id, left, fills, None
+    if result.state is TriggerReconciliationState.RECONCILED:
+        if left != 0:
+            raise GateOrderResultError("authoritative_futures_order_left_required")
+        return (
+            VenueOrderState.FILLED,
+            gate_id,
+            Decimal(0),
+            fills,
+            result.child_finish_as,
+        )
+    finish_as = result.child_finish_as or result.parent_finish_as
+    state = (
+        VenueOrderState.CANCELLED
+        if finish_as in {"cancelled", "expired", "reduce_only", "position_closed"}
+        else VenueOrderState.FAILED
+    )
+    return state, gate_id, left, fills, finish_as
+
+
+def _trigger_read_result(
+    result: TriggerSubmission,
+    leg: ManualGateLeg,
+    *,
+    observed_at: datetime,
+) -> GateOrderReadResult:
+    requested = leg.identity.submission.quantized_quantity
+    state, gate_id, left, fills, finish_as = _trigger_result_fields(
+        result,
+        leg,
+        requested,
+    )
+    venue_state = (
+        VenueOrderState.WORKING
+        if state is GateVenueState.SUBMITTED
+        else state
+    )
+    if not isinstance(venue_state, VenueOrderState):
+        raise GateOrderResultError("authoritative_trigger_state_required")
+    cumulative = requested - left
+    outcome = {
+        VenueOrderState.WORKING: GateSubmissionOutcome.RECONCILED_OPEN,
+        VenueOrderState.PARTIALLY_FILLED: GateSubmissionOutcome.RECONCILED_PARTIAL,
+    }.get(venue_state, GateSubmissionOutcome.RECONCILED_TERMINAL)
+    return GateOrderReadResult(
+        outcome=outcome,
+        snapshot=GateAuthoritativeOrderSnapshot.build(
+            gate_order_id=gate_id,
+            client_text=leg.identity.client_text,
+            venue_state=venue_state,
+            requested_venue_quantity=requested,
+            cumulative_venue_fill=cumulative,
+            left_venue_quantity=left,
+            fills=fills,
+            finish_as=finish_as,
+            observed_at=ensure_utc(observed_at),
+        ),
+    )
+
+
+def _futures_trigger_costs(result: TriggerSubmission) -> tuple[GateCost, ...]:
+    costs: list[GateCost] = []
+    for fill in result.fills:
+        _append_signed_cost(
+            costs,
+            source_ref=f"fill:{fill.fill_id}:fee",
+            amount=fill.fee,
+            currency=fill.settle_currency,
+        )
+        _append_fee_cost(
+            costs,
+            source_ref=f"fill:{fill.fill_id}:point_fee",
+            amount=fill.point_fee,
+            currency="POINT",
+        )
+    return tuple(costs)
 
 
 def _spot_result_fields(
@@ -690,11 +1174,20 @@ def _normalize_futures_fill(
     leg: ManualGateLeg,
 ) -> NormalizedGateFill:
     expected_signed = Decimal(1) if leg.identity.submission.side is OrderSide.BUY else Decimal(-1)
+    expected_contract = (
+        leg.futures_order.contract
+        if leg.futures_order is not None
+        else (
+            None
+            if leg.trigger_request is None
+            else leg.trigger_request.contract
+        )
+    )
     if (
         not isinstance(fill, FuturesFill)
         or fill.order_id != gate_order_id
-        or leg.futures_order is None
-        or fill.contract != leg.futures_order.contract
+        or expected_contract is None
+        or fill.contract != expected_contract
         or fill.size.copy_sign(expected_signed) != fill.size
     ):
         raise GateOrderResultError("futures_fill_identity_mismatch")
@@ -874,7 +1367,7 @@ def _required_gate_id(value: str | None) -> str:
 
 
 def _bound_exchange_order_id(message: OutboxMessage, leg: ManualGateLeg) -> str:
-    expected = manual_exchange_order_id(leg.identity)
+    expected = leg.exchange_order_id or manual_exchange_order_id(leg.identity)
     if message.exchange_order_id != expected:
         raise ManualGateSenderError("manual_gate_exchange_order_mismatch")
     return expected
@@ -949,6 +1442,22 @@ def _split_decimal(total: Decimal, count: int) -> tuple[Decimal, ...]:
     values = [share for _ in range(count - 1)]
     values.append(total - sum(values, Decimal(0)))
     return tuple(values)
+
+
+def _cancel_result_hash(
+    message: OutboxMessage,
+    mutation: PersistedGateMutation,
+) -> str:
+    return _sha(
+        (
+            "GATE_CANCEL_RESULT_V1|"
+            + message.idempotency_key
+            + "|"
+            + mutation.exchange_order_id
+            + "|"
+            + (mutation.gate_order_id or "")
+        ).encode("ascii")
+    )
 
 
 def _sha(value: bytes) -> str:

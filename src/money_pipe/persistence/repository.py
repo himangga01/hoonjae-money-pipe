@@ -1,6 +1,7 @@
 """Atomic intent/outbox unit of work and fenced PostgreSQL outbox repository."""
 
 import hashlib
+import json
 import re
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -19,8 +20,10 @@ from money_pipe.audit.models import AuditEventDraft
 from money_pipe.config import Environment
 from money_pipe.domain.values import canonical_decimal_text, decimal_from, ensure_utc
 from money_pipe.domain.enums import (
+    MarketType,
     OrderLegType,
     OrderSide,
+    PositionDirection,
     SubmissionAction,
     VenueQuantityUnit,
 )
@@ -50,6 +53,7 @@ from money_pipe.execution.execution_control import (
 )
 from money_pipe.execution.gate_sender import (
     ManualGateLeg,
+    PersistedGateMutation,
     VerifiedManualGatePlan,
     build_manual_gate_plan,
 )
@@ -285,6 +289,28 @@ class SqlAlchemyPreSendPayloadStore:  # pragma: no cover - PostgreSQL integratio
         if row.payload_ref != payload_ref:
             raise PersistenceContractError("persisted_payload_corrupt")
         return envelope
+
+    async def get_mutation(
+        self,
+        exchange_order_id: str,
+    ) -> PersistedGateMutation | None:
+        """Restore one exact protection identity without deriving it from entry order."""
+        try:
+            async with self._sessions() as session:
+                order = await session.get(ExchangeOrderRow, exchange_order_id)
+                if order is None:
+                    return None
+                intent = await session.get(OrderIntentRow, order.intent_id)
+                payload = await session.scalar(
+                    select(ManualOrderPayloadRow).where(
+                        ManualOrderPayloadRow.intent_id == order.intent_id
+                    )
+                )
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+        if intent is None or payload is None:
+            raise PersistenceContractError("persisted_gate_mutation_corrupt")
+        return _persisted_gate_mutation(order, intent=intent, payload=payload)
 
 
 class SqlAlchemyReservationValidator:  # pragma: no cover - PostgreSQL integration lane
@@ -2285,7 +2311,7 @@ async def _persist_protection_order_plan(
             intent_id=intent.intent_id,
             protection_generation=plan.generation,
             sequence=next_exit_sequence,
-            state="OPEN",
+            state="ARMED",
             authoritative_owned_quantity=plan.desired_quantity,
             requested_quantity=plan.desired_quantity,
             request_fingerprint=stop_identity.full_hash,
@@ -2332,12 +2358,23 @@ async def _persist_protection_order_plan(
         )
     )
 
+    prior_targets_exist = any(
+        row.leg_type == OrderLegType.TARGET.value
+        for row in existing_legs
+    )
+    target_pairs = (
+        ()
+        if prior_targets_exist
+        else tuple(
+            zip(
+                envelope.preview.targets,
+                plan.target_quantities,
+                strict=True,
+            )
+        )
+    )
     for offset, (price, quantity) in enumerate(
-        zip(
-            envelope.preview.targets,
-            plan.target_quantities,
-            strict=True,
-        ),
+        target_pairs,
         start=1,
     ):
         identity = registry.register(
@@ -3011,6 +3048,79 @@ def _verified_payload_envelope(row: ManualOrderPayloadRow) -> ManualPreSendEnvel
     except PreSendError, TypeError, ValueError:
         raise PersistenceContractError("persisted_payload_corrupt") from None
     return envelope
+
+
+def _persisted_gate_mutation(
+    order: ExchangeOrderRow,
+    *,
+    intent: OrderIntentRow,
+    payload: ManualOrderPayloadRow,
+) -> PersistedGateMutation:
+    try:
+        raw = json.loads(bytes(order.logical_submission_bytes).decode("utf-8"))
+        if (
+            not isinstance(raw, list)
+            or len(raw) != 12
+            or raw[0] != "LOGICAL_SUBMISSION_V1"
+        ):
+            raise ValueError
+        submission = LogicalSubmission(
+            environment=Environment(raw[1]),
+            hashed_subaccount=raw[2],
+            intent_id=raw[3],
+            leg_type=OrderLegType(raw[4]),
+            leg_index=raw[5],
+            protection_generation=raw[6],
+            exit_attempt_sequence=raw[7],
+            action=SubmissionAction(raw[8]),
+            side=OrderSide(raw[9]),
+            quantized_price=(
+                None if raw[10] is None else decimal_from(raw[10])
+            ),
+            quantized_quantity=decimal_from(raw[11]),
+        )
+        identity = LogicalSubmissionRegistry().register(submission)
+        envelope = _verified_payload_envelope(payload)
+        multiplier = (
+            Decimal(1)
+            if order.quanto_multiplier is None
+            else _db_decimal(order.quanto_multiplier)
+        )
+        if (
+            identity.canonical_bytes != bytes(order.logical_submission_bytes)
+            or identity.full_hash != order.logical_submission_hash
+            or identity.client_text != order.client_text
+            or submission.intent_id != order.intent_id
+            or submission.intent_id != intent.intent_id
+            or submission.hashed_subaccount != intent.hashed_account
+            or submission.environment.value.upper() != intent.environment
+            or submission.side.value != order.side
+            or submission.action.value != order.action
+            or submission.quantized_price != order.price
+            or submission.quantized_quantity
+            != _db_decimal(order.requested_venue_quantity)
+            or payload.intent_id != intent.intent_id
+            or envelope.payload_ref != payload.payload_ref
+            or envelope.intent_id != intent.intent_id
+            or envelope.market.value != intent.market_type
+            or envelope.symbol != intent.symbol
+            or envelope.direction.value != intent.direction
+        ):
+            raise ValueError
+        return PersistedGateMutation(
+            payload_ref=payload.payload_ref,
+            exchange_order_id=order.exchange_order_id,
+            intent_id=intent.intent_id,
+            market=MarketType(intent.market_type),
+            symbol=intent.symbol,
+            direction=PositionDirection(intent.direction),
+            identity=identity,
+            quantity_unit=VenueQuantityUnit(order.venue_quantity_unit),
+            quanto_multiplier=multiplier,
+            gate_order_id=order.gate_order_id,
+        )
+    except Exception:
+        raise PersistenceContractError("persisted_gate_mutation_corrupt") from None
 
 
 def _intent_row(

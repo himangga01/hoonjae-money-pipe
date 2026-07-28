@@ -7,7 +7,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 
 from money_pipe.config import TESTNET_GATE_REST_URL, Environment
-from money_pipe.domain.enums import OrderSide, SubmissionAction
+from money_pipe.domain.enums import OrderLegType, OrderSide, SubmissionAction
 from money_pipe.domain.values import ensure_utc
 from money_pipe.exchange.gate.market import (
     GateMarketError,
@@ -333,6 +333,61 @@ class GateRestClient:
             state=TriggerReconciliationState.SUBMITTED,
             parent_id=parent_id,
             child_trade_id=None,
+        )
+
+    async def cancel_futures_trigger(
+        self,
+        parent_id: str,
+        *,
+        capability: OrderAuthorityCapability,
+        request_expiry_ms: int,
+    ) -> TriggerSubmission:
+        """Cancel one exact trigger parent and prove the terminal parent state."""
+        require_order_authority(capability)
+        _require_identifier(parent_id)
+        try:
+            response = await self._request(
+                "DELETE",
+                f"/futures/usdt/price_orders/{parent_id}",
+                capability=capability,
+                query="",
+                request_expiry_ms=request_expiry_ms,
+                now=self._clock(),
+            )
+        except GateUnknownOutcomeError, ConnectionError, OSError, TimeoutError:
+            return await self.resolve_trigger(parent_id)
+        parent = _mapping(response.payload)
+        observed = _identifier(parent, "id_string", "id")
+        if observed != parent_id:
+            raise GateApiError("parent_identifier_mismatch")
+        result = await self._resolve_parent(parent)
+        if (
+            result.state is not TriggerReconciliationState.FAILED
+            or result.parent_finish_as != "cancelled"
+        ):
+            raise GateApiError("trigger_cancel_not_confirmed")
+        return result
+
+    async def reconcile_trigger(
+        self,
+        request: TriggerRequest,
+        *,
+        sent_at: datetime,
+        request_expiry_ms: int,
+        parent_id: str | None = None,
+    ) -> TriggerSubmission:
+        """Reconcile a trigger by parent ID or its exact request/time window."""
+        _validate_trigger_request(request)
+        if parent_id is not None:
+            _require_identifier(parent_id)
+            return await self.resolve_trigger(parent_id)
+        return await self._reconcile_trigger_unknown(
+            request,
+            sent_at_seconds=_reconciliation_sent_at(
+                sent_at,
+                request_expiry_ms,
+            ),
+            request_expiry_ms=request_expiry_ms,
         )
 
     async def create_futures_order(
@@ -1644,9 +1699,17 @@ def _validate_spot_order(
         raise GateApiError("logical_submission_identity_required")
     validate_ordinary_client_text(identity.client_text, identity)
     submission = identity.submission
+    safe_spot_action = (
+        submission.action is SubmissionAction.CREATE
+        or (
+            submission.action is SubmissionAction.CLOSE
+            and submission.leg_type is OrderLegType.TARGET
+            and submission.side is OrderSide.SELL
+        )
+    )
     if (
         submission.environment is not Environment.TESTNET
-        or submission.action is not SubmissionAction.CREATE
+        or not safe_spot_action
         or submission.side.value != order.side
         or submission.quantized_price != order.price
         or submission.quantized_quantity != order.amount
