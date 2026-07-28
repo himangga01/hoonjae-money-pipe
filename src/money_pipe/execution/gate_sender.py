@@ -47,6 +47,7 @@ from money_pipe.execution.gate_result import (
     GateCost,
     GateCostKind,
     GateOrderDisposition,
+    GateOrderReadResult,
     GateOrderResult,
     GateOrderResultError,
     GateSubmissionOutcome,
@@ -54,6 +55,7 @@ from money_pipe.execution.gate_result import (
     NormalizedGateFill,
     VenueOrderState,
 )
+from money_pipe.execution.reconciliation import ReconciliationContext
 from money_pipe.execution.identity import (
     LogicalSubmission,
     LogicalSubmissionIdentity,
@@ -70,6 +72,82 @@ class ManualGateSenderError(SafeDomainError):
 
 class ManualPayloadStore(Protocol):
     async def get(self, payload_ref: str) -> ManualPreSendEnvelope | None: ...
+
+
+class ManualGateOrderReader:
+    """Rebuild one sealed leg and reconcile it by Gate ID when available."""
+
+    __slots__ = ("_client", "_payload_store")
+
+    def __init__(
+        self,
+        *,
+        payload_store: ManualPayloadStore,
+        client: GateRestClient,
+    ) -> None:
+        self._payload_store = payload_store
+        self._client = client
+
+    async def read_order(
+        self,
+        context: ReconciliationContext,
+    ) -> GateOrderReadResult:
+        if (
+            not isinstance(context, ReconciliationContext)
+            or context.payload_ref is None
+            or context.submission_sequence is None
+            or context.request_started_at is None
+            or context.fixed_request_expiry is None
+        ):
+            return GateOrderReadResult(
+                outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+                error_label="RECONCILIATION_CONTEXT_INCOMPLETE",
+            )
+        envelope = await self._payload_store.get(context.payload_ref)
+        if envelope is None:
+            return GateOrderReadResult(
+                outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+                error_label="PAYLOAD_UNAVAILABLE",
+            )
+        plan = build_manual_gate_plan(envelope)
+        if context.submission_sequence >= len(plan.legs):
+            return GateOrderReadResult(
+                outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+                error_label="RECONCILIATION_CONTEXT_MISMATCH",
+            )
+        leg = plan.legs[context.submission_sequence]
+        if (
+            manual_exchange_order_id(leg.identity) != context.exchange_order_id
+            or leg.identity.client_text != context.client_text
+        ):
+            return GateOrderReadResult(
+                outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+                error_label="RECONCILIATION_CONTEXT_MISMATCH",
+            )
+        expiry = ensure_utc(context.fixed_request_expiry)
+        request_expiry_ms = (
+            int(expiry.timestamp()) * 1_000 + expiry.microsecond // 1_000
+        )
+        if leg.spot_order is not None:
+            return await self._client.reconcile_spot_order(
+                leg.spot_order,
+                identity=leg.identity,
+                sent_at=ensure_utc(context.request_started_at),
+                request_expiry_ms=request_expiry_ms,
+                gate_order_id=context.gate_order_id,
+            )
+        if leg.futures_order is None:
+            return GateOrderReadResult(
+                outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+                error_label="RECONCILIATION_CONTEXT_MISMATCH",
+            )
+        return await self._client.reconcile_futures_order(
+            leg.futures_order,
+            identity=leg.identity,
+            sent_at=ensure_utc(context.request_started_at),
+            request_expiry_ms=request_expiry_ms,
+            gate_order_id=context.gate_order_id,
+        )
 
 
 def manual_leg_id(identity: LogicalSubmissionIdentity) -> str:

@@ -29,6 +29,7 @@ from money_pipe.persistence.models import (
     ManualOrderPayloadRow,
     OrderIntentRow,
     OrderLegRow,
+    OrderReconciliationRow,
     OutboxMessageRow,
     RiskReservationRow,
 )
@@ -135,6 +136,8 @@ class FakeSession:
             return self.intent or self._added(OrderIntentRow)
         if "outbox_message" in rendered:
             return self.outbox or self._added(OutboxMessageRow)
+        if "exchange_order_update" in rendered:
+            return self._added(ExchangeOrderUpdateRow)
         if "FROM fill" in rendered:
             return self._added(FillRow)
         raise AssertionError("unexpected scalar statement")
@@ -167,6 +170,12 @@ class FakeSession:
             return self._added_by_key(ExchangeOrderRow, "exchange_order_id", key)
         if model is OrderLegRow:
             return self._added_by_key(OrderLegRow, "leg_id", key)
+        if model is OrderReconciliationRow:
+            return self._added_by_key(
+                OrderReconciliationRow,
+                "exchange_order_id",
+                key,
+            )
         raise AssertionError("unexpected model")
 
     async def flush(self) -> None:
@@ -754,6 +763,13 @@ async def test_sql_acknowledge_preserves_aggregate_partial_fill_for_later_open_l
     assert intent.state == "PARTIALLY_FILLED"
     assert legs[0].owned_quantity == first_result.cumulative_fill
     assert legs[1].state == "WORKING"
+    reconciliation = cast(
+        OrderReconciliationRow,
+        session._added(OrderReconciliationRow),
+    )
+    assert reconciliation.exchange_order_id == result.exchange_order_id
+    assert reconciliation.next_poll_at == now
+    assert reconciliation.completed_at is None
 
 
 async def test_sql_definitive_rejection_terminates_current_and_later_siblings() -> None:

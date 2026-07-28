@@ -15,15 +15,19 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from money_pipe.domain.values import decimal_from, ensure_utc
+from money_pipe.domain.enums import VenueQuantityUnit
 from money_pipe.execution.authority import (
     OrderAuthorityCapability,
     require_order_authority,
 )
 from money_pipe.execution.gate_result import (
+    GateAuthoritativeOrderSnapshot,
     GateOrderDisposition,
     GateOrderResult,
+    GateSubmissionOutcome,
     GateVenueState,
     NormalizedGateFill,
+    VenueOrderState,
 )
 from money_pipe.execution.execution_control import (
     ExecutionAccount,
@@ -49,6 +53,12 @@ from money_pipe.execution.outbox import (
     StaleClaimError,
 )
 from money_pipe.execution.pre_send import ManualPreSendEnvelope, PreSendError
+from money_pipe.execution.reconciliation import (
+    ReconciliationClaim,
+    ReconciliationContext,
+    ReconciliationMergeResult,
+    StaleReconciliationClaimError,
+)
 from money_pipe.persistence.models import (
     ACTIVE_INTENT_STATES,
     ExchangeOrderRow,
@@ -59,6 +69,7 @@ from money_pipe.persistence.models import (
     ManualOrderPayloadRow,
     OrderIntentRow,
     OrderLegRow,
+    OrderReconciliationRow,
     OutboxMessageRow,
     RiskReservationRow,
 )
@@ -695,6 +706,12 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                         result=gate_result,
                         now=now,
                     )
+                    if _gate_result_requires_reconciliation(gate_result):
+                        await _schedule_order_reconciliation(
+                            session,
+                            gate_result.exchange_order_id,
+                            next_poll_at=now,
+                        )
                     _mark_outbox_acked(row, result.external_reference, now=now)
                     if gate_result.venue_state is GateVenueState.FAILED:
                         await _terminate_later_gate_siblings(
@@ -849,6 +866,317 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                 return _message_from_row(row)
         except OutboxNotFoundError:
             raise
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+
+class SqlAlchemyOrderReconciliationRepository:
+    """PostgreSQL lease and authoritative snapshot merge adapter."""
+
+    __slots__ = ("_sessions",)
+
+    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+        self._sessions = sessions
+
+    async def schedule(
+        self,
+        exchange_order_id: str,
+        *,
+        next_poll_at: datetime,
+    ) -> None:
+        _require_utc(next_poll_at)
+        try:
+            async with self._sessions() as session, session.begin():
+                await _schedule_order_reconciliation(
+                    session,
+                    exchange_order_id,
+                    next_poll_at=next_poll_at,
+                )
+                await session.flush()
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+    async def claim_next(
+        self,
+        owner: str,
+        *,
+        now: datetime,
+        lease: timedelta,
+    ) -> ReconciliationClaim | None:
+        _require_utc(now)
+        if lease <= timedelta(0):
+            raise PersistenceContractError("positive_reconciliation_lease_required")
+        try:
+            async with self._sessions() as session, session.begin():
+                row = await session.scalar(
+                    select(OrderReconciliationRow)
+                    .where(
+                        OrderReconciliationRow.completed_at.is_(None),
+                        OrderReconciliationRow.next_poll_at.is_not(None),
+                        OrderReconciliationRow.next_poll_at <= now,
+                        or_(
+                            OrderReconciliationRow.lease_until.is_(None),
+                            OrderReconciliationRow.lease_until <= now,
+                        ),
+                    )
+                    .order_by(
+                        OrderReconciliationRow.next_poll_at,
+                        OrderReconciliationRow.exchange_order_id,
+                    )
+                    .with_for_update(skip_locked=True)
+                    .limit(1)
+                )
+                if row is None:
+                    return None
+                row.lease_owner = owner
+                row.lease_until = now + lease
+                row.fencing_token += 1
+                row.updated_at = now
+                await session.flush()
+                return ReconciliationClaim(
+                    exchange_order_id=row.exchange_order_id,
+                    lease_owner=owner,
+                    lease_until=row.lease_until,
+                    fencing_token=row.fencing_token,
+                )
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+    async def load_context(
+        self,
+        claim: ReconciliationClaim,
+    ) -> ReconciliationContext:
+        try:
+            async with self._sessions() as session:
+                reconciliation = await session.get(
+                    OrderReconciliationRow,
+                    claim.exchange_order_id,
+                )
+                _require_reconciliation_claim(reconciliation, claim)
+                order = await session.get(
+                    ExchangeOrderRow,
+                    claim.exchange_order_id,
+                )
+                if order is None:
+                    raise PersistenceContractError("exchange_order_not_found")
+                outbox = await session.scalar(
+                    select(OutboxMessageRow)
+                    .where(
+                        OutboxMessageRow.exchange_order_id
+                        == claim.exchange_order_id
+                    )
+                    .order_by(OutboxMessageRow.created_at)
+                    .limit(1)
+                )
+                return ReconciliationContext(
+                    exchange_order_id=order.exchange_order_id,
+                    gate_order_id=order.gate_order_id,
+                    client_text=order.client_text,
+                    prior_submission_outcome=_prior_submission_outcome(order),
+                    requested_venue_quantity=decimal_from(
+                        order.requested_venue_quantity
+                    ),
+                    venue_quantity_unit=VenueQuantityUnit(
+                        order.venue_quantity_unit
+                    ),
+                    quanto_multiplier=(
+                        None
+                        if order.quanto_multiplier is None
+                        else decimal_from(order.quanto_multiplier)
+                    ),
+                    payload_ref=None if outbox is None else outbox.payload_ref,
+                    submission_sequence=(
+                        None if outbox is None else outbox.submission_sequence
+                    ),
+                    request_started_at=(
+                        None if outbox is None else outbox.request_started_at
+                    ),
+                    fixed_request_expiry=(
+                        None if outbox is None else outbox.fixed_request_expiry
+                    ),
+                )
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+    async def merge_snapshot(
+        self,
+        claim: ReconciliationClaim,
+        snapshot: GateAuthoritativeOrderSnapshot,
+        *,
+        now: datetime,
+        poll_after: timedelta,
+        fill_stability_window: timedelta,
+    ) -> ReconciliationMergeResult:
+        _require_utc(now)
+        if poll_after <= timedelta(0) or fill_stability_window < timedelta(0):
+            raise PersistenceContractError("valid_reconciliation_intervals_required")
+        try:
+            async with self._sessions() as session, session.begin():
+                seed = await session.get(
+                    ExchangeOrderRow,
+                    claim.exchange_order_id,
+                )
+                if seed is None:
+                    raise PersistenceContractError("exchange_order_not_found")
+                await _lock_account_for_intent(session, seed.intent_id)
+                reconciliation = await session.get(
+                    OrderReconciliationRow,
+                    claim.exchange_order_id,
+                    with_for_update=True,
+                )
+                _require_reconciliation_claim(reconciliation, claim, now=now)
+                order = await session.get(
+                    ExchangeOrderRow,
+                    claim.exchange_order_id,
+                    with_for_update=True,
+                )
+                if order is None or order.leg_id is None:
+                    raise PersistenceContractError("linked_exchange_order_required")
+                intent = await session.get(
+                    OrderIntentRow,
+                    order.intent_id,
+                    with_for_update=True,
+                )
+                leg = await session.get(
+                    OrderLegRow,
+                    order.leg_id,
+                    with_for_update=True,
+                )
+                if intent is None or leg is None:
+                    raise PersistenceContractError("linked_order_leg_required")
+                if (
+                    snapshot.client_text != order.client_text
+                    or snapshot.gate_order_id
+                    != (order.gate_order_id or snapshot.gate_order_id)
+                    or snapshot.requested_venue_quantity
+                    != decimal_from(order.requested_venue_quantity)
+                ):
+                    raise PersistenceContractError(
+                        "reconciliation_snapshot_binding_mismatch"
+                    )
+                existing_fill_ids = {
+                    row.gate_trade_id
+                    for row in await session.scalars(
+                        select(FillRow).where(
+                            FillRow.exchange_order_id == order.exchange_order_id
+                        )
+                    )
+                }
+                multiplier = (
+                    Decimal(1)
+                    if order.quanto_multiplier is None
+                    else decimal_from(order.quanto_multiplier)
+                )
+                disposition = (
+                    GateOrderDisposition.REJECTED
+                    if snapshot.venue_state is VenueOrderState.FAILED
+                    and snapshot.cumulative_venue_fill.is_zero()
+                    else GateOrderDisposition.ACCEPTED
+                )
+                result = GateOrderResult.build(
+                    exchange_order_id=order.exchange_order_id,
+                    client_text=order.client_text,
+                    logical_submission_hash=order.logical_submission_hash,
+                    gate_order_id=snapshot.gate_order_id,
+                    venue_state=snapshot.venue_state,
+                    requested_venue_quantity=snapshot.requested_venue_quantity,
+                    cumulative_venue_fill=snapshot.cumulative_venue_fill,
+                    order_left_venue_quantity=snapshot.left_venue_quantity,
+                    quantity_unit=VenueQuantityUnit(order.venue_quantity_unit),
+                    quanto_multiplier=multiplier,
+                    fills=snapshot.fills,
+                    finish_as=snapshot.finish_as,
+                    disposition=disposition,
+                )
+                await _persist_gate_result(
+                    session,
+                    intent=intent,
+                    order=order,
+                    leg=leg,
+                    result=result,
+                    now=now,
+                    evidence_source="AUTHORITATIVE_READ",
+                )
+                terminal = snapshot.venue_state in {
+                    VenueOrderState.FILLED,
+                    VenueOrderState.CANCELLED,
+                    VenueOrderState.FAILED,
+                    VenueOrderState.LIQUIDATED,
+                    VenueOrderState.AUTO_DELEVERAGED,
+                }
+                if reconciliation.last_snapshot_hash != snapshot.snapshot_hash:
+                    reconciliation.last_snapshot_hash = snapshot.snapshot_hash
+                    reconciliation.same_snapshot_count = 1
+                    reconciliation.fill_stable_after = (
+                        now + fill_stability_window if terminal else None
+                    )
+                else:
+                    reconciliation.same_snapshot_count += 1
+                    if terminal and reconciliation.fill_stable_after is None:
+                        reconciliation.fill_stable_after = (
+                            now + fill_stability_window
+                        )
+                completed = (
+                    terminal
+                    and reconciliation.fill_stable_after is not None
+                    and now >= reconciliation.fill_stable_after
+                    and reconciliation.same_snapshot_count >= 2
+                )
+                reconciliation.lease_owner = None
+                reconciliation.lease_until = None
+                reconciliation.last_error_label = None
+                reconciliation.last_polled_at = now
+                reconciliation.completed_at = now if completed else None
+                reconciliation.next_poll_at = (
+                    None if completed else now + poll_after
+                )
+                reconciliation.updated_at = now
+                await session.flush()
+                return ReconciliationMergeResult(
+                    exchange_order_id=order.exchange_order_id,
+                    venue_state=snapshot.venue_state,
+                    new_fill_ids=tuple(
+                        fill.gate_trade_id
+                        for fill in snapshot.fills
+                        if fill.gate_trade_id not in existing_fill_ids
+                    ),
+                    authoritative_owned_quantity=(
+                        snapshot.cumulative_venue_fill * multiplier
+                    ),
+                    protection_generation=None,
+                    completed=completed,
+                    next_poll_at=reconciliation.next_poll_at,
+                )
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+    async def defer(
+        self,
+        claim: ReconciliationClaim,
+        *,
+        now: datetime,
+        next_poll_at: datetime,
+        error_label: str,
+    ) -> None:
+        _require_utc(now)
+        _require_utc(next_poll_at)
+        if next_poll_at <= now or not isinstance(error_label, str):
+            raise PersistenceContractError("valid_reconciliation_defer_required")
+        try:
+            async with self._sessions() as session, session.begin():
+                row = await session.get(
+                    OrderReconciliationRow,
+                    claim.exchange_order_id,
+                    with_for_update=True,
+                )
+                _require_reconciliation_claim(row, claim, now=now)
+                row.lease_owner = None
+                row.lease_until = None
+                row.next_poll_at = next_poll_at
+                row.last_error_label = error_label
+                row.last_polled_at = now
+                row.updated_at = now
+                await session.flush()
         except SQLAlchemyError:
             raise RepositoryUnavailableError("repository_unavailable") from None
 
@@ -1120,6 +1448,89 @@ def _is_linked_gate_order(row: OutboxMessageRow) -> bool:
     return row.kind == OutboxKind.GATE_ORDER.value and row.exchange_order_id is not None
 
 
+def _gate_result_requires_reconciliation(result: GateOrderResult) -> bool:
+    return result.venue_state in {
+        GateVenueState.SUBMITTED,
+        GateVenueState.ORDER_OPEN,
+        VenueOrderState.SUBMISSION_UNKNOWN,
+        VenueOrderState.WORKING,
+        VenueOrderState.PARTIALLY_FILLED,
+    }
+
+
+async def _schedule_order_reconciliation(
+    session: AsyncSession,
+    exchange_order_id: str,
+    *,
+    next_poll_at: datetime,
+) -> None:
+    row = await session.get(
+        OrderReconciliationRow,
+        exchange_order_id,
+        with_for_update=True,
+    )
+    if row is None:
+        session.add(
+            OrderReconciliationRow(
+                exchange_order_id=exchange_order_id,
+                next_poll_at=next_poll_at,
+                lease_owner=None,
+                lease_until=None,
+                fencing_token=0,
+                fill_stable_after=None,
+                last_snapshot_hash=None,
+                same_snapshot_count=0,
+                last_error_label=None,
+                last_polled_at=None,
+                completed_at=None,
+                created_at=next_poll_at,
+                updated_at=next_poll_at,
+            )
+        )
+        return
+    if row.completed_at is None and (
+        row.next_poll_at is None or next_poll_at < row.next_poll_at
+    ):
+        row.next_poll_at = next_poll_at
+        row.updated_at = next_poll_at
+
+
+def _require_reconciliation_claim(
+    row: OrderReconciliationRow | None,
+    claim: ReconciliationClaim,
+    *,
+    now: datetime | None = None,
+) -> None:
+    if (
+        row is None
+        or row.lease_owner != claim.lease_owner
+        or row.lease_until != claim.lease_until
+        or row.fencing_token != claim.fencing_token
+        or (now is not None and (row.lease_until is None or row.lease_until <= now))
+    ):
+        raise StaleReconciliationClaimError("stale_reconciliation_claim")
+
+
+def _prior_submission_outcome(order: ExchangeOrderRow) -> GateSubmissionOutcome:
+    if order.venue_state in {
+        "UNKNOWN_IN_FLIGHT",
+        "SUBMITTED",
+        VenueOrderState.SUBMISSION_UNKNOWN.value,
+    }:
+        return GateSubmissionOutcome.SUBMISSION_UNKNOWN
+    if order.venue_state in {
+        "ORDER_OPEN",
+        VenueOrderState.WORKING.value,
+    }:
+        return GateSubmissionOutcome.RECONCILED_OPEN
+    if order.venue_state in {
+        "PARTIALLY_FILLED",
+        VenueOrderState.PARTIALLY_FILLED.value,
+    }:
+        return GateSubmissionOutcome.RECONCILED_PARTIAL
+    return GateSubmissionOutcome.RECONCILED_TERMINAL
+
+
 def _require_bound_gate_result(
     row: OutboxMessageRow,
     receipt: SendReceipt,
@@ -1205,7 +1616,10 @@ async def _persist_gate_result(
     leg: OrderLegRow,
     result: GateOrderResult,
     now: datetime,
+    evidence_source: str = "POST_RESPONSE",
 ) -> None:
+    if evidence_source not in {"POST_RESPONSE", "AUTHORITATIVE_READ"}:
+        raise PersistenceContractError("order_evidence_source_required")
     if (
         result.exchange_order_id != order.exchange_order_id
         or result.client_text != order.client_text
@@ -1243,6 +1657,22 @@ async def _persist_gate_result(
         ):
             raise PersistenceContractError("fill_identity_conflict")
 
+    existing_update = await session.scalar(
+        select(ExchangeOrderUpdateRow)
+        .where(
+            ExchangeOrderUpdateRow.exchange_order_id == order.exchange_order_id,
+            ExchangeOrderUpdateRow.result_hash == result.result_hash,
+        )
+        .with_for_update()
+    )
+    if existing_update is not None:
+        if (
+            existing_update.state != result.venue_state.value
+            or existing_update.cumulative_fill != result.cumulative_fill
+        ):
+            raise PersistenceContractError("gate_update_identity_conflict")
+        return
+
     next_version = order.version + 1
     session.add(
         ExchangeOrderUpdateRow(
@@ -1260,6 +1690,8 @@ async def _persist_gate_result(
             exchange_version=next_version,
             state=result.venue_state.value,
             cumulative_fill=result.cumulative_fill,
+            evidence_source=evidence_source,
+            result_hash=result.result_hash,
             event_at=now,
         )
     )

@@ -23,6 +23,8 @@ from money_pipe.execution.authority import (
 from money_pipe.execution.gate_result import (
     GateOrderDisposition,
     GateOrderResult,
+    GateVenueState,
+    VenueOrderState,
 )
 from money_pipe.execution.execution_control import (
     ExecutionAccount,
@@ -262,6 +264,15 @@ class LockedSendFence(Protocol):
     ) -> None: ...
 
 
+class ReconciliationScheduler(Protocol):
+    async def schedule(
+        self,
+        exchange_order_id: str,
+        *,
+        next_poll_at: datetime,
+    ) -> None: ...
+
+
 class OutboxRepository(Protocol):
     """Durable transaction port polled by the single logical dispatcher."""
 
@@ -375,12 +386,24 @@ class _InMemoryLockedSendFence:
 class InMemoryOutboxRepository:
     """Copy-on-replace reference store for deterministic fencing and chaos tests."""
 
-    __slots__ = ("_controls", "_incidents", "_lock", "_messages")
+    __slots__ = (
+        "_controls",
+        "_incidents",
+        "_lock",
+        "_messages",
+        "_reconciliation_scheduler",
+    )
 
-    def __init__(self, messages: Iterable[OutboxMessage] = ()) -> None:
+    def __init__(
+        self,
+        messages: Iterable[OutboxMessage] = (),
+        *,
+        reconciliation_scheduler: ReconciliationScheduler | None = None,
+    ) -> None:
         self._messages: dict[str, OutboxMessage] = {}
         self._controls: dict[ExecutionAccount, ExecutionControl] = {}
         self._incidents: dict[tuple[ExecutionAccount, str, str], ExecutionIncident] = {}
+        self._reconciliation_scheduler = reconciliation_scheduler
         seen_keys: set[str] = set()
         for message in messages:
             if message.outbox_id in self._messages or message.idempotency_key in seen_keys:
@@ -756,6 +779,16 @@ class InMemoryOutboxRepository:
                 acked_at=now,
                 external_reference=result.external_reference,
             )
+            gate_result = getattr(result, "gate_order_result", None)
+            if (
+                self._reconciliation_scheduler is not None
+                and isinstance(gate_result, GateOrderResult)
+                and _requires_reconciliation(gate_result)
+            ):
+                await self._reconciliation_scheduler.schedule(
+                    gate_result.exchange_order_id,
+                    next_poll_at=now,
+                )
 
     async def reject_definitively(
         self,
@@ -915,6 +948,16 @@ def _execution_account(message: OutboxMessage) -> ExecutionAccount:
         f"intent-account:{message.intent_id}".encode("ascii")
     ).hexdigest()
     return ExecutionAccount(environment="TESTNET", hashed_account=account_hash)
+
+
+def _requires_reconciliation(result: GateOrderResult) -> bool:
+    return result.venue_state in {
+        GateVenueState.SUBMITTED,
+        GateVenueState.ORDER_OPEN,
+        VenueOrderState.SUBMISSION_UNKNOWN,
+        VenueOrderState.WORKING,
+        VenueOrderState.PARTIALLY_FILLED,
+    }
 
 
 def _require_unknown_claim(message: OutboxMessage, claim: OutboxClaim) -> None:

@@ -362,8 +362,11 @@ class GateRestClient:
         identity: LogicalSubmissionIdentity,
         sent_at: datetime,
         request_expiry_ms: int,
+        gate_order_id: str | None = None,
     ) -> FuturesOrderSubmission:
         """Reconcile a persisted futures submission using read-only Gate calls."""
+        if gate_order_id is not None:
+            _require_identifier(gate_order_id)
         economic_quantity = identity.submission.quantized_quantity
         _validate_futures_order(
             order,
@@ -378,6 +381,7 @@ class GateRestClient:
             economic_quantity=economic_quantity,
             sent_at_seconds=_reconciliation_sent_at(sent_at, request_expiry_ms),
             request_expiry_ms=request_expiry_ms,
+            gate_order_id=gate_order_id,
         )
 
     async def create_spot_order(
@@ -426,14 +430,18 @@ class GateRestClient:
         identity: LogicalSubmissionIdentity,
         sent_at: datetime,
         request_expiry_ms: int,
+        gate_order_id: str | None = None,
     ) -> SpotOrderSubmission:
         """Reconcile a persisted spot submission using read-only Gate calls."""
+        if gate_order_id is not None:
+            _require_identifier(gate_order_id)
         _validate_spot_order(order, identity)
         return await self._reconcile_spot_order_unknown(
             order,
             identity=identity,
             sent_at_seconds=_reconciliation_sent_at(sent_at, request_expiry_ms),
             request_expiry_ms=request_expiry_ms,
+            gate_order_id=gate_order_id,
         )
 
     async def create_reduce_only_order(
@@ -582,10 +590,12 @@ class GateRestClient:
         economic_quantity: Decimal,
         sent_at_seconds: Decimal,
         request_expiry_ms: int,
+        gate_order_id: str | None = None,
     ) -> FuturesOrderSubmission:
+        direct_identifier = gate_order_id or identity.client_text
         try:
             direct = await self.request(
-                f"/futures/usdt/orders/{identity.client_text}"
+                f"/futures/usdt/orders/{direct_identifier}"
             )
         except (GateReadUnavailableError, GateSigningError) as error:
             return _futures_read_unavailable(_read_error_label(error))
@@ -596,6 +606,8 @@ class GateRestClient:
             direct.payload,
             (str, bytes, bytearray),
         ):
+            if gate_order_id is not None:
+                return _futures_read_unavailable("READ_SCHEMA_UNAVAILABLE")
             candidates = [_mapping(item) for item in direct.payload]
             try:
                 candidates.extend(
@@ -641,10 +653,12 @@ class GateRestClient:
         identity: LogicalSubmissionIdentity,
         sent_at_seconds: Decimal,
         request_expiry_ms: int,
+        gate_order_id: str | None = None,
     ) -> SpotOrderSubmission:
+        direct_identifier = gate_order_id or identity.client_text
         try:
             direct = await self.request(
-                f"/spot/orders/{identity.client_text}",
+                f"/spot/orders/{direct_identifier}",
                 query=f"currency_pair={order.symbol}&account=spot",
             )
         except (GateReadUnavailableError, GateSigningError) as error:
@@ -656,6 +670,8 @@ class GateRestClient:
             direct.payload,
             (str, bytes, bytearray),
         ):
+            if gate_order_id is not None:
+                return _spot_read_unavailable("READ_SCHEMA_UNAVAILABLE")
             candidates = [_mapping(item) for item in direct.payload]
             try:
                 candidates.extend(
