@@ -1,0 +1,403 @@
+"""Fail-closed bounded-live candidate assembly without live order authority."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from decimal import Decimal
+from enum import StrEnum
+
+from money_pipe.audit.anchor import (
+    AnchorAction,
+    AnchorCoordinator,
+    AnchorPermit,
+    WormAnchorError,
+)
+from money_pipe.config import is_canonical_sha256_reference
+from money_pipe.domain.values import ensure_utc
+from money_pipe.promotion.evidence import EvidenceHashes, content_hash
+from money_pipe.promotion.gates import GateDecision, PromotionStage
+from money_pipe.promotion.live_lock import LiveLock
+from money_pipe.promotion.protection_evidence import (
+    ProtectionEvidenceDecision,
+    ProtectionEligibility,
+)
+from money_pipe.promotion.service import PromotionRepository
+from money_pipe.promotion.step_up import (
+    PromotionStepUpTarget,
+    StepUpAuthorization,
+    StepUpOperation,
+)
+from money_pipe.security.recovery import RestoreEvaluation
+
+
+class ActivationKind(StrEnum):
+    """Independent evidence paths for automated strategies and manual execution."""
+
+    AUTOMATED = "AUTOMATED"
+    MANUAL = "MANUAL"
+
+
+class LiveActivationStatus(StrEnum):
+    """Only non-submitting states supported by the current repository."""
+
+    LOCKED = "LOCKED"
+    CANDIDATE = "CANDIDATE"
+
+
+@dataclass(frozen=True, slots=True)
+class BoundedLiveActivationRequest:
+    """All evidence required to assemble one bounded-live candidate."""
+
+    kind: ActivationKind
+    promotion_decision: GateDecision | None
+    worm_permit: AnchorPermit | None
+    restore_evaluation: RestoreEvaluation | None
+    restore_evidence_hash: str | None
+    protection_evidence: ProtectionEvidenceDecision | None
+    bounded_exposure_usdt: Decimal | None
+    step_up_target: PromotionStepUpTarget | None
+    step_up_authorization: StepUpAuthorization | None
+    prior_candidate_hash: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class BoundedLiveCandidate:
+    """Immutable evidence receipt that grants no exchange submission authority."""
+
+    activation_hash: str
+    kind: ActivationKind
+    promotion_decision_hash: str
+    promotion_evidence_hash: str
+    retained_hashes: EvidenceHashes
+    execution_attestation_id: str
+    live_epoch: int
+    risk_policy_epoch: int
+    approval_event_hash: str
+    worm_confirmation_ref: str
+    restore_evidence_hash: str
+    protection_attestation_hash: str
+    bounded_exposure_usdt: Decimal
+    step_up_authorization_hash: str
+    prior_candidate_hash: str | None
+    created_at: datetime
+    live_authority_granted: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class LiveActivationDecision:
+    """Candidate outcome plus deterministic missing-evidence explanations."""
+
+    status: LiveActivationStatus
+    candidate: BoundedLiveCandidate | None
+    missing_evidence: tuple[str, ...]
+
+
+class LiveActivationService:
+    """Join promotion, recovery, protection, approval, and step-up evidence."""
+
+    AUTHORIZATION_MAX_AGE = timedelta(seconds=30)
+
+    __slots__ = (
+        "_anchors",
+        "_consumed_authorizations",
+        "_current_candidate",
+        "_live_lock",
+        "_promotion_repository",
+    )
+
+    def __init__(
+        self,
+        *,
+        live_lock: LiveLock,
+        promotion_repository: PromotionRepository | None = None,
+        anchors: AnchorCoordinator | None = None,
+    ) -> None:
+        self._live_lock = live_lock
+        self._promotion_repository = promotion_repository
+        self._anchors = anchors
+        self._current_candidate: BoundedLiveCandidate | None = None
+        self._consumed_authorizations: set[str] = set()
+
+    @property
+    def current_candidate(self) -> BoundedLiveCandidate | None:
+        return self._current_candidate
+
+    @property
+    def live_send_count(self) -> int:
+        """No live sender exists in this workflow."""
+        return 0
+
+    def request_candidate(
+        self,
+        request: BoundedLiveActivationRequest | None,
+        *,
+        now: datetime,
+    ) -> LiveActivationDecision:
+        timestamp = ensure_utc(now)
+        if request is None:
+            return self._reject(("activation_evidence_required",))
+
+        missing = self._missing_evidence(request, timestamp)
+        if missing:
+            return self._reject(tuple(missing))
+
+        decision = request.promotion_decision
+        permit = request.worm_permit
+        protection = request.protection_evidence
+        target = request.step_up_target
+        authorization = request.step_up_authorization
+        exposure = request.bounded_exposure_usdt
+        restore_hash = request.restore_evidence_hash
+        assert decision is not None
+        assert permit is not None
+        assert protection is not None
+        assert target is not None
+        assert authorization is not None
+        assert exposure is not None
+        assert restore_hash is not None
+        assert decision.execution_attestation_id is not None
+        assert decision.live_epoch is not None
+        assert decision.risk_policy_epoch is not None
+        assert decision.approval_event_hash is not None
+        assert protection.attestation_hash is not None
+
+        try:
+            assert self._anchors is not None
+            self._anchors.require_current(permit, AnchorAction.LIVE_EXTERNAL_CHANGE)
+        except WormAnchorError:
+            return self._reject(("worm_anchor_invalid",))
+
+        authorization_hash = content_hash(
+            (
+                authorization.challenge_hash,
+                authorization.operation,
+                authorization.target_hash,
+                authorization.verified_at.isoformat(),
+            )
+        )
+        candidate_material = (
+            request.kind,
+            decision.decision_hash,
+            decision.evidence_hash,
+            decision.retained_hashes,
+            decision.execution_attestation_id,
+            decision.live_epoch,
+            decision.risk_policy_epoch,
+            decision.approval_event_hash,
+            permit.confirmation_ref,
+            restore_hash,
+            protection.attestation_hash,
+            exposure,
+            authorization_hash,
+            request.prior_candidate_hash,
+            timestamp.isoformat(),
+        )
+        candidate = BoundedLiveCandidate(
+            activation_hash=content_hash(candidate_material),
+            kind=request.kind,
+            promotion_decision_hash=decision.decision_hash,
+            promotion_evidence_hash=decision.evidence_hash,
+            retained_hashes=decision.retained_hashes,
+            execution_attestation_id=decision.execution_attestation_id,
+            live_epoch=decision.live_epoch,
+            risk_policy_epoch=decision.risk_policy_epoch,
+            approval_event_hash=decision.approval_event_hash,
+            worm_confirmation_ref=permit.confirmation_ref,
+            restore_evidence_hash=restore_hash,
+            protection_attestation_hash=protection.attestation_hash,
+            bounded_exposure_usdt=exposure,
+            step_up_authorization_hash=authorization_hash,
+            prior_candidate_hash=request.prior_candidate_hash,
+            created_at=timestamp,
+        )
+        self._consumed_authorizations.add(authorization.challenge_hash)
+        self._current_candidate = candidate
+        self._live_lock.mark_candidate("bounded_live_activation_candidate")
+        return LiveActivationDecision(
+            status=LiveActivationStatus.CANDIDATE,
+            candidate=candidate,
+            missing_evidence=(),
+        )
+
+    def _missing_evidence(
+        self,
+        request: BoundedLiveActivationRequest,
+        now: datetime,
+    ) -> list[str]:
+        missing: list[str] = []
+        decision = request.promotion_decision
+        if decision is None:
+            missing.append("promotion_evidence_required")
+        elif (
+            not decision.eligible
+            or decision.stage is not PromotionStage.BOUNDED_LIVE_CANDIDATE
+            or self._promotion_repository is None
+            or not self._promotion_repository.contains_decision(decision)
+        ):
+            missing.append("approved_persisted_promotion_required")
+        else:
+            expected_type = (
+                "AUTOMATED_STRATEGY"
+                if request.kind is ActivationKind.AUTOMATED
+                else "MANUAL_LIVE_ENGINE"
+            )
+            if decision.decision_type != expected_type:
+                missing.append("matching_promotion_path_required")
+            if (
+                decision.execution_attestation_id
+                != self._live_lock.execution_attestation_id
+            ):
+                missing.append("current_attestation_required")
+            if (
+                decision.live_epoch != self._live_lock.live_epoch
+                or decision.risk_policy_epoch != self._live_lock.risk_policy_epoch
+            ):
+                missing.append("current_epochs_required")
+
+        if request.worm_permit is None or self._anchors is None:
+            missing.append("worm_anchor_required")
+        elif request.worm_permit.action is not AnchorAction.LIVE_EXTERNAL_CHANGE:
+            missing.append("worm_live_change_anchor_required")
+
+        restore = request.restore_evaluation
+        if restore is None:
+            missing.append("restore_evidence_required")
+        elif (
+            not restore.rpo_target_met
+            or not restore.rto_target_met
+            or restore.audit_gap_latched
+            or restore.live_state != "LOCKED"
+        ):
+            missing.append("restore_drill_failed")
+        if (
+            request.restore_evidence_hash is None
+            or not is_canonical_sha256_reference(request.restore_evidence_hash)
+        ):
+            missing.append("restore_evidence_hash_required")
+
+        protection = request.protection_evidence
+        if protection is None:
+            missing.append("atomic_protection_evidence_required")
+        elif (
+            protection.eligibility is not ProtectionEligibility.LIVE_EVIDENCE_ELIGIBLE
+            or protection.attestation_hash is None
+            or not is_canonical_sha256_reference(protection.attestation_hash)
+            or protection.live_authority_granted
+        ):
+            missing.append("verified_atomic_protection_required")
+
+        exposure = request.bounded_exposure_usdt
+        if (
+            exposure is None
+            or not isinstance(exposure, Decimal)
+            or not exposure.is_finite()
+            or exposure <= 0
+        ):
+            missing.append("bounded_exposure_required")
+        elif (
+            decision is not None
+            and request.kind is ActivationKind.AUTOMATED
+            and decision.bounded_exposure_usdt != exposure
+        ):
+            missing.append("promotion_exposure_binding_mismatch")
+
+        target = request.step_up_target
+        if target is None:
+            missing.append("step_up_target_required")
+        authorization = request.step_up_authorization
+        if authorization is None:
+            missing.append("fresh_step_up_authorization_required")
+
+        if (
+            decision is not None
+            and exposure is not None
+            and target is not None
+            and authorization is not None
+        ):
+            missing.extend(
+                self._step_up_missing(
+                    request=request,
+                    decision=decision,
+                    target=target,
+                    authorization=authorization,
+                    exposure=exposure,
+                    now=now,
+                )
+            )
+        return list(dict.fromkeys(missing))
+
+    def _step_up_missing(
+        self,
+        *,
+        request: BoundedLiveActivationRequest,
+        decision: GateDecision,
+        target: PromotionStepUpTarget,
+        authorization: StepUpAuthorization,
+        exposure: Decimal,
+        now: datetime,
+    ) -> list[str]:
+        missing: list[str] = []
+        current = self._current_candidate
+        expected_operation = (
+            StepUpOperation.LIVE_UNLOCK
+            if current is None
+            else StepUpOperation.RISK_LIMIT_INCREASE
+        )
+        expected_current_exposure = (
+            Decimal("0") if current is None else current.bounded_exposure_usdt
+        )
+        if current is None:
+            if request.prior_candidate_hash is not None:
+                missing.append("unexpected_prior_candidate")
+        else:
+            if request.prior_candidate_hash != current.activation_hash:
+                missing.append("current_candidate_binding_required")
+            if exposure <= current.bounded_exposure_usdt:
+                missing.append("bounded_exposure_increase_required")
+            if (
+                decision.decision_hash == current.promotion_decision_hash
+                or decision.approval_event_hash == current.approval_event_hash
+            ):
+                missing.append("risk_increase_repromotion_required")
+
+        if (
+            target.operation is not expected_operation
+            or target.execution_attestation_id != decision.execution_attestation_id
+            or target.promotion_decision_hash != decision.decision_hash
+            or target.approval_event_hash != decision.approval_event_hash
+            or target.risk_policy_hash != decision.retained_hashes.risk_policy_hash
+            or target.live_epoch != decision.live_epoch
+            or target.risk_policy_epoch != decision.risk_policy_epoch
+            or target.current_exposure_usdt != expected_current_exposure
+            or target.requested_exposure_usdt != exposure
+        ):
+            missing.append("step_up_binding_mismatch")
+        if (
+            authorization.operation is not expected_operation
+            or authorization.target_hash != target.target_hash
+        ):
+            missing.append("step_up_authorization_mismatch")
+        if authorization.challenge_hash in self._consumed_authorizations:
+            missing.append("step_up_authorization_replayed")
+        try:
+            verified_at = ensure_utc(authorization.verified_at)
+        except (TypeError, ValueError):
+            missing.append("fresh_step_up_authorization_required")
+        else:
+            age = now - verified_at
+            if age < timedelta(0) or age >= self.AUTHORIZATION_MAX_AGE:
+                missing.append("fresh_step_up_authorization_required")
+        return missing
+
+    def _reject(self, missing: tuple[str, ...]) -> LiveActivationDecision:
+        current = self._current_candidate
+        return LiveActivationDecision(
+            status=(
+                LiveActivationStatus.CANDIDATE
+                if current is not None
+                else LiveActivationStatus.LOCKED
+            ),
+            candidate=current,
+            missing_evidence=missing,
+        )
