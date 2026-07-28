@@ -1,13 +1,41 @@
 """Atomic intent/outbox unit of work and fenced PostgreSQL outbox repository."""
 
+import hashlib
+import re
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import aliased
 
 from money_pipe.domain.values import decimal_from, ensure_utc
+from money_pipe.execution.authority import (
+    OrderAuthorityCapability,
+    require_order_authority,
+)
+from money_pipe.execution.gate_result import (
+    GateOrderDisposition,
+    GateOrderResult,
+    GateVenueState,
+    NormalizedGateFill,
+)
+from money_pipe.execution.execution_control import (
+    ExecutionAccount,
+    ExecutionControl,
+    ExecutionControlState,
+    pause_new_exposure,
+)
+from money_pipe.execution.gate_sender import (
+    ManualGateLeg,
+    VerifiedManualGatePlan,
+    build_manual_gate_plan,
+)
 from money_pipe.execution.outbox import (
     AuthorityEpochs,
     OutboxClaim,
@@ -15,11 +43,28 @@ from money_pipe.execution.outbox import (
     OutboxMessage,
     OutboxNotFoundError,
     OutboxState,
+    LockedSendFence,
     RepositoryUnavailableError,
     SendReceipt,
     StaleClaimError,
 )
-from money_pipe.persistence.models import OrderIntentRow, OutboxMessageRow
+from money_pipe.execution.pre_send import ManualPreSendEnvelope, PreSendError
+from money_pipe.persistence.models import (
+    ACTIVE_INTENT_STATES,
+    ExchangeOrderRow,
+    ExchangeOrderUpdateRow,
+    ExecutionControlRow,
+    ExecutionIncidentRow,
+    FillRow,
+    ManualOrderPayloadRow,
+    OrderIntentRow,
+    OrderLegRow,
+    OutboxMessageRow,
+    RiskReservationRow,
+)
+from money_pipe.risk.policy import ManualRiskPolicy, RiskRequest, RiskSnapshot
+
+_SAFE_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 
 
 class PersistenceContractError(ValueError):
@@ -70,13 +115,195 @@ class UnitOfWork:  # pragma: no cover - exercised by the PostgreSQL 18 integrati
     async def save_intent_with_outbox(
         self,
         intent: OrderIntentRecord,
-        message: OutboxMessage,
+        message: OutboxMessage | tuple[OutboxMessage, ...],
+        envelope: ManualPreSendEnvelope,
+        *,
+        capability: OrderAuthorityCapability,
     ) -> None:
-        """Commit both rows or let the database roll the whole transaction back."""
-        validate_intent_outbox_pair(intent, message)
+        """Lock account risk and atomically persist the complete manual command."""
+        require_order_authority(capability)
+        messages, plan = _validated_manual_gate_plan(intent, message, envelope)
         async with self._sessions() as session, session.begin():
+            await session.execute(
+                select(
+                    func.pg_advisory_xact_lock(
+                        _account_lock_key(
+                            envelope.environment.value,
+                            envelope.hashed_account,
+                        )
+                    )
+                )
+            )
+            reserved_exposure = tuple(
+                await session.scalars(
+                    select(RiskReservationRow)
+                    .where(
+                        RiskReservationRow.environment == envelope.environment.value,
+                        RiskReservationRow.hashed_account == envelope.hashed_account,
+                        RiskReservationRow.state.in_(("ACTIVE", "SUBMITTED")),
+                    )
+                    .with_for_update()
+                )
+            )
+            combined = _snapshot_with_reserved_exposure(
+                envelope.initial_risk_snapshot,
+                reserved_exposure,
+            )
+            if not ManualRiskPolicy().evaluate(envelope.risk_request, combined).allowed:
+                raise PersistenceContractError("risk_reservation_rejected")
+            control = await session.scalar(
+                select(ExecutionControlRow)
+                .where(
+                    ExecutionControlRow.environment == envelope.environment.value,
+                    ExecutionControlRow.hashed_account == envelope.hashed_account,
+                )
+                .with_for_update()
+            )
+            expected_live_state = "LOCKED" if envelope.live_locked else "UNLOCKED"
+            if control is None:
+                session.add(
+                    _execution_control_row(
+                        envelope,
+                        live_state=expected_live_state,
+                    )
+                )
+            elif (
+                control.execution_attestation_id
+                != envelope.authority.execution_attestation_id
+                or control.live_epoch != envelope.authority.live_epoch
+                or control.risk_policy_epoch != envelope.authority.risk_policy_epoch
+                or control.live_state != expected_live_state
+            ):
+                raise PersistenceContractError("execution_control_authority_mismatch")
             session.add(_intent_row(intent))
-            session.add(_outbox_row(message))
+            session.add(_payload_row(intent, envelope))
+            session.add(_reservation_row(intent, envelope))
+            for gate_leg, outbox in zip(plan.legs, messages, strict=True):
+                leg_id = _manual_leg_id(gate_leg)
+                exchange_order_id = _manual_exchange_order_id(gate_leg)
+                session.add(_order_leg_row(intent, gate_leg, leg_id=leg_id))
+                session.add(
+                    _exchange_order_row(
+                        intent,
+                        gate_leg,
+                        exchange_order_id=exchange_order_id,
+                        leg_id=leg_id,
+                    )
+                )
+                session.add(_outbox_row(outbox))
+
+
+class SqlAlchemyPreSendPayloadStore:  # pragma: no cover - PostgreSQL integration lane
+    """Load and cryptographically verify one canonical pre-send envelope."""
+
+    __slots__ = ("_sessions",)
+
+    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+        self._sessions = sessions
+
+    async def get(self, payload_ref: str) -> ManualPreSendEnvelope | None:
+        try:
+            async with self._sessions() as session:
+                row = await session.get(ManualOrderPayloadRow, payload_ref)
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+        if row is None:
+            return None
+        envelope = _verified_payload_envelope(row)
+        if row.payload_ref != payload_ref:
+            raise PersistenceContractError("persisted_payload_corrupt")
+        return envelope
+
+
+class SqlAlchemyReservationValidator:  # pragma: no cover - PostgreSQL integration lane
+    """Lock and validate the exact still-active reservation before submission."""
+
+    __slots__ = ("_sessions",)
+
+    def __init__(self, sessions: async_sessionmaker[AsyncSession]) -> None:
+        self._sessions = sessions
+
+    async def validate(
+        self,
+        *,
+        reservation_id: str,
+        preview_id: str,
+        request: RiskRequest,
+        snapshot: RiskSnapshot,
+    ) -> bool:
+        try:
+            async with self._sessions() as session, session.begin():
+                row = await session.get(
+                    RiskReservationRow,
+                    reservation_id,
+                    with_for_update=True,
+                )
+                if row is None:
+                    return False
+                payload = await session.scalar(
+                    select(ManualOrderPayloadRow).where(
+                        ManualOrderPayloadRow.intent_id == row.intent_id
+                    )
+                )
+                if payload is None:
+                    return False
+                try:
+                    envelope = _verified_payload_envelope(payload)
+                except PersistenceContractError:
+                    return False
+                exact = _reservation_matches(
+                    row,
+                    reservation_id,
+                    preview_id,
+                    request,
+                    envelope,
+                )
+                return exact and ManualRiskPolicy().evaluate(request, snapshot).allowed
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+
+class _SqlAlchemyLockedSendFence:
+    __slots__ = (
+        "_control_row",
+        "_message_row",
+        "_session",
+        "account",
+        "control",
+        "message",
+    )
+
+    def __init__(
+        self,
+        session: AsyncSession,
+        *,
+        message_row: OutboxMessageRow,
+        control_row: ExecutionControlRow,
+    ) -> None:
+        self._session = session
+        self._message_row = message_row
+        self._control_row = control_row
+        self.message = _message_from_row(message_row)
+        self.account = ExecutionAccount(
+            environment=control_row.environment,
+            hashed_account=control_row.hashed_account,
+        )
+        self.control = _control_from_row(control_row)
+
+    async def mark_submission_unknown(
+        self,
+        *,
+        reason: str,
+        occurred_at: datetime,
+    ) -> None:
+        await _record_submission_unknown_in_session(
+            self._session,
+            outbox=self._message_row,
+            control=self._control_row,
+            reason=reason,
+            occurred_at=occurred_at,
+        )
+        self.control = _control_from_row(self._control_row)
 
 
 class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integration lane
@@ -99,6 +326,19 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
             raise PersistenceContractError("positive_claim_lease_required")
         try:
             async with self._sessions() as session, session.begin():
+                predecessor = aliased(OutboxMessageRow)
+                predecessors_acked = or_(
+                    OutboxMessageRow.kind != OutboxKind.GATE_ORDER.value,
+                    ~exists(
+                        select(1).where(
+                            predecessor.intent_id == OutboxMessageRow.intent_id,
+                            predecessor.kind == OutboxKind.GATE_ORDER.value,
+                            predecessor.submission_sequence
+                            < OutboxMessageRow.submission_sequence,
+                            predecessor.state != OutboxState.ACKED.value,
+                        )
+                    ),
+                )
                 statement = (
                     select(OutboxMessageRow)
                     .where(
@@ -112,7 +352,59 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                                 OutboxMessageRow.claim_until.is_not(None),
                                 OutboxMessageRow.claim_until <= now,
                             ),
-                        )
+                        ),
+                        predecessors_acked,
+                    )
+                    .order_by(
+                        OutboxMessageRow.created_at,
+                        OutboxMessageRow.intent_id,
+                        OutboxMessageRow.submission_sequence,
+                        OutboxMessageRow.outbox_id,
+                    )
+                    .with_for_update(skip_locked=True)
+                    .limit(1)
+                )
+                row = await session.scalar(statement)
+                if row is None:
+                    return None
+                row.state = OutboxState.CLAIMED.value
+                row.claim_owner = owner
+                row.fencing_token += 1
+                row.claim_until = now + lease
+                row.attempt += 1
+                await session.flush()
+                return OutboxClaim(
+                    outbox_id=row.outbox_id,
+                    claim_owner=owner,
+                    fencing_token=row.fencing_token,
+                    claim_until=row.claim_until,
+                )
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+    async def claim_unknown_in_flight(
+        self,
+        owner: str,
+        *,
+        now: datetime,
+        lease: timedelta,
+    ) -> OutboxClaim | None:
+        """Fence an expired unknown row for read-only reconciliation only."""
+        _require_utc(now)
+        if lease <= timedelta(0):
+            raise PersistenceContractError("positive_claim_lease_required")
+        try:
+            async with self._sessions() as session, session.begin():
+                statement = (
+                    select(OutboxMessageRow)
+                    .where(
+                        OutboxMessageRow.state == OutboxState.UNKNOWN_IN_FLIGHT.value,
+                        OutboxMessageRow.fixed_request_expiry.is_not(None),
+                        OutboxMessageRow.fixed_request_expiry <= now,
+                        or_(
+                            OutboxMessageRow.claim_until.is_(None),
+                            OutboxMessageRow.claim_until <= now,
+                        ),
                     )
                     .order_by(OutboxMessageRow.created_at, OutboxMessageRow.outbox_id)
                     .with_for_update(skip_locked=True)
@@ -121,7 +413,6 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                 row = await session.scalar(statement)
                 if row is None:
                     return None
-                row.state = OutboxState.CLAIMED.value
                 row.claim_owner = owner
                 row.fencing_token += 1
                 row.claim_until = now + lease
@@ -159,17 +450,205 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                     raise OutboxNotFoundError("outbox_not_found")
                 _require_row_claim(row, claim, now)
                 if row.exposure_increasing and _row_authority(row) != current_authority:
-                    row.state = OutboxState.POISON.value
-                    row.poison_reason = "authority_epoch_mismatch"
-                    row.claim_owner = None
-                    row.claim_until = None
+                    await _poison_exposure_attempt(
+                        session,
+                        row,
+                        reason="authority_epoch_mismatch",
+                        now=now,
+                    )
                     await session.flush()
                     return None
                 row.state = OutboxState.UNKNOWN_IN_FLIGHT.value
                 row.fixed_request_expiry = fixed_request_expiry
+                row.request_started_at = now
+                await _mark_linked_submission_unknown(session, row, now=now)
                 await session.flush()
                 return _message_from_row(row)
         except OutboxNotFoundError, StaleClaimError:
+            raise
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+    async def verify_send_fence(
+        self,
+        claim: OutboxClaim,
+        *,
+        expected_authority: AuthorityEpochs,
+        now: datetime,
+    ) -> bool:
+        """Row-lock and verify every durable condition immediately before send."""
+        _require_utc(now)
+        try:
+            async with self._sessions() as session, session.begin():
+                row = await session.get(
+                    OutboxMessageRow,
+                    claim.outbox_id,
+                    with_for_update=True,
+                )
+                if row is None:
+                    raise OutboxNotFoundError("outbox_not_found")
+                if (
+                    row.state != OutboxState.UNKNOWN_IN_FLIGHT.value
+                    or row.claim_owner != claim.claim_owner
+                    or row.fencing_token != claim.fencing_token
+                    or row.claim_until is None
+                    or row.claim_until <= now
+                    or row.fixed_request_expiry is None
+                    or row.fixed_request_expiry <= now
+                ):
+                    return False
+                if _row_authority(row) != expected_authority:
+                    await _poison_exposure_attempt(
+                        session,
+                        row,
+                        reason="authority_epoch_mismatch",
+                        now=now,
+                    )
+                    await session.flush()
+                    return False
+                return True
+        except OutboxNotFoundError:
+            raise
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+    @asynccontextmanager
+    async def hold_send_fence(
+        self,
+        claim: OutboxClaim,
+        *,
+        expected_authority: AuthorityEpochs,
+        now: datetime,
+        capability: OrderAuthorityCapability,
+    ) -> AsyncIterator[LockedSendFence | None]:
+        """Hold account, control, intent, reservation, and outbox locks through POST."""
+        require_order_authority(capability)
+        _require_utc(now)
+        try:
+            async with self._sessions() as session, session.begin():
+                seed = await session.get(OutboxMessageRow, claim.outbox_id)
+                if seed is None:
+                    raise OutboxNotFoundError("outbox_not_found")
+                await _lock_account_for_intent(session, seed.intent_id)
+                intent = await session.get(
+                    OrderIntentRow,
+                    seed.intent_id,
+                    with_for_update=True,
+                )
+                if intent is None:
+                    raise PersistenceContractError("intent_not_found")
+                control = await session.scalar(
+                    select(ExecutionControlRow)
+                    .where(
+                        ExecutionControlRow.environment == intent.environment,
+                        ExecutionControlRow.hashed_account == intent.hashed_account,
+                    )
+                    .with_for_update()
+                )
+                if control is None:
+                    yield None
+                    return
+                if seed.exposure_increasing:
+                    reservation = await session.scalar(
+                        select(RiskReservationRow)
+                        .where(RiskReservationRow.intent_id == seed.intent_id)
+                        .with_for_update()
+                    )
+                    if reservation is None or reservation.state not in {
+                        "ACTIVE",
+                        "SUBMITTED",
+                    }:
+                        yield None
+                        return
+                row = await session.get(
+                    OutboxMessageRow,
+                    claim.outbox_id,
+                    with_for_update=True,
+                )
+                if row is None:
+                    raise OutboxNotFoundError("outbox_not_found")
+                if not _sql_send_fence_is_live(row, claim, now):
+                    yield None
+                    return
+                if _row_authority(row) != expected_authority:
+                    if row.exposure_increasing:
+                        await _poison_exposure_attempt(
+                            session,
+                            row,
+                            reason="authority_epoch_mismatch",
+                            now=now,
+                        )
+                        await session.flush()
+                    yield None
+                    return
+                if row.exposure_increasing and (
+                    _control_authority(control) != expected_authority
+                    or control.state != ExecutionControlState.RUNNING.value
+                    or (
+                        intent.environment == "LIVE"
+                        and control.live_state != "UNLOCKED"
+                    )
+                ):
+                    yield None
+                    return
+                yield _SqlAlchemyLockedSendFence(
+                    session,
+                    message_row=row,
+                    control_row=control,
+                )
+        except OutboxNotFoundError:
+            raise
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+    async def record_submission_unknown(
+        self,
+        claim: OutboxClaim,
+        *,
+        reason: str,
+        occurred_at: datetime,
+        capability: OrderAuthorityCapability,
+    ) -> None:
+        """Idempotently pause the account after an uncertain external POST."""
+        require_order_authority(capability)
+        _require_utc(occurred_at)
+        try:
+            async with self._sessions() as session, session.begin():
+                seed = await session.get(OutboxMessageRow, claim.outbox_id)
+                if seed is None:
+                    raise OutboxNotFoundError("outbox_not_found")
+                await _lock_account_for_intent(session, seed.intent_id)
+                intent = await session.get(
+                    OrderIntentRow,
+                    seed.intent_id,
+                    with_for_update=True,
+                )
+                if intent is None:
+                    raise PersistenceContractError("intent_not_found")
+                control = await session.scalar(
+                    select(ExecutionControlRow)
+                    .where(
+                        ExecutionControlRow.environment == intent.environment,
+                        ExecutionControlRow.hashed_account == intent.hashed_account,
+                    )
+                    .with_for_update()
+                )
+                row = await session.get(
+                    OutboxMessageRow,
+                    claim.outbox_id,
+                    with_for_update=True,
+                )
+                if control is None or row is None:
+                    raise PersistenceContractError("execution_control_not_found")
+                await _record_submission_unknown_in_session(
+                    session,
+                    outbox=row,
+                    control=control,
+                    reason=reason,
+                    occurred_at=occurred_at,
+                )
+                await session.flush()
+        except OutboxNotFoundError:
             raise
         except SQLAlchemyError:
             raise RepositoryUnavailableError("repository_unavailable") from None
@@ -197,9 +676,164 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                     or row.fencing_token != claim.fencing_token
                 ):
                     raise StaleClaimError("stale_claim")
-                row.state = OutboxState.ACKED.value
-                row.acked_at = now
-                row.external_reference = result.external_reference
+                if _is_linked_gate_order(row):
+                    gate_result = _require_bound_gate_result(
+                        row,
+                        result,
+                        disposition=GateOrderDisposition.ACCEPTED,
+                    )
+                    await _lock_account_for_intent(session, row.intent_id)
+                    intent, reservation, order, leg, siblings = await _lock_gate_context(
+                        session,
+                        row,
+                    )
+                    await _persist_gate_result(
+                        session,
+                        intent=intent,
+                        order=order,
+                        leg=leg,
+                        result=gate_result,
+                        now=now,
+                    )
+                    _mark_outbox_acked(row, result.external_reference, now=now)
+                    if gate_result.venue_state is GateVenueState.FAILED:
+                        await _terminate_later_gate_siblings(
+                            session,
+                            row,
+                            siblings,
+                            now=now,
+                        )
+                        _set_intent_state(intent, "PAUSED", now=now)
+                    else:
+                        await _advance_intent_after_gate_accept(
+                            session,
+                            intent,
+                            row,
+                            siblings,
+                            result=gate_result,
+                            now=now,
+                        )
+                    _preserve_submitted_reservation(reservation)
+                else:
+                    _mark_outbox_acked(row, result.external_reference, now=now)
+                    await _lock_account_for_intent(session, row.intent_id)
+                    generic_reservation = await session.scalar(
+                        select(RiskReservationRow)
+                        .where(RiskReservationRow.intent_id == row.intent_id)
+                        .with_for_update()
+                    )
+                    if (
+                        generic_reservation is not None
+                        and generic_reservation.state == "ACTIVE"
+                    ):
+                        generic_reservation.state = "SUBMITTED"
+                await session.flush()
+        except OutboxNotFoundError, StaleClaimError:
+            raise
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+    async def reject_definitively(
+        self,
+        claim: OutboxClaim,
+        result: SendReceipt,
+        *,
+        now: datetime,
+    ) -> None:
+        """Persist one proven Gate rejection and terminate every unsubmitted sibling."""
+        _require_utc(now)
+        try:
+            async with self._sessions() as session, session.begin():
+                row = await session.get(
+                    OutboxMessageRow,
+                    claim.outbox_id,
+                    with_for_update=True,
+                )
+                if row is None:
+                    raise OutboxNotFoundError("outbox_not_found")
+                if (
+                    row.state != OutboxState.UNKNOWN_IN_FLIGHT.value
+                    or row.claim_owner != claim.claim_owner
+                    or row.fencing_token != claim.fencing_token
+                ):
+                    raise StaleClaimError("stale_claim")
+                if not _is_linked_gate_order(row):
+                    raise PersistenceContractError("linked_gate_order_required")
+                gate_result = _require_bound_gate_result(
+                    row,
+                    result,
+                    disposition=GateOrderDisposition.REJECTED,
+                )
+                await _lock_account_for_intent(session, row.intent_id)
+                intent, reservation, order, leg, siblings = await _lock_gate_context(
+                    session,
+                    row,
+                )
+                prior_exposure = await _has_prior_accepted_exposure(
+                    session,
+                    row,
+                    siblings,
+                )
+                if reservation is not None and reservation.state == "SUBMITTED":
+                    prior_exposure = True
+                await _persist_gate_result(
+                    session,
+                    intent=intent,
+                    order=order,
+                    leg=leg,
+                    result=gate_result,
+                    now=now,
+                )
+                _mark_outbox_acked(row, result.external_reference, now=now)
+                await _terminate_later_gate_siblings(
+                    session,
+                    row,
+                    siblings,
+                    now=now,
+                )
+                if prior_exposure:
+                    _set_intent_state(intent, "PAUSED", now=now)
+                    _preserve_submitted_reservation(reservation)
+                else:
+                    _set_intent_state(intent, "FAILED", now=now)
+                    _release_reservation(reservation, now=now)
+                await session.flush()
+        except OutboxNotFoundError, StaleClaimError:
+            raise
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+    async def poison_unknown_in_flight(
+        self,
+        claim: OutboxClaim,
+        *,
+        reason: str,
+        now: datetime,
+    ) -> None:
+        _require_utc(now)
+        if not isinstance(reason, str) or _SAFE_REASON.fullmatch(reason) is None:
+            raise PersistenceContractError("safe_poison_reason_required")
+        try:
+            async with self._sessions() as session, session.begin():
+                row = await session.get(
+                    OutboxMessageRow,
+                    claim.outbox_id,
+                    with_for_update=True,
+                )
+                if row is None:
+                    raise OutboxNotFoundError("outbox_not_found")
+                if (
+                    row.state != OutboxState.UNKNOWN_IN_FLIGHT.value
+                    or row.claim_owner != claim.claim_owner
+                    or row.fencing_token != claim.fencing_token
+                ):
+                    raise StaleClaimError("stale_claim")
+                await _poison_exposure_attempt(
+                    session,
+                    row,
+                    reason=reason,
+                    now=now,
+                )
                 await session.flush()
         except OutboxNotFoundError, StaleClaimError:
             raise
@@ -231,6 +865,899 @@ def validate_intent_outbox_pair(intent: OrderIntentRecord, message: OutboxMessag
         intent.strategy_version_id is None or intent.dataset_snapshot_id is None
     ):
         raise PersistenceContractError("automated_provenance_required")
+
+
+def validate_intent_outbox_envelope(
+    intent: OrderIntentRecord,
+    message: OutboxMessage | tuple[OutboxMessage, ...],
+    envelope: ManualPreSendEnvelope,
+) -> None:
+    """Reject every incomplete or cross-bound manual persistence tuple."""
+    _validated_manual_gate_plan(intent, message, envelope)
+
+
+def _validated_manual_gate_plan(
+    intent: OrderIntentRecord,
+    message: OutboxMessage | tuple[OutboxMessage, ...],
+    envelope: ManualPreSendEnvelope,
+) -> tuple[tuple[OutboxMessage, ...], VerifiedManualGatePlan]:
+    messages = _normalize_outbox_messages(message)
+    for outbox in messages:
+        validate_intent_outbox_pair(intent, outbox)
+    if not isinstance(envelope, ManualPreSendEnvelope):
+        raise PersistenceContractError("manual_pre_send_envelope_required")
+    try:
+        envelope.verify()
+        plan = build_manual_gate_plan(envelope)
+        common_bindings = (
+            intent.source_type == "MANUAL",
+            envelope.intent_id == intent.intent_id,
+            envelope.authority == intent.authority,
+            envelope.environment.value == intent.environment,
+            envelope.hashed_account == intent.hashed_account,
+            envelope.market.value == intent.market_type,
+            envelope.symbol == intent.symbol,
+            envelope.base_asset == intent.base_asset,
+            envelope.direction.value == intent.direction,
+            envelope.risk_request.symbol == intent.symbol,
+            envelope.risk_request.base_asset == intent.base_asset,
+            decimal_from(intent.budget_usdt) == envelope.preview.budget,
+            decimal_from(intent.planned_loss)
+            == max(
+                envelope.risk_request.planned_loss,
+                envelope.risk_request.gap_stressed_loss,
+            ),
+        )
+    except Exception:
+        raise PersistenceContractError("intent_outbox_envelope_mismatch") from None
+    if not all(common_bindings):
+        raise PersistenceContractError("intent_outbox_envelope_mismatch")
+    if len(messages) != len(plan.legs) or not messages:
+        raise PersistenceContractError("complete_ordered_gate_plan_required")
+    for index, (outbox, gate_leg) in enumerate(zip(messages, plan.legs, strict=True)):
+        exact_binding = (
+            outbox.kind is OutboxKind.GATE_ORDER,
+            outbox.exposure_increasing is True,
+            outbox.intent_id == intent.intent_id,
+            outbox.payload_ref == envelope.payload_ref,
+            outbox.authority == intent.authority,
+        )
+        if not all(exact_binding):
+            raise PersistenceContractError("intent_outbox_envelope_mismatch")
+        exact_order = (
+            outbox.submission_sequence == index == gate_leg.index,
+            outbox.exchange_order_id == _manual_exchange_order_id(gate_leg),
+        )
+        if not all(exact_order):
+            raise PersistenceContractError("complete_ordered_gate_plan_required")
+    if len({outbox.outbox_id for outbox in messages}) != len(messages) or len(
+        {outbox.idempotency_key for outbox in messages}
+    ) != len(messages):
+        raise PersistenceContractError("complete_ordered_gate_plan_required")
+    return messages, plan
+
+
+def _normalize_outbox_messages(
+    value: OutboxMessage | tuple[OutboxMessage, ...],
+) -> tuple[OutboxMessage, ...]:
+    if isinstance(value, OutboxMessage):
+        return (value,)
+    if not isinstance(value, tuple) or not value or any(
+        not isinstance(message, OutboxMessage) for message in value
+    ):
+        raise PersistenceContractError("intent_outbox_pair_required")
+    return value
+
+
+def _account_lock_key(environment: str, hashed_account: str) -> int:
+    material = f"{environment}\0{hashed_account}".encode()
+    return int.from_bytes(hashlib.sha256(material).digest()[:8], "big", signed=True)
+
+
+def _sql_send_fence_is_live(
+    row: OutboxMessageRow,
+    claim: OutboxClaim,
+    now: datetime,
+) -> bool:
+    return (
+        row.state == OutboxState.UNKNOWN_IN_FLIGHT.value
+        and row.claim_owner == claim.claim_owner
+        and row.fencing_token == claim.fencing_token
+        and row.claim_until is not None
+        and row.claim_until > now
+        and row.fixed_request_expiry is not None
+        and row.fixed_request_expiry > now
+    )
+
+
+def _control_authority(row: ExecutionControlRow) -> AuthorityEpochs:
+    return AuthorityEpochs(
+        execution_attestation_id=row.execution_attestation_id,
+        live_epoch=row.live_epoch,
+        risk_policy_epoch=row.risk_policy_epoch,
+    )
+
+
+def _control_from_row(row: ExecutionControlRow) -> ExecutionControl:
+    return ExecutionControl(
+        account=ExecutionAccount(
+            environment=row.environment,
+            hashed_account=row.hashed_account,
+        ),
+        state=ExecutionControlState(row.state),
+        live_state=row.live_state,
+        authority=_control_authority(row),
+        incident_epoch=row.incident_epoch,
+        reason=row.reason,
+        version=row.version,
+        updated_at=row.updated_at,
+    )
+
+
+async def _record_submission_unknown_in_session(
+    session: AsyncSession,
+    *,
+    outbox: OutboxMessageRow,
+    control: ExecutionControlRow,
+    reason: str,
+    occurred_at: datetime,
+) -> None:
+    if not isinstance(reason, str) or _SAFE_REASON.fullmatch(reason) is None:
+        raise PersistenceContractError("safe_incident_reason_required")
+    occurred = ensure_utc(occurred_at)
+    correlation_ref = "sha256:" + hashlib.sha256(
+        f"outbox:{outbox.outbox_id}".encode("ascii")
+    ).hexdigest()
+    existing = await session.scalar(
+        select(ExecutionIncidentRow)
+        .where(
+            ExecutionIncidentRow.execution_control_id
+            == control.execution_control_id,
+            ExecutionIncidentRow.correlation_ref == correlation_ref,
+            ExecutionIncidentRow.reason == reason,
+        )
+        .with_for_update()
+    )
+    if existing is not None:
+        return
+    paused = pause_new_exposure(
+        _control_from_row(control),
+        reason=reason,
+        occurred_at=occurred,
+    )
+    control.state = paused.state.value
+    control.incident_epoch = paused.incident_epoch
+    control.reason = paused.reason
+    control.version = paused.version
+    control.updated_at = paused.updated_at
+    session.add(
+        ExecutionIncidentRow(
+            incident_id=str(
+                uuid5(
+                    NAMESPACE_URL,
+                    "money-pipe:execution-incident:"
+                    f"{control.execution_control_id}:{correlation_ref}:{reason}",
+                )
+            ),
+            execution_control_id=control.execution_control_id,
+            correlation_ref=correlation_ref,
+            reason=reason,
+            state="OPEN",
+            opened_at=occurred,
+            resolved_at=None,
+        )
+    )
+
+
+async def _lock_account_for_intent(
+    session: AsyncSession,
+    intent_id: str,
+) -> None:
+    intent = await session.get(OrderIntentRow, intent_id)
+    if intent is None:
+        raise PersistenceContractError("intent_not_found")
+    await session.execute(
+        select(
+            func.pg_advisory_xact_lock(_account_lock_key(intent.environment, intent.hashed_account))
+        )
+    )
+
+
+async def _fail_exposure_intent(
+    session: AsyncSession,
+    outbox: OutboxMessageRow,
+    *,
+    now: datetime,
+) -> None:
+    if not outbox.exposure_increasing:
+        return
+    intent = await session.scalar(
+        select(OrderIntentRow).where(OrderIntentRow.intent_id == outbox.intent_id).with_for_update()
+    )
+    if intent is None:
+        raise PersistenceContractError("intent_not_found")
+    if intent.state in ACTIVE_INTENT_STATES:
+        intent.state = "FAILED"
+        intent.version += 1
+        intent.updated_at = now
+
+
+async def _mark_linked_submission_unknown(
+    session: AsyncSession,
+    outbox: OutboxMessageRow,
+    *,
+    now: datetime,
+) -> None:
+    if outbox.kind != OutboxKind.GATE_ORDER.value or outbox.exchange_order_id is None:
+        return
+    order = await session.get(
+        ExchangeOrderRow,
+        outbox.exchange_order_id,
+        with_for_update=True,
+    )
+    if order is None or order.intent_id != outbox.intent_id or order.leg_id is None:
+        raise PersistenceContractError("linked_exchange_order_required")
+    leg = await session.get(OrderLegRow, order.leg_id, with_for_update=True)
+    intent = await session.get(OrderIntentRow, outbox.intent_id, with_for_update=True)
+    if leg is None or intent is None or leg.intent_id != outbox.intent_id:
+        raise PersistenceContractError("linked_order_leg_required")
+    if order.state not in ("CREATED", "SUBMITTING") or leg.state not in (
+        "PLANNED",
+        "SUBMITTING",
+    ):
+        raise PersistenceContractError("linked_submission_state_mismatch")
+    if intent.state == "PERSISTED":
+        intent.state = "SUBMITTING"
+        intent.version += 1
+        intent.updated_at = now
+    elif intent.state not in ("SUBMITTING", "WORKING", "PARTIALLY_FILLED"):
+        raise PersistenceContractError("linked_intent_state_mismatch")
+    leg.state = "SUBMITTING"
+    order.state = "UNKNOWN_IN_FLIGHT"
+
+
+def _is_linked_gate_order(row: OutboxMessageRow) -> bool:
+    return row.kind == OutboxKind.GATE_ORDER.value and row.exchange_order_id is not None
+
+
+def _require_bound_gate_result(
+    row: OutboxMessageRow,
+    receipt: SendReceipt,
+    *,
+    disposition: GateOrderDisposition,
+) -> GateOrderResult:
+    result = getattr(receipt, "gate_order_result", None)
+    if not isinstance(result, GateOrderResult):
+        raise PersistenceContractError("gate_order_result_required")
+    if result.disposition is not disposition:
+        code = (
+            "accepted_gate_result_required"
+            if disposition is GateOrderDisposition.ACCEPTED
+            else "rejected_gate_result_required"
+        )
+        raise PersistenceContractError(code)
+    if (
+        not isinstance(receipt.external_reference, str)
+        or receipt.external_reference != result.result_hash
+    ):
+        raise PersistenceContractError("gate_result_reference_mismatch")
+    if result.exchange_order_id != row.exchange_order_id:
+        raise PersistenceContractError("gate_result_binding_mismatch")
+    return result
+
+
+async def _lock_gate_context(
+    session: AsyncSession,
+    row: OutboxMessageRow,
+) -> tuple[
+    OrderIntentRow,
+    RiskReservationRow,
+    ExchangeOrderRow,
+    OrderLegRow,
+    tuple[OutboxMessageRow, ...],
+]:
+    intent = await session.get(OrderIntentRow, row.intent_id, with_for_update=True)
+    reservation = await session.scalar(
+        select(RiskReservationRow)
+        .where(RiskReservationRow.intent_id == row.intent_id)
+        .with_for_update()
+    )
+    siblings = tuple(
+        await session.scalars(
+            select(OutboxMessageRow)
+            .where(
+                OutboxMessageRow.intent_id == row.intent_id,
+                OutboxMessageRow.kind == OutboxKind.GATE_ORDER.value,
+            )
+            .order_by(OutboxMessageRow.submission_sequence, OutboxMessageRow.outbox_id)
+            .with_for_update()
+        )
+    )
+    if intent is None:
+        raise PersistenceContractError("intent_not_found")
+    if reservation is None:
+        raise PersistenceContractError("risk_reservation_not_found")
+    if not any(sibling.outbox_id == row.outbox_id for sibling in siblings):
+        raise PersistenceContractError("linked_gate_outbox_required")
+    sequences = tuple(sibling.submission_sequence for sibling in siblings)
+    if len(sequences) != len(set(sequences)):
+        raise PersistenceContractError("linked_submission_sequence_corrupt")
+    if row.exchange_order_id is None:
+        raise PersistenceContractError("linked_exchange_order_required")
+    order = await session.get(
+        ExchangeOrderRow,
+        row.exchange_order_id,
+        with_for_update=True,
+    )
+    if order is None or order.intent_id != row.intent_id or order.leg_id is None:
+        raise PersistenceContractError("linked_exchange_order_required")
+    leg = await session.get(OrderLegRow, order.leg_id, with_for_update=True)
+    if leg is None or leg.intent_id != row.intent_id:
+        raise PersistenceContractError("linked_order_leg_required")
+    return intent, reservation, order, leg, siblings
+
+
+async def _persist_gate_result(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    order: ExchangeOrderRow,
+    leg: OrderLegRow,
+    result: GateOrderResult,
+    now: datetime,
+) -> None:
+    if (
+        result.exchange_order_id != order.exchange_order_id
+        or result.client_text != order.client_text
+        or result.logical_submission_hash != order.logical_submission_hash
+        or result.requested_quantity != order.quantity
+        or leg.requested_quantity != order.quantity
+    ):
+        raise PersistenceContractError("gate_result_binding_mismatch")
+    if order.gate_order_id is not None and order.gate_order_id != result.gate_order_id:
+        raise PersistenceContractError("gate_order_identity_conflict")
+    if result.cumulative_fill < leg.filled_quantity:
+        raise PersistenceContractError("gate_result_fill_regression")
+
+    existing_fills: dict[str, FillRow] = {}
+    if result.fill_ids:
+        existing_fills = {
+            fill.gate_trade_id: fill
+            for fill in await session.scalars(
+                select(FillRow)
+                .where(
+                    FillRow.environment == intent.environment,
+                    FillRow.hashed_account == intent.hashed_account,
+                    FillRow.gate_trade_id.in_(result.fill_ids),
+                )
+                .with_for_update()
+            )
+        }
+    for fill in result.fills:
+        existing = existing_fills.get(fill.gate_trade_id)
+        if existing is not None and not _fill_matches_gate_result(
+            existing,
+            fill,
+            intent=intent,
+            order=order,
+        ):
+            raise PersistenceContractError("fill_identity_conflict")
+
+    next_version = order.version + 1
+    session.add(
+        ExchangeOrderUpdateRow(
+            order_update_id=str(
+                uuid5(
+                    NAMESPACE_URL,
+                    "money-pipe:gate-order-update:"
+                    + order.exchange_order_id
+                    + ":"
+                    + result.result_hash,
+                )
+            ),
+            exchange_order_id=order.exchange_order_id,
+            exchange_update_id=result.result_hash,
+            exchange_version=next_version,
+            state=result.venue_state.value,
+            cumulative_fill=result.cumulative_fill,
+            event_at=now,
+        )
+    )
+    for fill in result.fills:
+        if fill.gate_trade_id not in existing_fills:
+            session.add(
+                _fill_row(
+                    fill,
+                    intent=intent,
+                    order=order,
+                    now=now,
+                )
+            )
+
+    order.gate_order_id = result.gate_order_id
+    order.state = _exchange_order_state(result)
+    order.version = next_version
+    leg.filled_quantity = result.cumulative_fill
+    leg.owned_quantity = max(
+        Decimal(0),
+        result.cumulative_fill - leg.exited_quantity,
+    )
+    if result.cumulative_fill == result.requested_quantity:
+        leg.state = "FILLED"
+    elif result.cumulative_fill > 0:
+        leg.state = "PARTIALLY_FILLED"
+    elif result.disposition is GateOrderDisposition.REJECTED:
+        leg.state = "FAILED"
+    else:
+        leg.state = "WORKING"
+
+
+def _exchange_order_state(result: GateOrderResult) -> str:
+    if result.venue_state in (
+        GateVenueState.FAILED,
+        GateVenueState.HTTP_REJECTED,
+        GateVenueState.SIGNING_REJECTED,
+    ):
+        return "FAILED"
+    if result.cumulative_fill == result.requested_quantity:
+        return "FILLED"
+    if result.cumulative_fill > 0:
+        return "PARTIALLY_FILLED"
+    return "WORKING"
+
+
+def _fill_row(
+    fill: NormalizedGateFill,
+    *,
+    intent: OrderIntentRow,
+    order: ExchangeOrderRow,
+    now: datetime,
+) -> FillRow:
+    return FillRow(
+        fill_id=str(
+            uuid5(
+                NAMESPACE_URL,
+                "money-pipe:gate-fill:"
+                + intent.environment
+                + ":"
+                + intent.hashed_account
+                + ":"
+                + fill.gate_trade_id,
+            )
+        ),
+        environment=intent.environment,
+        hashed_account=intent.hashed_account,
+        gate_trade_id=fill.gate_trade_id,
+        exchange_order_id=order.exchange_order_id,
+        intent_id=intent.intent_id,
+        price=fill.price,
+        quantity=fill.quantity,
+        fee_amount=fill.fee_amount,
+        fee_currency=fill.fee_currency,
+        event_at=_gate_event_datetime(fill.event_time),
+        received_at=now,
+    )
+
+
+def _fill_matches_gate_result(
+    row: FillRow,
+    fill: NormalizedGateFill,
+    *,
+    intent: OrderIntentRow,
+    order: ExchangeOrderRow,
+) -> bool:
+    return (
+        row.environment == intent.environment
+        and row.hashed_account == intent.hashed_account
+        and row.gate_trade_id == fill.gate_trade_id
+        and row.exchange_order_id == order.exchange_order_id
+        and row.intent_id == intent.intent_id
+        and row.price == fill.price
+        and row.quantity == fill.quantity
+        and row.fee_amount == fill.fee_amount
+        and row.fee_currency == fill.fee_currency
+        and row.event_at == _gate_event_datetime(fill.event_time)
+    )
+
+
+def _gate_event_datetime(value: Decimal) -> datetime:
+    try:
+        whole_seconds = int(value)
+        microseconds = int((value - Decimal(whole_seconds)) * Decimal(1_000_000))
+        return datetime.fromtimestamp(whole_seconds, tz=UTC) + timedelta(
+            microseconds=microseconds
+        )
+    except OverflowError, OSError, ValueError:
+        raise PersistenceContractError("gate_fill_event_time_out_of_range") from None
+
+
+def _mark_outbox_acked(
+    row: OutboxMessageRow,
+    external_reference: str,
+    *,
+    now: datetime,
+) -> None:
+    row.state = OutboxState.ACKED.value
+    row.acked_at = now
+    row.external_reference = external_reference
+
+
+async def _advance_intent_after_gate_accept(
+    session: AsyncSession,
+    intent: OrderIntentRow,
+    current: OutboxMessageRow,
+    siblings: tuple[OutboxMessageRow, ...],
+    *,
+    result: GateOrderResult,
+    now: datetime,
+) -> None:
+    del current, result
+    total_requested = Decimal(0)
+    total_filled = Decimal(0)
+    for sibling in siblings:
+        if sibling.exchange_order_id is None:
+            raise PersistenceContractError("linked_exchange_order_required")
+        order = await session.get(
+            ExchangeOrderRow,
+            sibling.exchange_order_id,
+            with_for_update=True,
+        )
+        if order is None or order.intent_id != intent.intent_id or order.leg_id is None:
+            raise PersistenceContractError("linked_exchange_order_required")
+        leg = await session.get(OrderLegRow, order.leg_id, with_for_update=True)
+        if leg is None or leg.intent_id != intent.intent_id:
+            raise PersistenceContractError("linked_order_leg_required")
+        total_requested += leg.requested_quantity
+        total_filled += leg.filled_quantity
+    partially_filled = Decimal(0) < total_filled < total_requested
+    _set_intent_state(
+        intent,
+        "PARTIALLY_FILLED" if partially_filled else "WORKING",
+        now=now,
+    )
+
+
+async def _has_prior_accepted_exposure(
+    session: AsyncSession,
+    current: OutboxMessageRow,
+    siblings: tuple[OutboxMessageRow, ...],
+) -> bool:
+    for sibling in siblings:
+        if sibling.submission_sequence >= current.submission_sequence:
+            continue
+        if sibling.state != OutboxState.ACKED.value or sibling.exchange_order_id is None:
+            continue
+        order = await session.get(
+            ExchangeOrderRow,
+            sibling.exchange_order_id,
+            with_for_update=True,
+        )
+        if order is None or order.intent_id != current.intent_id:
+            raise PersistenceContractError("linked_exchange_order_required")
+        if order.gate_order_id is not None or order.state in (
+            "WORKING",
+            "PARTIALLY_FILLED",
+            "FILLED",
+        ):
+            return True
+        if order.leg_id is not None:
+            leg = await session.get(OrderLegRow, order.leg_id, with_for_update=True)
+            if leg is None or leg.intent_id != current.intent_id:
+                raise PersistenceContractError("linked_order_leg_required")
+            if leg.owned_quantity > 0:
+                return True
+    return False
+
+
+async def _poison_exposure_attempt(
+    session: AsyncSession,
+    row: OutboxMessageRow,
+    *,
+    reason: str,
+    now: datetime,
+) -> None:
+    await _lock_account_for_intent(session, row.intent_id)
+    if not _is_linked_gate_order(row):
+        row.state = OutboxState.POISON.value
+        row.poison_reason = reason
+        row.claim_owner = None
+        row.claim_until = None
+        await _fail_exposure_intent(session, row, now=now)
+        reservation = await session.scalar(
+            select(RiskReservationRow)
+            .where(RiskReservationRow.intent_id == row.intent_id)
+            .with_for_update()
+        )
+        if reservation is not None and reservation.state == "ACTIVE":
+            reservation.state = "RELEASED"
+            reservation.released_at = now
+        return
+
+    intent, reservation, order, leg, siblings = await _lock_gate_context(session, row)
+    prior_exposure = await _has_prior_accepted_exposure(session, row, siblings)
+    if (
+        reservation.state == "SUBMITTED"
+        or order.gate_order_id is not None
+        or leg.owned_quantity > 0
+    ):
+        prior_exposure = True
+    row.state = OutboxState.POISON.value
+    row.poison_reason = reason
+    row.claim_owner = None
+    row.claim_until = None
+    order.state = "FAILED" if leg.owned_quantity == 0 else "PARTIALLY_FILLED"
+    order.version += 1
+    leg.state = "FAILED" if leg.owned_quantity == 0 else "PARTIALLY_FILLED"
+    await _terminate_later_gate_siblings(
+        session,
+        row,
+        siblings,
+        now=now,
+        poison_reason="sibling_gate_blocked",
+    )
+    if prior_exposure:
+        _set_intent_state(intent, "PAUSED", now=now)
+        _preserve_submitted_reservation(reservation)
+    else:
+        _set_intent_state(intent, "FAILED", now=now)
+        _release_reservation(reservation, now=now)
+
+
+async def _terminate_later_gate_siblings(
+    session: AsyncSession,
+    current: OutboxMessageRow,
+    siblings: tuple[OutboxMessageRow, ...],
+    *,
+    now: datetime,
+    poison_reason: str = "sibling_gate_rejected",
+) -> None:
+    for sibling in siblings:
+        if sibling.submission_sequence <= current.submission_sequence:
+            continue
+        if sibling.state in (
+            OutboxState.UNKNOWN_IN_FLIGHT.value,
+            OutboxState.ACKED.value,
+        ):
+            raise PersistenceContractError("later_gate_submission_already_exposed")
+        if sibling.state != OutboxState.POISON.value:
+            sibling.state = OutboxState.POISON.value
+            sibling.poison_reason = poison_reason
+            sibling.claim_owner = None
+            sibling.claim_until = None
+        if sibling.exchange_order_id is None:
+            raise PersistenceContractError("linked_exchange_order_required")
+        order = await session.get(
+            ExchangeOrderRow,
+            sibling.exchange_order_id,
+            with_for_update=True,
+        )
+        if order is None or order.intent_id != current.intent_id or order.leg_id is None:
+            raise PersistenceContractError("linked_exchange_order_required")
+        leg = await session.get(OrderLegRow, order.leg_id, with_for_update=True)
+        if leg is None or leg.intent_id != current.intent_id:
+            raise PersistenceContractError("linked_order_leg_required")
+        order.state = "FAILED"
+        order.version += 1
+        leg.state = "FAILED"
+
+
+def _set_intent_state(intent: OrderIntentRow, state: str, *, now: datetime) -> None:
+    if intent.state != state:
+        intent.state = state
+        intent.version += 1
+        intent.updated_at = now
+
+
+def _preserve_submitted_reservation(reservation: RiskReservationRow | None) -> None:
+    if reservation is None:
+        raise PersistenceContractError("risk_reservation_not_found")
+    if reservation.state == "RELEASED":
+        raise PersistenceContractError("released_reservation_cannot_be_submitted")
+    reservation.state = "SUBMITTED"
+    reservation.released_at = None
+
+
+def _release_reservation(
+    reservation: RiskReservationRow | None,
+    *,
+    now: datetime,
+) -> None:
+    if reservation is None:
+        raise PersistenceContractError("risk_reservation_not_found")
+    if reservation.state == "SUBMITTED":
+        raise PersistenceContractError("submitted_reservation_cannot_be_released")
+    reservation.state = "RELEASED"
+    reservation.released_at = now
+
+
+def _snapshot_with_reserved_exposure(
+    snapshot: RiskSnapshot,
+    reservations: tuple[RiskReservationRow, ...],
+) -> RiskSnapshot:
+    worst_losses = tuple(max(row.planned_loss, row.gap_stressed_loss) for row in reservations)
+    return RiskSnapshot(
+        aggregate_open_risk=snapshot.aggregate_open_risk + sum(worst_losses, Decimal(0)),
+        spot_budget=snapshot.spot_budget
+        + sum((row.spot_budget for row in reservations), Decimal(0)),
+        futures_margin=snapshot.futures_margin
+        + sum((row.futures_margin for row in reservations), Decimal(0)),
+        futures_notional=snapshot.futures_notional
+        + sum((row.futures_notional for row in reservations), Decimal(0)),
+        manual_intents=snapshot.manual_intents + len(reservations),
+        external_or_orphaned=snapshot.external_or_orphaned,
+        daily_loss=snapshot.daily_loss,
+        drawdown=snapshot.drawdown,
+    )
+
+
+def _payload_row(
+    intent: OrderIntentRecord,
+    envelope: ManualPreSendEnvelope,
+) -> ManualOrderPayloadRow:
+    canonical = envelope.to_canonical_bytes()
+    return ManualOrderPayloadRow(
+        payload_ref=envelope.payload_ref,
+        intent_id=intent.intent_id,
+        payload_hash=envelope.payload_hash,
+        canonical_payload=canonical,
+        created_at=intent.created_at,
+    )
+
+
+def _execution_control_row(
+    envelope: ManualPreSendEnvelope,
+    *,
+    live_state: str,
+) -> ExecutionControlRow:
+    return ExecutionControlRow(
+        execution_control_id=str(
+            uuid5(
+                NAMESPACE_URL,
+                "money-pipe:execution-control:"
+                f"{envelope.environment.value}:{envelope.hashed_account}",
+            )
+        ),
+        environment=envelope.environment.value,
+        hashed_account=envelope.hashed_account,
+        execution_attestation_id=envelope.authority.execution_attestation_id,
+        live_state=live_state,
+        live_epoch=envelope.authority.live_epoch,
+        risk_policy_epoch=envelope.authority.risk_policy_epoch,
+        state=ExecutionControlState.RUNNING.value,
+        incident_epoch=0,
+        reason="initialized",
+        version=0,
+        updated_at=envelope.preview.created_at,
+    )
+
+
+def _reservation_row(
+    intent: OrderIntentRecord,
+    envelope: ManualPreSendEnvelope,
+) -> RiskReservationRow:
+    request = envelope.risk_request
+    return RiskReservationRow(
+        reservation_id=envelope.reservation_id,
+        intent_id=intent.intent_id,
+        preview_id=envelope.preview_id,
+        environment=envelope.environment.value,
+        hashed_account=envelope.hashed_account,
+        market_type=envelope.market.value,
+        owner_key=(request.base_asset if envelope.market.value == "SPOT" else request.symbol),
+        planned_loss=request.planned_loss,
+        gap_stressed_loss=request.gap_stressed_loss,
+        spot_budget=request.spot_budget,
+        futures_margin=request.futures_margin,
+        futures_notional=request.futures_notional,
+        leverage=request.leverage,
+        state="ACTIVE",
+        created_at=intent.created_at,
+        released_at=None,
+    )
+
+
+def _manual_leg_id(gate_leg: ManualGateLeg) -> str:
+    return str(
+        uuid5(
+            NAMESPACE_URL,
+            "money-pipe:manual-leg:" + gate_leg.identity.full_hash,
+        )
+    )
+
+
+def _manual_exchange_order_id(gate_leg: ManualGateLeg) -> str:
+    return str(
+        uuid5(
+            NAMESPACE_URL,
+            "money-pipe:manual-exchange-order:" + gate_leg.identity.full_hash,
+        )
+    )
+
+
+def _order_leg_row(
+    intent: OrderIntentRecord,
+    gate_leg: ManualGateLeg,
+    *,
+    leg_id: str,
+) -> OrderLegRow:
+    submission = gate_leg.identity.submission
+    return OrderLegRow(
+        leg_id=leg_id,
+        intent_id=intent.intent_id,
+        leg_type=submission.leg_type.value,
+        leg_index=gate_leg.index,
+        requested_quantity=submission.quantized_quantity,
+        filled_quantity=Decimal(0),
+        exited_quantity=Decimal(0),
+        owned_quantity=Decimal(0),
+        state="PLANNED",
+    )
+
+
+def _exchange_order_row(
+    intent: OrderIntentRecord,
+    gate_leg: ManualGateLeg,
+    *,
+    exchange_order_id: str,
+    leg_id: str,
+) -> ExchangeOrderRow:
+    identity = gate_leg.identity
+    submission = identity.submission
+    return ExchangeOrderRow(
+        exchange_order_id=exchange_order_id,
+        intent_id=intent.intent_id,
+        leg_id=leg_id,
+        exit_attempt_id=None,
+        client_text=identity.client_text,
+        logical_submission_hash=identity.full_hash,
+        logical_submission_bytes=identity.canonical_bytes,
+        gate_order_id=None,
+        side=submission.side.value,
+        action=submission.action.value,
+        price=submission.quantized_price,
+        quantity=submission.quantized_quantity,
+        state="CREATED",
+        version=0,
+        created_at=intent.created_at,
+    )
+
+
+def _reservation_matches(
+    row: RiskReservationRow,
+    reservation_id: str,
+    preview_id: str,
+    request: RiskRequest,
+    envelope: ManualPreSendEnvelope,
+) -> bool:
+    return (
+        row.state in ("ACTIVE", "SUBMITTED")
+        and row.reservation_id == reservation_id == envelope.reservation_id
+        and row.intent_id == envelope.intent_id
+        and row.preview_id == preview_id == envelope.preview_id
+        and row.environment == envelope.environment.value
+        and row.hashed_account == envelope.hashed_account
+        and row.market_type == request.market.value
+        and request == envelope.risk_request
+        and row.owner_key
+        == (request.base_asset if request.market.value == "SPOT" else request.symbol)
+        and row.planned_loss == request.planned_loss
+        and row.gap_stressed_loss == request.gap_stressed_loss
+        and row.spot_budget == request.spot_budget
+        and row.futures_margin == request.futures_margin
+        and row.futures_notional == request.futures_notional
+        and row.leverage == request.leverage
+    )
+
+
+def _verified_payload_envelope(row: ManualOrderPayloadRow) -> ManualPreSendEnvelope:
+    try:
+        envelope = ManualPreSendEnvelope.from_canonical_bytes(bytes(row.canonical_payload))
+        envelope.verify(expected_payload_hash=row.payload_hash)
+        if envelope.payload_ref != row.payload_ref or envelope.intent_id != row.intent_id:
+            raise PreSendError("persisted_payload_binding_mismatch")
+    except PreSendError, TypeError, ValueError:
+        raise PersistenceContractError("persisted_payload_corrupt") from None
+    return envelope
 
 
 def _intent_row(
@@ -267,6 +1794,8 @@ def _outbox_row(
     return OutboxMessageRow(
         outbox_id=message.outbox_id,
         intent_id=message.intent_id,
+        exchange_order_id=message.exchange_order_id,
+        submission_sequence=message.submission_sequence,
         idempotency_key=message.idempotency_key,
         kind=message.kind.value,
         payload_ref=message.payload_ref,
@@ -281,6 +1810,7 @@ def _outbox_row(
         attempt=message.attempt,
         next_retry_at=message.next_retry_at,
         fixed_request_expiry=message.fixed_request_expiry,
+        request_started_at=message.request_started_at,
         created_at=message.created_at,
         acked_at=message.acked_at,
         external_reference=message.external_reference,
@@ -294,6 +1824,8 @@ def _message_from_row(
     return OutboxMessage(
         outbox_id=row.outbox_id,
         intent_id=row.intent_id,
+        exchange_order_id=row.exchange_order_id,
+        submission_sequence=row.submission_sequence,
         idempotency_key=row.idempotency_key,
         kind=OutboxKind(row.kind),
         payload_ref=row.payload_ref,
@@ -308,6 +1840,7 @@ def _message_from_row(
         attempt=row.attempt,
         next_retry_at=row.next_retry_at,
         fixed_request_expiry=row.fixed_request_expiry,
+        request_started_at=row.request_started_at,
         created_at=row.created_at,
         acked_at=row.acked_at,
         external_reference=row.external_reference,

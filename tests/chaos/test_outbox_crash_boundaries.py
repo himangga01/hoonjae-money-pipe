@@ -4,17 +4,26 @@ from datetime import UTC, datetime, timedelta
 
 import pytest
 
+from money_pipe.execution.authority import (
+    OrderAuthorityCapability,
+    _mint_order_authority,
+    require_order_authority,
+)
 from money_pipe.execution.dispatcher import Dispatcher, DispatchOutcome, SendResult
 from money_pipe.execution.outbox import (
     AuthorityEpochs,
     InMemoryOutboxRepository,
+    OutboxClaim,
     OutboxKind,
     OutboxMessage,
     OutboxState,
 )
+from money_pipe.execution.pre_send import PreSendDecision, PreSendReason
 
 T0 = datetime(2026, 7, 17, tzinfo=UTC)
 AUTHORITY = AuthorityEpochs("sha256:" + "c" * 64, 3, 5)
+ORDER_CAPABILITY = _mint_order_authority()
+PAYLOAD_FINGERPRINT = "sha256:" + "d" * 64
 
 
 def message(sequence: int) -> OutboxMessage:
@@ -36,37 +45,95 @@ class AuthorityProvider:
         return AUTHORITY
 
 
+class PreSendGuard:
+    async def check(
+        self,
+        *,
+        payload_ref: str,
+        intent_id: str,
+        authority: AuthorityEpochs,
+    ) -> PreSendDecision:
+        del payload_ref, intent_id
+        assert authority == AUTHORITY
+        return PreSendDecision(
+            True,
+            PreSendReason.ALLOWED,
+            PAYLOAD_FINGERPRINT,
+            T0,
+        )
+
+
 class CountingSender:
     def __init__(self) -> None:
         self.calls: dict[str, int] = {}
+        self.reconcile_calls: dict[str, int] = {}
 
-    async def send(self, outbox: OutboxMessage) -> SendResult:
+    async def send(
+        self,
+        outbox: OutboxMessage,
+        *,
+        payload_fingerprint: str | None,
+        capability: OrderAuthorityCapability,
+    ) -> SendResult:
+        require_order_authority(capability)
+        assert payload_fingerprint == PAYLOAD_FINGERPRINT
         self.calls[outbox.idempotency_key] = self.calls.get(outbox.idempotency_key, 0) + 1
         return SendResult(external_reference="gate-order:masked")
 
+    async def reconcile(self, outbox: OutboxMessage) -> tuple[SendResult, ...]:
+        self.reconcile_calls[outbox.idempotency_key] = (
+            self.reconcile_calls.get(outbox.idempotency_key, 0) + 1
+        )
+        return (SendResult(external_reference="gate-order:reconciled"),)
+
 
 class AckFailingRepository(InMemoryOutboxRepository):
-    async def acknowledge(self, claim: object, result: SendResult, *, now: datetime) -> None:
-        del claim, result, now
-        raise OSError("db_unavailable")
+    def __init__(self, messages: tuple[OutboxMessage, ...]) -> None:
+        super().__init__(messages)
+        self.remaining_failures = 1
+
+    async def acknowledge(
+        self,
+        claim: OutboxClaim,
+        result: SendResult,
+        *,
+        now: datetime,
+    ) -> None:
+        if self.remaining_failures:
+            self.remaining_failures -= 1
+            raise OSError("db_unavailable")
+        await super().acknowledge(claim, result, now=now)
 
 
 @pytest.mark.chaos
 async def test_send_ack_crash_leaves_unknown_and_restart_never_duplicates() -> None:
-    repository = AckFailingRepository([message(1)])
+    repository = AckFailingRepository((message(1),))
     sender = CountingSender()
     dispatcher = Dispatcher(
         repository=repository,
         authority=AuthorityProvider(),
+        pre_send_guard=PreSendGuard(),
         sender=sender,
         owner_id="worker-a",
         clock=lambda: T0,
     )
 
-    assert await dispatcher.dispatch_once() is DispatchOutcome.UNKNOWN_IN_FLIGHT
-    assert await dispatcher.dispatch_once() is DispatchOutcome.EMPTY
+    assert (
+        await dispatcher.dispatch_once(capability=ORDER_CAPABILITY)
+        is DispatchOutcome.UNKNOWN_IN_FLIGHT
+    )
+    restarted = Dispatcher(
+        repository=repository,
+        authority=AuthorityProvider(),
+        pre_send_guard=PreSendGuard(),
+        sender=sender,
+        owner_id="worker-b",
+        clock=lambda: T0 + timedelta(seconds=31),
+    )
+    assert await restarted.dispatch_once(capability=ORDER_CAPABILITY) is DispatchOutcome.ACKED
     assert sender.calls[message(1).idempotency_key] == 1
-    assert (await repository.get(message(1).outbox_id)).state is OutboxState.UNKNOWN_IN_FLIGHT
+    assert sender.reconcile_calls[message(1).idempotency_key] == 1
+    assert (await repository.get(message(1).outbox_id)).state is OutboxState.ACKED
 
 
 @pytest.mark.chaos
@@ -104,13 +171,14 @@ async def test_ten_thousand_restart_replays_never_send_unknown_or_acked_message_
         dispatcher = Dispatcher(
             repository=repository,
             authority=AuthorityProvider(),
+            pre_send_guard=PreSendGuard(),
             sender=sender,
             owner_id="worker-a",
             clock=lambda: T0,
         )
-        outcome = await dispatcher.dispatch_once()
+        outcome = await dispatcher.dispatch_once(capability=ORDER_CAPABILITY)
         assert outcome is DispatchOutcome.ACKED
-        assert await dispatcher.dispatch_once() is DispatchOutcome.EMPTY
+        assert await dispatcher.dispatch_once(capability=ORDER_CAPABILITY) is DispatchOutcome.EMPTY
 
     assert len(sender.calls) == 10_000
     assert max(sender.calls.values()) == 1
