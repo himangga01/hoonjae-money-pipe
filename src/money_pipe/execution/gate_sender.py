@@ -44,12 +44,15 @@ from money_pipe.execution.authority import (
 )
 from money_pipe.execution.dispatcher import SendResult
 from money_pipe.execution.gate_result import (
+    GateCost,
+    GateCostKind,
     GateOrderDisposition,
     GateOrderResult,
     GateOrderResultError,
     GateSubmissionOutcome,
     GateVenueState,
     NormalizedGateFill,
+    VenueOrderState,
 )
 from money_pipe.execution.identity import (
     LogicalSubmission,
@@ -94,6 +97,8 @@ class ManualGateLeg:
     identity: LogicalSubmissionIdentity
     spot_order: SpotOrder | None
     futures_order: FuturesOrder | None
+    quantity_unit: VenueQuantityUnit = VenueQuantityUnit.BASE_ASSET
+    quanto_multiplier: Decimal = Decimal(1)
 
     def __post_init__(self) -> None:
         if isinstance(self.index, bool) or not isinstance(self.index, int) or self.index < 0:
@@ -102,6 +107,23 @@ class ManualGateLeg:
             raise ManualGateSenderError("logical_submission_identity_required")
         if (self.spot_order is None) == (self.futures_order is None):
             raise ManualGateSenderError("single_gate_order_dto_required")
+        if not isinstance(self.quantity_unit, VenueQuantityUnit):
+            raise ManualGateSenderError("venue_quantity_unit_required")
+        if (
+            not isinstance(self.quanto_multiplier, Decimal)
+            or not self.quanto_multiplier.is_finite()
+            or self.quanto_multiplier <= 0
+        ):
+            raise ManualGateSenderError("positive_quanto_multiplier_required")
+        if (
+            self.quantity_unit is VenueQuantityUnit.BASE_ASSET
+            and self.quanto_multiplier != Decimal(1)
+        ):
+            raise ManualGateSenderError("base_asset_multiplier_must_be_one")
+        if self.spot_order is not None and self.quantity_unit is not VenueQuantityUnit.BASE_ASSET:
+            raise ManualGateSenderError("spot_quantity_binding_mismatch")
+        if self.futures_order is not None and self.quantity_unit is not VenueQuantityUnit.CONTRACT:
+            raise ManualGateSenderError("futures_quantity_binding_mismatch")
 
 
 @dataclass(frozen=True, slots=True)
@@ -203,7 +225,16 @@ def build_manual_gate_plan(envelope: ManualPreSendEnvelope) -> VerifiedManualGat
                 fee_quote=fee_quote,
                 all_in_quote=gross_quote + fee_quote,
             )
-            legs.append(ManualGateLeg(index, identity, spot, None))
+            legs.append(
+                ManualGateLeg(
+                    index,
+                    identity,
+                    spot,
+                    None,
+                    VenueQuantityUnit.BASE_ASSET,
+                    Decimal(1),
+                )
+            )
         else:
             signed_quantity = quantity if side is OrderSide.BUY else -quantity
             futures = FuturesOrder(
@@ -215,7 +246,18 @@ def build_manual_gate_plan(envelope: ManualPreSendEnvelope) -> VerifiedManualGat
                 reduce_only=False,
                 close=False,
             )
-            legs.append(ManualGateLeg(index, identity, None, futures))
+            if preview.futures_execution_terms is None:
+                raise ManualGateSenderError("futures_quantity_binding_mismatch")
+            legs.append(
+                ManualGateLeg(
+                    index,
+                    identity,
+                    None,
+                    futures,
+                    VenueQuantityUnit.CONTRACT,
+                    preview.futures_execution_terms.quanto_multiplier,
+                )
+            )
     canonical = _plan_bytes(envelope, tuple(legs))
     return VerifiedManualGatePlan(
         payload_ref=envelope.payload_ref,
@@ -390,7 +432,10 @@ def _rejection_result(
         requested_quantity=leg.identity.submission.quantized_quantity,
         cumulative_fill=Decimal(0),
         order_left=leg.identity.submission.quantized_quantity,
+        quantity_unit=leg.quantity_unit,
+        quanto_multiplier=leg.quanto_multiplier,
         fills=(),
+        costs=(),
         finish_as=None,
         disposition=GateOrderDisposition.REJECTED,
     )
@@ -421,18 +466,21 @@ def _gate_order_result(
             leg,
             requested_quantity,
         )
+        costs = _spot_costs(submission)
     elif isinstance(submission, FuturesOrderSubmission):
         venue_state, gate_id, left, fills, finish_as = _futures_result_fields(
             submission,
             leg,
             requested_quantity,
         )
+        costs = _futures_costs(submission)
     else:
         raise GateOrderResultError("gate_order_submission_required")
     cumulative_fill = sum((fill.quantity for fill in fills), start=Decimal(0))
     disposition = (
         GateOrderDisposition.REJECTED
-        if venue_state is GateVenueState.FAILED and cumulative_fill.is_zero()
+        if venue_state in {GateVenueState.FAILED, VenueOrderState.FAILED}
+        and cumulative_fill.is_zero()
         else GateOrderDisposition.ACCEPTED
     )
     return GateOrderResult.build(
@@ -441,10 +489,13 @@ def _gate_order_result(
         logical_submission_hash=leg.identity.full_hash,
         gate_order_id=gate_id,
         venue_state=venue_state,
-        requested_quantity=requested_quantity,
-        cumulative_fill=cumulative_fill,
-        order_left=left,
+        requested_venue_quantity=requested_quantity,
+        cumulative_venue_fill=cumulative_fill,
+        order_left_venue_quantity=left,
+        quantity_unit=leg.quantity_unit,
+        quanto_multiplier=leg.quanto_multiplier,
         fills=fills,
+        costs=costs,
         finish_as=finish_as,
         disposition=disposition,
     )
@@ -454,7 +505,7 @@ def _spot_result_fields(
     result: SpotOrderSubmission,
     leg: ManualGateLeg,
     requested: Decimal,
-) -> tuple[GateVenueState, str, Decimal, tuple[NormalizedGateFill, ...], str | None]:
+) -> tuple[VenueOrderState, str, Decimal, tuple[NormalizedGateFill, ...], str | None]:
     if result.state is SpotOrderReconciliationState.AMBIGUOUS:
         raise TimeoutError("manual_gate_outcome_unknown")
     gate_id = _required_gate_id(result.order_id)
@@ -468,7 +519,7 @@ def _spot_result_fields(
             result.filled_quote,
             result.status,
         )
-        return GateVenueState.SUBMITTED, gate_id, requested, (), None
+        return VenueOrderState.SUBMISSION_UNKNOWN, gate_id, requested, (), None
     if leg.spot_order is None or result.order_amount != requested:
         raise GateOrderResultError("authoritative_spot_order_amount_required")
     if result.order_left is None or result.filled_base is None or result.filled_quote is None:
@@ -477,11 +528,19 @@ def _spot_result_fields(
     if result.fill_ids != tuple(fill.gate_trade_id for fill in fills):
         raise GateOrderResultError("authoritative_spot_fill_ids_required")
     cumulative = sum((fill.quantity for fill in fills), start=Decimal(0))
-    quote = sum((fill.quantity * fill.price for fill in fills), start=Decimal(0))
+    quote = sum(
+        (
+            raw_fill.deal
+            if raw_fill.deal is not None
+            else raw_fill.amount * raw_fill.price
+            for raw_fill in result.fills
+        ),
+        start=Decimal(0),
+    )
     if result.filled_base != cumulative or result.filled_quote != quote:
         raise GateOrderResultError("authoritative_spot_fill_totals_required")
     return (
-        GateVenueState(result.state.value),
+        _spot_venue_state(result, cumulative),
         gate_id,
         result.order_left,
         fills,
@@ -493,7 +552,7 @@ def _futures_result_fields(
     result: FuturesOrderSubmission,
     leg: ManualGateLeg,
     requested: Decimal,
-) -> tuple[GateVenueState, str, Decimal, tuple[NormalizedGateFill, ...], str | None]:
+) -> tuple[VenueOrderState, str, Decimal, tuple[NormalizedGateFill, ...], str | None]:
     if result.state is FuturesOrderReconciliationState.AMBIGUOUS:
         raise TimeoutError("manual_gate_outcome_unknown")
     gate_id = _required_gate_id(result.order_id)
@@ -506,7 +565,7 @@ def _futures_result_fields(
             result.position_size,
             result.finish_as,
         )
-        return GateVenueState.SUBMITTED, gate_id, requested, (), None
+        return VenueOrderState.SUBMISSION_UNKNOWN, gate_id, requested, (), None
     if result.order_size is None or abs(result.order_size) != requested:
         raise GateOrderResultError("authoritative_futures_order_size_required")
     if result.order_left is None:
@@ -515,7 +574,7 @@ def _futures_result_fields(
     if result.fill_ids != tuple(fill.gate_trade_id for fill in fills):
         raise GateOrderResultError("authoritative_futures_fill_ids_required")
     return (
-        GateVenueState(result.state.value),
+        _futures_venue_state(result, fills),
         gate_id,
         abs(result.order_left),
         fills,
@@ -543,6 +602,7 @@ def _normalize_spot_fill(
         fee_amount=fill.fee,
         fee_currency=fill.fee_currency,
         event_time=fill.create_time,
+        liquidity_role=fill.role,
     )
 
 
@@ -565,8 +625,165 @@ def _normalize_futures_fill(
         quantity=abs(fill.size),
         price=fill.price,
         fee_amount=fill.fee,
-        fee_currency="USDT",
+        fee_currency=fill.settle_currency,
         event_time=fill.create_time,
+        close_quantity=fill.close_size,
+        liquidity_role=fill.role,
+        settle_currency=fill.settle_currency,
+    )
+
+
+def _spot_venue_state(
+    result: SpotOrderSubmission,
+    cumulative_fill: Decimal,
+) -> VenueOrderState:
+    if result.snapshot is not None:
+        return result.snapshot.venue_state
+    if result.state is SpotOrderReconciliationState.RECONCILED:
+        return VenueOrderState.FILLED
+    if result.state is SpotOrderReconciliationState.ORDER_OPEN:
+        return (
+            VenueOrderState.WORKING
+            if cumulative_fill.is_zero()
+            else VenueOrderState.PARTIALLY_FILLED
+        )
+    if result.state is SpotOrderReconciliationState.FAILED:
+        return (
+            VenueOrderState.CANCELLED
+            if result.status == "cancelled"
+            else VenueOrderState.FAILED
+        )
+    raise GateOrderResultError("authoritative_spot_state_required")
+
+
+def _futures_venue_state(
+    result: FuturesOrderSubmission,
+    fills: tuple[NormalizedGateFill, ...],
+) -> VenueOrderState:
+    if result.snapshot is not None:
+        return result.snapshot.venue_state
+    if result.state is FuturesOrderReconciliationState.RECONCILED:
+        return VenueOrderState.FILLED
+    if result.state is FuturesOrderReconciliationState.ORDER_OPEN:
+        return (
+            VenueOrderState.WORKING
+            if not fills
+            else VenueOrderState.PARTIALLY_FILLED
+        )
+    if result.state is not FuturesOrderReconciliationState.FAILED:
+        raise GateOrderResultError("authoritative_futures_state_required")
+    if result.finish_as == "filled":
+        return VenueOrderState.FILLED
+    if result.finish_as == "liquidated":
+        return VenueOrderState.LIQUIDATED
+    if result.finish_as == "auto_deleveraged":
+        return VenueOrderState.AUTO_DELEVERAGED
+    if result.finish_as in {
+        "cancelled",
+        "ioc",
+        "reduce_only",
+        "position_closed",
+        "reduce_out",
+        "stp",
+    }:
+        return VenueOrderState.CANCELLED
+    return VenueOrderState.FAILED
+
+
+def _spot_costs(result: SpotOrderSubmission) -> tuple[GateCost, ...]:
+    costs: list[GateCost] = []
+    for fill in result.fills:
+        _append_signed_cost(
+            costs,
+            source_ref=f"fill:{fill.fill_id}:fee",
+            amount=fill.fee,
+            currency=fill.fee_currency,
+        )
+        _append_fee_cost(
+            costs,
+            source_ref=f"fill:{fill.fill_id}:point_fee",
+            amount=fill.point_fee,
+            currency="POINT",
+        )
+        _append_fee_cost(
+            costs,
+            source_ref=f"fill:{fill.fill_id}:gt_fee",
+            amount=fill.gt_fee,
+            currency="GT",
+        )
+    if result.rebated_fee < 0:
+        raise GateOrderResultError("nonnegative_spot_order_rebate_required")
+    if result.rebated_fee > 0:
+        if result.order_id is None or result.rebated_fee_currency is None:
+            raise GateOrderResultError("spot_order_rebate_currency_required")
+        costs.append(
+            GateCost(
+                source_ref=f"order:{result.order_id}:rebated_fee",
+                kind=GateCostKind.REBATE,
+                currency=result.rebated_fee_currency,
+                amount=result.rebated_fee,
+            )
+        )
+    return tuple(costs)
+
+
+def _futures_costs(result: FuturesOrderSubmission) -> tuple[GateCost, ...]:
+    costs: list[GateCost] = []
+    for fill in result.fills:
+        _append_signed_cost(
+            costs,
+            source_ref=f"fill:{fill.fill_id}:fee",
+            amount=fill.fee,
+            currency=fill.settle_currency,
+        )
+        _append_fee_cost(
+            costs,
+            source_ref=f"fill:{fill.fill_id}:point_fee",
+            amount=fill.point_fee,
+            currency="POINT",
+        )
+    return tuple(costs)
+
+
+def _append_signed_cost(
+    costs: list[GateCost],
+    *,
+    source_ref: str,
+    amount: Decimal,
+    currency: str,
+) -> None:
+    if not isinstance(amount, Decimal) or not amount.is_finite():
+        raise GateOrderResultError("finite_gate_cost_amount_required")
+    if amount.is_zero():
+        return
+    costs.append(
+        GateCost(
+            source_ref=source_ref,
+            kind=GateCostKind.FEE if amount > 0 else GateCostKind.REBATE,
+            currency=currency,
+            amount=abs(amount),
+        )
+    )
+
+
+def _append_fee_cost(
+    costs: list[GateCost],
+    *,
+    source_ref: str,
+    amount: Decimal,
+    currency: str,
+) -> None:
+    if not isinstance(amount, Decimal) or not amount.is_finite() or amount < 0:
+        raise GateOrderResultError("nonnegative_gate_fee_required")
+    if amount.is_zero():
+        return
+    costs.append(
+        GateCost(
+            source_ref=source_ref,
+            kind=GateCostKind.FEE,
+            currency=currency,
+            amount=amount,
+        )
     )
 
 
@@ -622,10 +839,18 @@ def _plan_bytes(
                 str(order.reduce_only),
                 str(order.close),
             ]
-        rows.append([leg.index, leg.identity.full_hash, *values])
+        rows.append(
+            [
+                leg.index,
+                leg.identity.full_hash,
+                leg.quantity_unit.value,
+                canonical_decimal_text(leg.quanto_multiplier),
+                *values,
+            ]
+        )
     return json.dumps(
         [
-            "MANUAL_GATE_PLAN_V1",
+            "MANUAL_GATE_PLAN_V2",
             envelope.payload_ref,
             envelope.intent_id,
             envelope.fingerprint,

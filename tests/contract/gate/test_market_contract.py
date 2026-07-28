@@ -30,6 +30,7 @@ from money_pipe.exchange.gate.models import (
     DecimalSizeCapabilityAttestation,
     DecimalSizeCapabilityProvenance,
     FencedPositionSnapshot,
+    FuturesOrder,
     FuturesOrderReconciliationState,
     GateContractError,
     GateHttpRequest,
@@ -770,6 +771,84 @@ def test_directional_price_rounding_uses_fresh_tick_metadata() -> None:
     assert quantize_stop(Decimal("66000.09"), metadata, PositionDirection.SHORT) == Decimal(
         "66000.0"
     )
+
+
+@pytest.mark.contract
+async def test_futures_fill_preserves_close_size_role_fee_and_point_fee() -> None:
+    identity = close_identity(
+        quantity="1",
+        price="65000.2",
+        side=OrderSide.SELL,
+    )
+    order = FuturesOrder(
+        contract="BTC_USDT",
+        size=Decimal("-1"),
+        price=Decimal("65000.2"),
+        text=identity.client_text,
+        reduce_only=True,
+    )
+    transport = QueueTransport(
+        [
+            GateHttpResponse(
+                status_code=200,
+                payload={
+                    "id_string": "99887766",
+                    "contract": "BTC_USDT",
+                    "create_time": NOW.timestamp() + 0.125,
+                    "status": "finished",
+                    "finish_as": "filled",
+                    "size": "-1",
+                    "left": "0",
+                    "price": "65000.2",
+                    "text": identity.client_text,
+                    "tif": "gtc",
+                    "is_reduce_only": True,
+                    "is_close": False,
+                },
+            ),
+            GateHttpResponse(
+                status_code=200,
+                payload=[
+                    {
+                        "id": "7001",
+                        "contract": "BTC_USDT",
+                        "order_id": "99887766",
+                        "create_time": NOW.timestamp() + 0.25,
+                        "size": "-1",
+                        "close_size": "-1",
+                        "price": "65000.1",
+                        "role": "taker",
+                        "fee": "0.125",
+                        "point_fee": "2",
+                    }
+                ],
+            ),
+            GateHttpResponse(
+                status_code=200,
+                payload={"contract": "BTC_USDT", "size": "0"},
+            ),
+        ]
+    )
+    gate = GateRestClient(
+        api_key="test-key",
+        api_secret=b"test-secret",
+        transport=transport,
+        clock=lambda: NOW,
+    )
+
+    result = await gate.reconcile_futures_order(
+        order,
+        identity=identity,
+        sent_at=NOW,
+        request_expiry_ms=int(NOW.timestamp() * 1000) + 30_000,
+    )
+
+    fill = result.fills[0]
+    assert fill.close_size == Decimal("-1")
+    assert fill.role == "taker"
+    assert fill.fee == Decimal("0.125")
+    assert fill.point_fee == Decimal("2")
+    assert fill.settle_currency == "USDT"
 
 
 @pytest.mark.contract

@@ -122,6 +122,10 @@ class SpotFill:
     fee: Decimal
     fee_currency: str
     create_time: Decimal
+    deal: Decimal | None = None
+    role: str | None = None
+    point_fee: Decimal = Decimal(0)
+    gt_fee: Decimal = Decimal(0)
 
 
 class SpotOrderReconciliationState(StrEnum):
@@ -148,6 +152,8 @@ class SpotOrderSubmission(GateOrderReadResult):
     order_left: Decimal | None = None
     filled_base: Decimal | None = None
     filled_quote: Decimal | None = None
+    rebated_fee: Decimal = Decimal(0)
+    rebated_fee_currency: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -346,6 +352,10 @@ class FuturesFill:
     price: Decimal
     fee: Decimal
     create_time: Decimal
+    close_size: Decimal = Decimal(0)
+    role: str | None = None
+    point_fee: Decimal = Decimal(0)
+    settle_currency: str = "USDT"
 
 
 class TriggerReconciliationState(StrEnum):

@@ -105,6 +105,8 @@ def observed_order(
     status: str = "closed",
     left: str = "0",
     filled_total: str = "8021.01234",
+    rebated_fee: str = "0",
+    rebated_fee_currency: str = "USDT",
 ) -> dict[str, object]:
     return {
         "id": order_id,
@@ -120,6 +122,8 @@ def observed_order(
         "status": status,
         "left": left,
         "filled_total": filled_total,
+        "rebated_fee": rebated_fee,
+        "rebated_fee_currency": rebated_fee_currency,
     }
 
 
@@ -131,17 +135,30 @@ def trade(
     price: str = "65000.1",
     pair: str = "BTC_USDT",
     side: str = "buy",
+    role: str = "taker",
+    deal: str | None = None,
+    point_fee: str = "0",
+    gt_fee: str = "0",
 ) -> dict[str, object]:
+    resolved_deal = (
+        str(Decimal(amount) * Decimal(price))
+        if deal is None
+        else deal
+    )
     return {
         "id": trade_id,
         "order_id": order_id,
         "currency_pair": pair,
         "create_time": NOW.timestamp() + 0.25,
         "side": side,
+        "role": role,
         "amount": amount,
         "price": price,
+        "deal": resolved_deal,
         "fee": "0.0001234",
         "fee_currency": "BTC",
+        "point_fee": point_fee,
+        "gt_fee": gt_fee,
     }
 
 
@@ -364,6 +381,56 @@ async def test_spot_unknown_post_read_failure_remains_unknown() -> None:
         f"/spot/orders/{logical_identity.client_text}"
     )
     assert transport.requests[1].query == "currency_pair=BTC_USDT&account=spot"
+
+
+@pytest.mark.contract
+async def test_spot_fill_uses_deal_and_preserves_every_fee_currency() -> None:
+    logical_identity = identity()
+    gate, _, _ = client(
+        [
+            TimeoutError(),
+            GateHttpResponse(
+                status_code=200,
+                payload=observed_order(
+                    logical_identity,
+                    "99887766",
+                    filled_total="8021.01235",
+                    rebated_fee="0.05",
+                    rebated_fee_currency="BTC",
+                ),
+            ),
+            GateHttpResponse(
+                status_code=200,
+                payload=[
+                    trade(
+                        "99887766",
+                        deal="8021.01235",
+                        role="maker",
+                        point_fee="3",
+                        gt_fee="0.2",
+                    )
+                ],
+            ),
+        ]
+    )
+
+    result = await gate.create_spot_order(
+        spot_order(),
+        identity=logical_identity,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
+
+    fill = result.fills[0]
+    assert fill.deal == Decimal("8021.01235")
+    assert fill.role == "maker"
+    assert fill.point_fee == Decimal("3")
+    assert fill.gt_fee == Decimal("0.2")
+    assert result.filled_quote == fill.deal
+    assert result.rebated_fee == Decimal("0.05")
+    assert result.rebated_fee_currency == "BTC"
+    assert not hasattr(fill, "rebated_fee")
+    assert not hasattr(fill, "rebated_fee_currency")
 
 
 @pytest.mark.contract

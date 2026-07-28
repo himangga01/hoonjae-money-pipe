@@ -8,6 +8,7 @@ from money_pipe.execution.protection import (
     _exact_quantity_add,
     _supported_decimal,
 )
+from money_pipe.execution.gate_result import GateCostKind
 
 
 def allocate_targets(
@@ -44,6 +45,7 @@ class OwnedLedger:
             raise ProtectionError("base_asset_required")
         self._base_asset = base_asset.strip().upper()
         self._fills: dict[str, tuple[Decimal, Decimal, str | None, Decimal, str | None]] = {}
+        self._costs: dict[str, tuple[GateCostKind, Decimal, str]] = {}
         self._exits: dict[str, Decimal] = {}
         self._base_fills = Decimal(0)
         self._base_fees = Decimal(0)
@@ -104,6 +106,63 @@ class OwnedLedger:
             self._base_fees = next_base_fees
             self._base_rebates = next_base_rebates
             return True
+
+    def record_cost(
+        self,
+        source_ref: str,
+        *,
+        kind: GateCostKind,
+        amount: Decimal,
+        currency: str,
+    ) -> bool:
+        """Apply one source-bound fee or rebate without netting currencies."""
+        if (
+            not _valid_identity(source_ref)
+            or not isinstance(kind, GateCostKind)
+            or not _positive(amount)
+        ):
+            raise ProtectionError("valid_cost_required")
+        normalized_currency = _normalize_currency(
+            currency,
+            required=True,
+            code="cost_currency_required",
+        )
+        if normalized_currency is None:
+            raise ProtectionError("cost_currency_required")
+        fingerprint = (kind, amount, normalized_currency)
+        with self._lock:
+            previous = self._costs.get(source_ref)
+            if previous is not None:
+                if previous != fingerprint:
+                    raise ProtectionError("conflicting_cost_identity")
+                return False
+            next_base_fees = self._base_fees
+            next_base_rebates = self._base_rebates
+            if normalized_currency == self._base_asset:
+                if kind is GateCostKind.FEE:
+                    next_base_fees = _exact_quantity_add(next_base_fees, amount)
+                else:
+                    next_base_rebates = _exact_quantity_add(next_base_rebates, amount)
+            self._costs[source_ref] = fingerprint
+            self._base_fees = next_base_fees
+            self._base_rebates = next_base_rebates
+            return True
+
+    def record_order_rebate(
+        self,
+        order_id: str,
+        amount: Decimal,
+        currency: str,
+    ) -> bool:
+        """Apply an order-level rebate exactly once under its venue order identity."""
+        if not _valid_identity(order_id):
+            raise ProtectionError("valid_order_rebate_required")
+        return self.record_cost(
+            f"order:{order_id}:rebated_fee",
+            kind=GateCostKind.REBATE,
+            amount=amount,
+            currency=currency,
+        )
 
     def record_exit(
         self,

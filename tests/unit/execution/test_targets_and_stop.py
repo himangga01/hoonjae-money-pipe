@@ -8,6 +8,7 @@ from threading import Barrier
 import pytest
 
 from money_pipe.execution.accounting import OwnedLedger, allocate_targets
+from money_pipe.execution.gate_result import GateCostKind
 from money_pipe.execution.protection import (
     ConcurrentCloseError,
     ProtectionCoordinator,
@@ -74,6 +75,46 @@ def test_owned_ledger_rejects_conflicting_duplicate_identities() -> None:
 
     with pytest.raises(ProtectionError, match="conflicting_exit_identity"):
         ledger.record_exit("exit-1", D("0.3"), authoritative_free_locked=D("1"))
+
+
+@pytest.mark.unit
+def test_quote_gt_point_flows_do_not_change_owned_base() -> None:
+    ledger = OwnedLedger("VVV")
+    ledger.record_fill("trade-1", D("2"), fee=D("0.1"), fee_currency="VVV")
+
+    assert ledger.record_cost(
+        "fill:trade-1:quote-fee",
+        kind=GateCostKind.FEE,
+        amount=D("4"),
+        currency="USDT",
+    )
+    assert ledger.record_cost(
+        "fill:trade-1:gt-fee",
+        kind=GateCostKind.FEE,
+        amount=D("0.2"),
+        currency="GT",
+    )
+    assert ledger.record_cost(
+        "fill:trade-1:point-fee",
+        kind=GateCostKind.FEE,
+        amount=D("3"),
+        currency="POINT",
+    )
+
+    assert ledger.ledger_owned == D("1.9")
+
+
+@pytest.mark.unit
+def test_order_rebate_replay_is_idempotent_and_conflict_fails_closed() -> None:
+    ledger = OwnedLedger("VVV")
+    ledger.record_fill("trade-1", D("1"))
+
+    assert ledger.record_order_rebate("99887766", D("0.05"), "VVV")
+    assert not ledger.record_order_rebate("99887766", D("0.05"), "vvv")
+    assert ledger.ledger_owned == D("1.05")
+
+    with pytest.raises(ProtectionError, match="conflicting_cost_identity"):
+        ledger.record_order_rebate("99887766", D("0.06"), "VVV")
 
 
 @pytest.mark.unit

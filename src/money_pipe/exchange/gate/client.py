@@ -754,6 +754,17 @@ class GateRestClient:
             observed.get("filled_total"),
             "valid_spot_filled_total_required",
         )
+        rebated_fee = _required_order_decimal(
+            observed.get("rebated_fee"),
+            "valid_spot_rebated_fee_required",
+        )
+        rebated_fee_currency = observed.get("rebated_fee_currency")
+        if (
+            rebated_fee < 0
+            or not isinstance(rebated_fee_currency, str)
+            or _CURRENCY.fullmatch(rebated_fee_currency) is None
+        ):
+            raise GateApiError("valid_spot_rebate_required")
         fills = await self._list_spot_fills(
             currency_pair=requested.symbol,
             order_id=order_id,
@@ -766,10 +777,16 @@ class GateRestClient:
                 order_id=order_id,
                 status=status,
                 outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
+                rebated_fee=rebated_fee,
+                rebated_fee_currency=rebated_fee_currency,
             )
         filled_base = sum((fill.amount for fill in fills), start=Decimal(0))
         filled_quote = sum(
-            (fill.amount * fill.price for fill in fills),
+            (
+                fill.deal
+                for fill in fills
+                if fill.deal is not None
+            ),
             start=Decimal(0),
         )
         authoritative = (
@@ -828,6 +845,7 @@ class GateRestClient:
                         fee_amount=fill.fee,
                         fee_currency=fill.fee_currency,
                         event_time=fill.create_time,
+                        liquidity_role=fill.role,
                     )
                     for fill in fills
                 ),
@@ -844,6 +862,8 @@ class GateRestClient:
             order_left=left,
             filled_base=filled_base,
             filled_quote=filled_quote,
+            rebated_fee=rebated_fee,
+            rebated_fee_currency=rebated_fee_currency,
             outcome=outcome,
             snapshot=snapshot,
         )
@@ -877,8 +897,12 @@ class GateRestClient:
                 price = _normalized_decimal(fill.get("price"))
                 create_time = _normalized_decimal(fill.get("create_time"))
                 fee = _normalized_decimal(fill.get("fee"))
+                deal = _normalized_decimal(fill.get("deal"))
+                point_fee = _normalized_decimal(fill.get("point_fee"))
+                gt_fee = _normalized_decimal(fill.get("gt_fee"))
                 fee_currency = fill.get("fee_currency")
                 observed_side = fill.get("side")
+                role = fill.get("role")
                 price_is_safe = isinstance(price, Decimal) and (
                     (side is OrderSide.BUY and price <= limit_price)
                     or (side is OrderSide.SELL and price >= limit_price)
@@ -897,8 +921,15 @@ class GateRestClient:
                     or create_time is None
                     or create_time <= 0
                     or fee is None
+                    or deal is None
+                    or deal <= 0
+                    or point_fee is None
+                    or point_fee < 0
+                    or gt_fee is None
+                    or gt_fee < 0
                     or not isinstance(fee_currency, str)
                     or _CURRENCY.fullmatch(fee_currency) is None
+                    or role not in {"maker", "taker"}
                 ):
                     return None
                 fill_ids.add(fill_id)
@@ -913,6 +944,10 @@ class GateRestClient:
                         fee=fee,
                         fee_currency=fee_currency,
                         create_time=create_time,
+                        deal=deal,
+                        role=role,
+                        point_fee=point_fee,
+                        gt_fee=gt_fee,
                     )
                 )
             if len(page) < _PAGE_SIZE:
@@ -1051,8 +1086,11 @@ class GateRestClient:
                         quantity=abs(fill.size),
                         price=fill.price,
                         fee_amount=fill.fee,
-                        fee_currency="USDT",
+                        fee_currency=fill.settle_currency,
                         event_time=fill.create_time,
+                        close_quantity=fill.close_size,
+                        liquidity_role=fill.role,
+                        settle_currency=fill.settle_currency,
                     )
                     for fill in fills
                 ),
@@ -1241,6 +1279,17 @@ class GateRestClient:
                 if create_time <= 0:
                     raise GateApiError("valid_fill_time_required")
                 fee = _required_order_decimal(fill.get("fee"), "valid_fill_fee_required")
+                close_size = _normalized_decimal(fill.get("close_size"))
+                if close_size is None:
+                    close_size = Decimal(0)
+                role = fill.get("role")
+                if role is not None and role not in {"maker", "taker"}:
+                    raise GateApiError("valid_fill_role_required")
+                point_fee = _normalized_decimal(fill.get("point_fee"))
+                if point_fee is None:
+                    point_fee = Decimal(0)
+                if point_fee < 0:
+                    raise GateApiError("valid_fill_point_fee_required")
                 fill_ids.add(fill_id)
                 fills.append(
                     FuturesFill(
@@ -1251,6 +1300,10 @@ class GateRestClient:
                         price=price,
                         fee=fee,
                         create_time=create_time,
+                        close_size=close_size,
+                        role=role,
+                        point_fee=point_fee,
+                        settle_currency="USDT",
                     )
                 )
             if len(page) < _PAGE_SIZE:
