@@ -1,5 +1,6 @@
 """승인 artifact부터 testnet 실행·중지·강등·재승격까지의 잠금 여정을 검증한다."""
 
+from collections.abc import Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -9,6 +10,7 @@ import pytest
 from money_pipe.config import Environment
 from money_pipe.domain.enums import MarketType, PositionDirection
 from money_pipe.execution.automation import (
+    ActiveAutomation,
     AutomatedIntentRequest,
     AutomationError,
     AutomationScheduler,
@@ -29,10 +31,17 @@ from money_pipe.promotion.evidence import (
     SafetyIncidentCounts,
     TestnetEvidence as PromotionTestnetEvidence,
 )
-from money_pipe.promotion.gates import AutomatedPromotionGate, PromotionStage
+from money_pipe.promotion.gates import (
+    AutomatedPromotionGate,
+    GateDecision,
+    PromotionStage,
+)
 from money_pipe.promotion.live_lock import LiveLock, LiveState
 from money_pipe.promotion.service import (
+    ActivationRecord,
+    AutomationLifecycleEvent,
     InMemoryPromotionRepository,
+    PersistedPromotionDecision,
     PromotionService,
     PromotionServiceError,
 )
@@ -110,6 +119,283 @@ def _artifact() -> ImmutableStrategyArtifact:
     )
 
 
+def _intent_request() -> AutomatedIntentRequest:
+    return AutomatedIntentRequest(
+        symbol="BTC_USDT",
+        market=MarketType.PERPETUAL,
+        direction=PositionDirection.LONG,
+        exposure_usdt=Decimal("50"),
+        planned_loss_usdt=Decimal("0.25"),
+    )
+
+
+def _version(
+    marker: str,
+) -> tuple[AutomatedPromotionEvidence, ImmutableStrategyArtifact]:
+    hashes = replace(_hashes(), strategy_hash=_hash(marker))
+    return (
+        replace(_evidence(), hashes=hashes),
+        replace(_artifact(), hashes=hashes),
+    )
+
+
+class _FailingPromotionRepository(InMemoryPromotionRepository):
+    def __init__(self) -> None:
+        super().__init__()
+        self.fail_on: str | None = None
+
+    def append_decision(self, record: PersistedPromotionDecision) -> None:
+        if self.fail_on == "decision":
+            raise RuntimeError("synthetic_decision_write_failure")
+        super().append_decision(record)
+
+    def append_activation(self, record: ActivationRecord) -> None:
+        super().append_activation(record)
+        if self.fail_on == "activation":
+            raise RuntimeError("synthetic_activation_write_failure")
+
+    def append_lifecycle(self, record: AutomationLifecycleEvent) -> None:
+        super().append_lifecycle(record)
+        if self.fail_on == "lifecycle":
+            raise RuntimeError("synthetic_lifecycle_write_failure")
+
+
+@pytest.mark.parametrize("failure", ("decision", "activation", "lifecycle"))
+def test_promotion_record_failure_never_leaves_scheduler_active(
+    failure: str,
+) -> None:
+    lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
+    lock.bind_attestation(_hash("9"))
+    scheduler = AutomationScheduler()
+    repository = _FailingPromotionRepository()
+    service = PromotionService(lock, scheduler, repository)
+    operation: Callable[[], object]
+
+    if failure == "decision":
+        repository.fail_on = failure
+        operation = lambda: service.evaluate_automated(
+            _evidence(),
+            target=PromotionStage.TESTNET_CANDIDATE,
+            now=NOW,
+        )
+    else:
+        decision = service.evaluate_automated(
+            _evidence(),
+            target=PromotionStage.TESTNET_CANDIDATE,
+            now=NOW,
+        )
+        repository.fail_on = failure
+        operation = lambda: service.activate_testnet(
+            decision,
+            _artifact(),
+            now=NOW,
+        )
+
+    with pytest.raises(RuntimeError, match=f"synthetic_{failure}_write_failure"):
+        operation()
+
+    assert scheduler.active is None
+    assert scheduler.live_send_count == 0
+    assert repository.activations == []
+    assert repository.lifecycle_events == []
+
+
+def _two_version_service() -> tuple[
+    AutomationScheduler,
+    InMemoryPromotionRepository,
+    PromotionService,
+    GateDecision,
+    ImmutableStrategyArtifact,
+    GateDecision,
+    ImmutableStrategyArtifact,
+    ActiveAutomation,
+]:
+    lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
+    lock.bind_attestation(_hash("9"))
+    scheduler = AutomationScheduler()
+    repository = InMemoryPromotionRepository()
+    service = PromotionService(lock, scheduler, repository)
+    first_evidence, first_artifact = _version("b")
+    second_evidence, second_artifact = _version("c")
+    first_decision = service.evaluate_automated(
+        first_evidence,
+        target=PromotionStage.TESTNET_CANDIDATE,
+        now=NOW,
+    )
+    service.activate_testnet(first_decision, first_artifact, now=NOW)
+    service.stop(now=NOW + timedelta(milliseconds=100))
+    second_decision = service.evaluate_automated(
+        second_evidence,
+        target=PromotionStage.TESTNET_CANDIDATE,
+        now=NOW + timedelta(milliseconds=200),
+    )
+    current = service.activate_testnet(
+        second_decision,
+        second_artifact,
+        now=NOW + timedelta(milliseconds=200),
+    )
+    return (
+        scheduler,
+        repository,
+        service,
+        first_decision,
+        first_artifact,
+        second_decision,
+        second_artifact,
+        current,
+    )
+
+
+def test_rollback_rejects_current_artifact_without_stopping_it() -> None:
+    (
+        scheduler,
+        repository,
+        service,
+        _,
+        _,
+        current_decision,
+        current_artifact,
+        current,
+    ) = _two_version_service()
+    activation_count = len(repository.activations)
+    lifecycle_count = len(repository.lifecycle_events)
+
+    with pytest.raises(PromotionServiceError, match="rollback_target_is_current"):
+        service.rollback_testnet(
+            current_decision,
+            current_artifact,
+            now=NOW + timedelta(milliseconds=300),
+        )
+
+    assert scheduler.active is current
+    assert len(repository.activations) == activation_count
+    assert len(repository.lifecycle_events) == lifecycle_count
+
+
+def test_rollback_rejects_never_activated_target_without_stopping_current() -> None:
+    scheduler, repository, service, *_, current = _two_version_service()
+    evidence, artifact = _version("d")
+    decision = service.evaluate_automated(
+        evidence,
+        target=PromotionStage.TESTNET_CANDIDATE,
+        now=NOW + timedelta(milliseconds=300),
+    )
+    activation_count = len(repository.activations)
+    lifecycle_count = len(repository.lifecycle_events)
+
+    with pytest.raises(
+        PromotionServiceError,
+        match="rollback_target_not_previously_activated",
+    ):
+        service.rollback_testnet(
+            decision,
+            artifact,
+            now=NOW + timedelta(milliseconds=400),
+        )
+
+    assert scheduler.active is current
+    assert len(repository.activations) == activation_count
+    assert len(repository.lifecycle_events) == lifecycle_count
+
+
+def test_rollback_switches_to_a_distinct_previously_approved_activation() -> None:
+    (
+        scheduler,
+        repository,
+        service,
+        prior_decision,
+        prior_artifact,
+        *_,
+    ) = _two_version_service()
+
+    rolled_back = service.rollback_testnet(
+        prior_decision,
+        prior_artifact,
+        now=NOW + timedelta(milliseconds=300),
+    )
+
+    assert scheduler.active is rolled_back
+    assert rolled_back.artifact == prior_artifact
+    assert repository.activations[-1].artifact_hash == prior_artifact.artifact_hash
+    assert repository.activations[-1].rollback is True
+    assert repository.lifecycle_events[-1].action == "ROLLBACK"
+    assert scheduler.live_send_count == 0
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        "attestation",
+        "live_epoch",
+        "risk_policy_epoch",
+        "decision_record",
+        "activation_record",
+    ),
+)
+def test_service_intent_rechecks_current_and_persisted_activation_bindings(
+    mutation: str,
+) -> None:
+    lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
+    lock.bind_attestation(_hash("9"))
+    scheduler = AutomationScheduler()
+    repository = InMemoryPromotionRepository()
+    service = PromotionService(lock, scheduler, repository)
+    decision = service.evaluate_automated(
+        _evidence(),
+        target=PromotionStage.TESTNET_CANDIDATE,
+        now=NOW,
+    )
+    service.activate_testnet(decision, _artifact(), now=NOW)
+
+    if mutation == "attestation":
+        lock.bind_attestation(_hash("e"))
+    elif mutation == "live_epoch":
+        lock.relock("synthetic_live_epoch_change")
+    elif mutation == "risk_policy_epoch":
+        with lock._transaction() as state:
+            state.risk_policy_epoch += 1
+    elif mutation == "decision_record":
+        repository.decisions.clear()
+    else:
+        repository.activations.clear()
+
+    with pytest.raises(PromotionServiceError, match="repromotion_required"):
+        service.create_automated_intent(
+            _intent_request(),
+            now=NOW + timedelta(seconds=1),
+        )
+
+    assert scheduler.active is None
+    assert lock.state is LiveState.LOCKED
+    assert scheduler.live_send_count == 0
+
+
+def test_service_managed_scheduler_rejects_direct_intent_bypass() -> None:
+    lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
+    lock.bind_attestation(_hash("9"))
+    scheduler = AutomationScheduler()
+    repository = InMemoryPromotionRepository()
+    service = PromotionService(lock, scheduler, repository)
+    decision = service.evaluate_automated(
+        _evidence(),
+        target=PromotionStage.TESTNET_CANDIDATE,
+        now=NOW,
+    )
+    service.activate_testnet(decision, _artifact(), now=NOW)
+
+    with pytest.raises(
+        AutomationError,
+        match="automation_service_capability_required",
+    ):
+        scheduler.create_intent(
+            _intent_request(),
+            now=NOW + timedelta(seconds=1),
+        )
+
+    assert scheduler.active is not None
+    assert scheduler.live_send_count == 0
+
+
 def test_approved_artifact_runs_only_testnet_then_halts_and_relocks_on_change() -> None:
     lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
     lock.bind_attestation(_hash("9"))
@@ -124,14 +410,8 @@ def test_approved_artifact_runs_only_testnet_then_halts_and_relocks_on_change() 
         now=NOW,
     )
     activation = service.activate_testnet(testnet_decision, _artifact(), now=NOW)
-    intent = scheduler.create_intent(
-        AutomatedIntentRequest(
-            symbol="BTC_USDT",
-            market=MarketType.PERPETUAL,
-            direction=PositionDirection.LONG,
-            exposure_usdt=Decimal("50"),
-            planned_loss_usdt=Decimal("0.25"),
-        ),
+    intent = service.create_automated_intent(
+        _intent_request(),
         now=NOW,
     )
 
@@ -142,7 +422,7 @@ def test_approved_artifact_runs_only_testnet_then_halts_and_relocks_on_change() 
     assert scheduler.live_send_count == 0
     assert lock.state is LiveState.LOCKED
     with pytest.raises(AutomationError, match="planned_loss_limit"):
-        scheduler.create_intent(
+        service.create_automated_intent(
             AutomatedIntentRequest(
                 symbol="BTC_USDT",
                 market=MarketType.PERPETUAL,
@@ -156,6 +436,17 @@ def test_approved_artifact_runs_only_testnet_then_halts_and_relocks_on_change() 
     stopped = service.stop(now=NOW + timedelta(milliseconds=100))
     assert stopped is not None
     assert scheduler.active is None
+    replacement_evidence, replacement_artifact = _version("e")
+    replacement_decision = service.evaluate_automated(
+        replacement_evidence,
+        target=PromotionStage.TESTNET_CANDIDATE,
+        now=NOW + timedelta(milliseconds=150),
+    )
+    service.activate_testnet(
+        replacement_decision,
+        replacement_artifact,
+        now=NOW + timedelta(milliseconds=150),
+    )
     rolled_back = service.rollback_testnet(
         testnet_decision,
         _artifact(),
@@ -202,6 +493,7 @@ def test_approved_artifact_runs_only_testnet_then_halts_and_relocks_on_change() 
     assert [event.action for event in repository.lifecycle_events] == [
         "ACTIVATE",
         "STOP",
+        "ACTIVATE",
         "ROLLBACK",
         "HALT",
     ]

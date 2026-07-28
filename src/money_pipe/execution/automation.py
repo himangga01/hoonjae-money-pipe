@@ -110,11 +110,29 @@ class ActiveAutomation:
 class AutomationScheduler:
     """Create intents only; external order submission remains outside this component."""
 
-    __slots__ = ("_active", "_sequence")
+    __slots__ = ("_active", "_sequence", "_service_capability")
 
     def __init__(self) -> None:
         self._active: ActiveAutomation | None = None
         self._sequence = 0
+        self._service_capability: object | None = None
+
+    def _bind_service(self, capability: object) -> None:
+        if capability is None:
+            raise AutomationError("automation_service_capability_required")
+        if (
+            self._service_capability is not None
+            and self._service_capability is not capability
+        ):
+            raise AutomationError("automation_scheduler_already_managed")
+        self._service_capability = capability
+
+    def _require_service_capability(self, capability: object | None) -> None:
+        if (
+            self._service_capability is not None
+            and capability is not self._service_capability
+        ):
+            raise AutomationError("automation_service_capability_required")
 
     @property
     def active(self) -> ActiveAutomation | None:
@@ -131,7 +149,26 @@ class AutomationScheduler:
         *,
         promotion_decision_hash: str,
         now: datetime,
+        _capability: object | None = None,
     ) -> ActiveAutomation:
+        self._require_service_capability(_capability)
+        active = self.preview_activation(
+            artifact,
+            promotion_decision_hash=promotion_decision_hash,
+            now=now,
+        )
+        self._active = active
+        self._sequence = 0
+        return active
+
+    @staticmethod
+    def preview_activation(
+        artifact: ImmutableStrategyArtifact,
+        *,
+        promotion_decision_hash: str,
+        now: datetime,
+    ) -> ActiveAutomation:
+        """Validate and build an activation without mutating scheduler state."""
         ensure_utc(now)
         if artifact.environment is not Environment.TESTNET:
             raise AutomationError("testnet_only")
@@ -146,11 +183,10 @@ class AutomationScheduler:
             promotion_decision_hash=promotion_decision_hash,
             activated_at=now,
         )
-        self._active = active
-        self._sequence = 0
         return active
 
-    def stop(self) -> ActiveAutomation | None:
+    def stop(self, *, _capability: object | None = None) -> ActiveAutomation | None:
+        self._require_service_capability(_capability)
         previous = self._active
         self._active = None
         return previous
@@ -160,7 +196,9 @@ class AutomationScheduler:
         request: AutomatedIntentRequest,
         *,
         now: datetime,
+        _capability: object | None = None,
     ) -> AutomatedIntent:
+        self._require_service_capability(_capability)
         ensure_utc(now)
         active = self._active
         if active is None:

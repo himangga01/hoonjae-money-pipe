@@ -10,6 +10,8 @@ from money_pipe.config import Environment
 from money_pipe.domain.values import ensure_utc
 from money_pipe.execution.automation import (
     ActiveAutomation,
+    AutomatedIntent,
+    AutomatedIntentRequest,
     AutomationScheduler,
     ImmutableStrategyArtifact,
 )
@@ -40,6 +42,7 @@ class ActivationRecord:
     """Persisted strategy, RiskPolicy, mode, and data provenance."""
 
     activation_hash: str
+    artifact_hash: str
     environment: Environment
     hashes: EvidenceHashes
     execution_attestation_id: str
@@ -73,7 +76,28 @@ class PromotionRepository(Protocol):
     def append_lifecycle(self, record: AutomationLifecycleEvent) -> None:
         ...
 
+    def commit_activation(
+        self,
+        activation: ActivationRecord,
+        lifecycle: AutomationLifecycleEvent,
+    ) -> None:
+        ...
+
     def contains_decision(self, decision: GateDecision) -> bool:
+        ...
+
+    def contains_activation_target(
+        self,
+        *,
+        artifact_hash: str,
+        promotion_decision_hash: str,
+    ) -> bool:
+        ...
+
+    def contains_decision_hash(self, decision_hash: str) -> bool:
+        ...
+
+    def contains_activation_hash(self, activation_hash: str) -> bool:
         ...
 
 
@@ -96,14 +120,59 @@ class InMemoryPromotionRepository:
     def append_lifecycle(self, record: AutomationLifecycleEvent) -> None:
         self.lifecycle_events.append(record)
 
+    def commit_activation(
+        self,
+        activation: ActivationRecord,
+        lifecycle: AutomationLifecycleEvent,
+    ) -> None:
+        activation_count = len(self.activations)
+        lifecycle_count = len(self.lifecycle_events)
+        try:
+            self.append_activation(activation)
+            self.append_lifecycle(lifecycle)
+        except BaseException:
+            del self.activations[activation_count:]
+            del self.lifecycle_events[lifecycle_count:]
+            raise
+
     def contains_decision(self, decision: GateDecision) -> bool:
         return any(record.decision == decision for record in self.decisions)
+
+    def contains_activation_target(
+        self,
+        *,
+        artifact_hash: str,
+        promotion_decision_hash: str,
+    ) -> bool:
+        return any(
+            record.artifact_hash == artifact_hash
+            and record.promotion_decision_hash == promotion_decision_hash
+            for record in self.activations
+        )
+
+    def contains_decision_hash(self, decision_hash: str) -> bool:
+        return any(
+            record.decision.decision_hash == decision_hash
+            for record in self.decisions
+        )
+
+    def contains_activation_hash(self, activation_hash: str) -> bool:
+        return any(
+            record.activation_hash == activation_hash
+            for record in self.activations
+        )
 
 
 class PromotionService:
     """Evaluate, activate, stop, roll back, and invalidate promotions."""
 
-    __slots__ = ("_gate", "_live_lock", "_repository", "_scheduler")
+    __slots__ = (
+        "_gate",
+        "_live_lock",
+        "_repository",
+        "_scheduler",
+        "_scheduler_capability",
+    )
 
     def __init__(
         self,
@@ -116,6 +185,8 @@ class PromotionService:
         self._scheduler = scheduler
         self._repository = repository
         self._gate = gate or AutomatedPromotionGate()
+        self._scheduler_capability = object()
+        self._scheduler._bind_service(self._scheduler_capability)
 
     def evaluate_automated(
         self,
@@ -171,14 +242,15 @@ class PromotionService:
             and artifact.max_intent_exposure_usdt > decision.bounded_exposure_usdt
         ):
             raise PromotionServiceError("activation_exposure_exceeds_evidence")
-        active = self._scheduler.activate(
+        active = self._scheduler.preview_activation(
             artifact,
             promotion_decision_hash=decision.decision_hash,
             now=now,
         )
-        self._repository.append_activation(
+        self._repository.commit_activation(
             ActivationRecord(
                 activation_hash=active.activation_hash,
+                artifact_hash=artifact.artifact_hash,
                 environment=artifact.environment,
                 hashes=artifact.hashes,
                 execution_attestation_id=artifact.execution_attestation_id,
@@ -187,18 +259,21 @@ class PromotionService:
                 promotion_decision_hash=decision.decision_hash,
                 activated_at=now,
                 rollback=rollback,
-            )
-        )
-        self._repository.append_lifecycle(
+            ),
             AutomationLifecycleEvent(
                 action="ROLLBACK" if rollback else "ACTIVATE",
                 activation_hash=active.activation_hash,
                 environment=Environment.TESTNET,
                 recorded_at=now,
                 reason=None,
-            )
+            ),
         )
-        return active
+        return self._scheduler.activate(
+            artifact,
+            promotion_decision_hash=decision.decision_hash,
+            now=now,
+            _capability=self._scheduler_capability,
+        )
 
     def rollback_testnet(
         self,
@@ -208,12 +283,21 @@ class PromotionService:
         now: datetime,
     ) -> ActiveAutomation:
         """Roll back only to another independently approved immutable artifact."""
-        self._scheduler.stop()
+        current = self._scheduler.active
+        if current is None:
+            raise PromotionServiceError("active_testnet_required_for_rollback")
+        if current.artifact.artifact_hash == artifact.artifact_hash:
+            raise PromotionServiceError("rollback_target_is_current")
+        if not self._repository.contains_activation_target(
+            artifact_hash=artifact.artifact_hash,
+            promotion_decision_hash=decision.decision_hash,
+        ):
+            raise PromotionServiceError("rollback_target_not_previously_activated")
         return self.activate_testnet(decision, artifact, now=now, rollback=True)
 
     def stop(self, *, now: datetime) -> ActiveAutomation | None:
         ensure_utc(now)
-        previous = self._scheduler.stop()
+        previous = self._scheduler.stop(_capability=self._scheduler_capability)
         self._repository.append_lifecycle(
             AutomationLifecycleEvent(
                 action="STOP",
@@ -226,6 +310,44 @@ class PromotionService:
             )
         )
         return previous
+
+    def create_automated_intent(
+        self,
+        request: AutomatedIntentRequest,
+        *,
+        now: datetime,
+    ) -> AutomatedIntent:
+        """Create only under the current persisted activation authority."""
+        ensure_utc(now)
+        active = self._scheduler.active
+        if active is None:
+            raise PromotionServiceError("testnet_automation_not_active")
+        artifact = active.artifact
+        current_binding = (
+            artifact.execution_attestation_id
+            == self._live_lock.execution_attestation_id
+            and artifact.live_epoch == self._live_lock.live_epoch
+            and artifact.risk_policy_epoch == self._live_lock.risk_policy_epoch
+            and self._repository.contains_decision_hash(
+                active.promotion_decision_hash
+            )
+            and self._repository.contains_activation_hash(
+                active.activation_hash
+            )
+        )
+        if not current_binding:
+            self._scheduler.stop(_capability=self._scheduler_capability)
+            if (
+                artifact.live_epoch == self._live_lock.live_epoch
+                and artifact.risk_policy_epoch == self._live_lock.risk_policy_epoch
+            ):
+                self._live_lock.relock("promotion_binding_changed")
+            raise PromotionServiceError("repromotion_required")
+        return self._scheduler.create_intent(
+            request,
+            now=now,
+            _capability=self._scheduler_capability,
+        )
 
     def mark_bounded_live_candidate(
         self,
@@ -257,7 +379,7 @@ class PromotionService:
         validation = self._gate.validate_existing(decision, current)
         if validation.valid:
             return True
-        self._scheduler.stop()
+        self._scheduler.stop(_capability=self._scheduler_capability)
         self._live_lock.relock("promotion_binding_changed")
         return False
 
@@ -270,7 +392,7 @@ class PromotionService:
         ensure_utc(now)
         if decision.action is DemotionAction.KEEP:
             return
-        active = self._scheduler.stop()
+        active = self._scheduler.stop(_capability=self._scheduler_capability)
         self._repository.append_lifecycle(
             AutomationLifecycleEvent(
                 action=decision.action.value,
