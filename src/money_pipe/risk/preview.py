@@ -13,8 +13,9 @@ from decimal import (
 )
 from enum import StrEnum
 
-from money_pipe.domain.enums import MarketType, PositionDirection
+from money_pipe.domain.enums import MarketType, PositionDirection, VenueQuantityUnit
 from money_pipe.domain.errors import QuantizationError, UtcDatetimeError
+from money_pipe.domain.quantity import FuturesExecutionTerms
 from money_pipe.domain.values import canonical_decimal_text, ensure_utc, quantize_quantity
 from money_pipe.risk.policy import RiskRequest
 from money_pipe.signals.models import CurrentPriceCondition
@@ -141,6 +142,7 @@ class PreviewRequest:
     context: PreviewContext
     created_at: datetime
     futures: FuturesPreviewInputs | None
+    futures_execution_terms: FuturesExecutionTerms | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -166,9 +168,14 @@ class OrderPreview:
     price_tick: Decimal
     effective_entries: tuple[Decimal, ...]
     entry_amounts: tuple[Decimal, ...]
-    entry_quantities: tuple[Decimal, ...]
+    venue_quantity_unit: VenueQuantityUnit
+    venue_quantity_quantum: Decimal
+    venue_entry_quantities: tuple[Decimal, ...]
+    economic_base_entry_quantities: tuple[Decimal, ...]
     targets: tuple[Decimal, ...]
-    target_quantities: tuple[Decimal, ...]
+    venue_target_quantities: tuple[Decimal, ...]
+    economic_base_target_quantities: tuple[Decimal, ...]
+    futures_execution_terms: FuturesExecutionTerms | None
     quantity_residual_notional: Decimal
     stop_price: Decimal
     quote: Quote
@@ -196,6 +203,16 @@ class OrderPreview:
         return self.context.context_hash
 
     @property
+    def entry_quantities(self) -> tuple[Decimal, ...]:
+        """Return economic base quantities for legacy read-only callers."""
+        return self.economic_base_entry_quantities
+
+    @property
+    def target_quantities(self) -> tuple[Decimal, ...]:
+        """Return economic base quantities for legacy read-only callers."""
+        return self.economic_base_target_quantities
+
+    @property
     def preview_hash(self) -> str:
         """Hash every material display, execution, risk, and authority value."""
         return _sha256(
@@ -208,6 +225,12 @@ class OrderPreview:
                 "effective_entries": _decimals(self.effective_entries),
                 "entry_amounts": _decimals(self.entry_amounts),
                 "entry_quantities": _decimals(self.entry_quantities),
+                "economic_base_entry_quantities": _decimals(
+                    self.economic_base_entry_quantities
+                ),
+                "economic_base_target_quantities": _decimals(
+                    self.economic_base_target_quantities
+                ),
                 "environment": self.environment.value,
                 "estimated_fee": _decimal(self.estimated_fee),
                 "estimated_funding": _decimal(self.estimated_funding),
@@ -215,6 +238,9 @@ class OrderPreview:
                 "expires_at": _timestamp(self.expires_at),
                 "futures_maintenance_margin": _decimal_or_none(self.futures_maintenance_margin),
                 "futures_margin": _decimal_or_none(self.futures_margin),
+                "futures_execution_terms": _futures_execution_terms(
+                    self.futures_execution_terms
+                ),
                 "gap_stressed_loss": _decimal(self.gap_stressed_loss),
                 "leverage": _decimal(self.leverage),
                 "limit_remaining": _limit_view(self.limit_remaining),
@@ -246,6 +272,10 @@ class OrderPreview:
                 "target_quantities": _decimals(self.target_quantities),
                 "targets": _decimals(self.targets),
                 "trigger_basis": self.trigger_basis,
+                "venue_entry_quantities": _decimals(self.venue_entry_quantities),
+                "venue_quantity_quantum": _decimal(self.venue_quantity_quantum),
+                "venue_quantity_unit": self.venue_quantity_unit.value,
+                "venue_target_quantities": _decimals(self.venue_target_quantities),
             }
         )
 
@@ -295,38 +325,75 @@ def _build_preview(request: PreviewRequest) -> OrderPreview:
 
     with localcontext(_PREVIEW_DECIMAL_CONTEXT):
         _validate_price_ticks(request, effective_entries)
-        notional = (
+        planned_notional = (
             request.budget * request.leverage
             if request.market is MarketType.PERPETUAL
             else request.budget
         )
         if request.market is MarketType.PERPETUAL:
             _validate_futures_safety(request, _require_futures(request))
-        entry_amounts = _split_amount(notional, len(effective_entries))
+        entry_amounts = _split_amount(planned_notional, len(effective_entries))
         try:
-            entry_quantities = tuple(
-                quantize_quantity(amount / price, request.quantity_quantum)
-                for amount, price in zip(entry_amounts, effective_entries, strict=True)
-            )
+            if request.market is MarketType.PERPETUAL:
+                terms = _require_futures_execution_terms(request)
+                venue_quantity_unit = VenueQuantityUnit.CONTRACT
+                venue_quantity_quantum = terms.contract_quantum
+                venue_entry_quantities = tuple(
+                    quantize_quantity(
+                        (amount / price) / terms.quanto_multiplier,
+                        terms.contract_quantum,
+                    )
+                    for amount, price in zip(
+                        entry_amounts,
+                        effective_entries,
+                        strict=True,
+                    )
+                )
+                _validate_contract_bounds(venue_entry_quantities, terms)
+                economic_base_entry_quantities = tuple(
+                    quantity * terms.quanto_multiplier
+                    for quantity in venue_entry_quantities
+                )
+            else:
+                terms = None
+                venue_quantity_unit = VenueQuantityUnit.BASE_ASSET
+                venue_quantity_quantum = request.quantity_quantum
+                venue_entry_quantities = tuple(
+                    quantize_quantity(amount / price, request.quantity_quantum)
+                    for amount, price in zip(
+                        entry_amounts,
+                        effective_entries,
+                        strict=True,
+                    )
+                )
+                economic_base_entry_quantities = venue_entry_quantities
         except QuantizationError as error:
             raise PreviewError(error.code) from None
-        target_quantities = _target_quantities(
-            sum(entry_quantities, Decimal(0)),
+        venue_target_quantities = _target_quantities(
+            sum(venue_entry_quantities, Decimal(0)),
             len(request.targets),
-            request.quantity_quantum,
+            venue_quantity_quantum,
         )
+        if terms is None:
+            economic_base_target_quantities = venue_target_quantities
+        else:
+            economic_base_target_quantities = tuple(
+                quantity * terms.quanto_multiplier
+                for quantity in venue_target_quantities
+            )
         executed_notional = sum(
             (
                 quantity * price
                 for quantity, price in zip(
-                    entry_quantities,
+                    economic_base_entry_quantities,
                     effective_entries,
                     strict=True,
                 )
             ),
             Decimal(0),
         )
-        residual_notional = notional - executed_notional
+        residual_notional = planned_notional - executed_notional
+        notional = executed_notional
         estimated_fee = notional * request.fee_rate
         estimated_slippage = notional * request.slippage_rate
         estimated_funding = Decimal(0)
@@ -337,7 +404,7 @@ def _build_preview(request: PreviewRequest) -> OrderPreview:
             (
                 quantity * abs(price - request.stop_price)
                 for quantity, price in zip(
-                    entry_quantities,
+                    economic_base_entry_quantities,
                     effective_entries,
                     strict=True,
                 )
@@ -356,7 +423,7 @@ def _build_preview(request: PreviewRequest) -> OrderPreview:
         gap_stressed_loss = planned_loss
         if request.market is MarketType.PERPETUAL:
             futures = _require_futures(request)
-            futures_margin = request.budget
+            futures_margin = notional / request.leverage
             maintenance_margin = notional * futures.maintenance_margin_rate
             liquidation_distance = _liquidation_distance(request.direction, futures)
             liquidation_price = futures.liquidation_price
@@ -367,7 +434,7 @@ def _build_preview(request: PreviewRequest) -> OrderPreview:
                 (
                     quantity * price * futures.gap_stress_ratio
                     for quantity, price in zip(
-                        entry_quantities,
+                        economic_base_entry_quantities,
                         effective_entries,
                         strict=True,
                     )
@@ -396,9 +463,14 @@ def _build_preview(request: PreviewRequest) -> OrderPreview:
         price_tick=request.price_tick,
         effective_entries=effective_entries,
         entry_amounts=entry_amounts,
-        entry_quantities=entry_quantities,
+        venue_quantity_unit=venue_quantity_unit,
+        venue_quantity_quantum=venue_quantity_quantum,
+        venue_entry_quantities=venue_entry_quantities,
+        economic_base_entry_quantities=economic_base_entry_quantities,
         targets=request.targets,
-        target_quantities=target_quantities,
+        venue_target_quantities=venue_target_quantities,
+        economic_base_target_quantities=economic_base_target_quantities,
+        futures_execution_terms=terms,
         quantity_residual_notional=residual_notional,
         stop_price=request.stop_price,
         quote=request.quote,
@@ -551,6 +623,10 @@ def _validate_request(request: PreviewRequest) -> None:
     _validate_limit_view(request.limit_remaining)
     if request.market is MarketType.PERPETUAL:
         _validate_futures(_require_futures(request))
+        _validate_futures_execution_terms(
+            request,
+            _require_futures_execution_terms(request),
+        )
     else:
         if request.direction is not PositionDirection.LONG:
             raise PreviewError("spot_long_only")
@@ -558,6 +634,8 @@ def _validate_request(request: PreviewRequest) -> None:
             raise PreviewError("spot_leverage_one_required")
         if request.futures is not None:
             raise PreviewError("spot_futures_inputs_forbidden")
+        if request.futures_execution_terms is not None:
+            raise PreviewError("spot_futures_execution_terms_forbidden")
 
 
 def _validate_limit_view(values: RiskLimitView) -> None:
@@ -602,6 +680,53 @@ def _validate_futures(futures: FuturesPreviewInputs) -> None:
         raise PreviewError("positive_liquidation_and_mark_price_required")
     if futures.trigger_basis != "MARK_PRICE":
         raise PreviewError("mark_price_trigger_required")
+
+
+def _validate_futures_execution_terms(
+    request: PreviewRequest,
+    terms: FuturesExecutionTerms,
+) -> None:
+    numeric = (
+        terms.quanto_multiplier,
+        terms.contract_quantum,
+        terms.contract_min,
+        terms.contract_max,
+        terms.price_tick,
+    )
+    if any(not _finite_decimal(value) for value in numeric):
+        raise PreviewError("finite_decimal_required")
+    if any(not _decimal_magnitude_supported(value) for value in numeric):
+        raise PreviewError("decimal_magnitude_out_of_range")
+    if any(not _decimal_precision_supported(value) for value in numeric):
+        raise PreviewError("decimal_precision_out_of_range")
+    if (
+        terms.quanto_multiplier <= 0
+        or terms.contract_quantum <= 0
+        or terms.contract_min <= 0
+        or terms.contract_max < terms.contract_min
+        or terms.price_tick <= 0
+    ):
+        raise PreviewError("futures_execution_terms_invalid")
+    if (
+        not terms.symbol
+        or not terms.metadata_hash
+        or terms.symbol != request.symbol
+        or terms.metadata_hash != request.context.metadata_hash
+        or terms.contract_quantum != request.quantity_quantum
+        or terms.price_tick != request.price_tick
+    ):
+        raise PreviewError("futures_execution_terms_mismatch")
+
+
+def _validate_contract_bounds(
+    quantities: tuple[Decimal, ...],
+    terms: FuturesExecutionTerms,
+) -> None:
+    if any(
+        quantity < terms.contract_min or quantity > terms.contract_max
+        for quantity in quantities
+    ):
+        raise PreviewError("futures_contract_size_out_of_bounds")
 
 
 def _validate_futures_safety(
@@ -728,6 +853,14 @@ def _require_futures(request: PreviewRequest) -> FuturesPreviewInputs:
     return request.futures
 
 
+def _require_futures_execution_terms(
+    request: PreviewRequest,
+) -> FuturesExecutionTerms:
+    if not isinstance(request.futures_execution_terms, FuturesExecutionTerms):
+        raise PreviewError("futures_execution_terms_required")
+    return request.futures_execution_terms
+
+
 def _liquidation_distance(direction: PositionDirection, futures: FuturesPreviewInputs) -> Decimal:
     if direction is PositionDirection.LONG:
         return (futures.mark_price - futures.liquidation_price) / futures.mark_price
@@ -795,6 +928,22 @@ def _decimal_or_none(value: Decimal | None) -> str | None:
 
 def _limit_view(values: RiskLimitView) -> list[list[str]]:
     return [[name, _decimal(value)] for name, value in values]
+
+
+def _futures_execution_terms(
+    value: FuturesExecutionTerms | None,
+) -> dict[str, str] | None:
+    if value is None:
+        return None
+    return {
+        "contract_max": _decimal(value.contract_max),
+        "contract_min": _decimal(value.contract_min),
+        "contract_quantum": _decimal(value.contract_quantum),
+        "metadata_hash": value.metadata_hash,
+        "price_tick": _decimal(value.price_tick),
+        "quanto_multiplier": _decimal(value.quanto_multiplier),
+        "symbol": value.symbol,
+    }
 
 
 def _timestamp(value: datetime) -> str:

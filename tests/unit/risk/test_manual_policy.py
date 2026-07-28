@@ -17,7 +17,8 @@ from money_pipe.control.confirmation import (
     ConfirmationStore,
     InMemoryConfirmationStore,
 )
-from money_pipe.domain.enums import MarketType, PositionDirection
+from money_pipe.domain.enums import MarketType, PositionDirection, VenueQuantityUnit
+from money_pipe.domain.quantity import FuturesExecutionTerms
 from money_pipe.risk.policy import ManualRiskPolicy, RiskCode, RiskRequest, RiskSnapshot
 from money_pipe.risk.preview import (
     FuturesPreviewInputs,
@@ -170,6 +171,25 @@ def _preview_request(**changes: object) -> PreviewRequest:
             liquidation_buffer=D("0.05"),
             funding_rate=D("0.001"),
             trigger_basis="MARK_PRICE",
+        )
+    if (
+        values["market"] is MarketType.PERPETUAL
+        and "futures_execution_terms" not in changes
+    ):
+        context = values["context"]
+        assert isinstance(context, PreviewContext)
+        quantity_quantum = values["quantity_quantum"]
+        price_tick = values["price_tick"]
+        assert isinstance(quantity_quantum, Decimal)
+        assert isinstance(price_tick, Decimal)
+        values["futures_execution_terms"] = FuturesExecutionTerms(
+            symbol=str(values["symbol"]),
+            metadata_hash=context.metadata_hash,
+            quanto_multiplier=D("1"),
+            contract_quantum=quantity_quantum,
+            contract_min=quantity_quantum,
+            contract_max=D("1000000000"),
+            price_tick=price_tick,
         )
     return PreviewRequest(**values)  # type: ignore[arg-type]
 
@@ -559,20 +579,20 @@ def test_preview_uses_quote_without_chasing_and_shows_futures_risk_values() -> N
     preview = build_preview(_preview_request(quote=_quote(best_ask=D("101"))))
 
     assert preview.effective_entries == (D("100"), D("95"))
-    assert preview.futures_margin == D("1000")
-    assert preview.futures_maintenance_margin == D("20")
+    assert preview.futures_margin == D("999.985")
+    assert preview.futures_maintenance_margin == D("19.999700")
     assert preview.liquidation_distance == D("0.2")
     assert preview.entry_amounts == (D("2000"), D("2000"))
     assert preview.entry_quantities == (D("20"), D("21.052"))
     assert preview.target_quantities == (D("41.052"),)
     assert preview.quantity_residual_notional == D("0.06")
-    assert preview.estimated_fee == D("4")
-    assert preview.estimated_slippage == D("8")
-    assert preview.estimated_funding == D("4")
-    assert preview.planned_loss == D("321.260")
-    assert preview.notional == D("4000")
+    assert preview.estimated_fee == D("3.999940")
+    assert preview.estimated_slippage == D("7.999880")
+    assert preview.estimated_funding == D("3.999940")
+    assert preview.planned_loss == D("321.259760")
+    assert preview.notional == D("3999.940")
     assert preview.leverage == D("4")
-    assert preview.gap_stressed_loss == D("615.99100")
+    assert preview.gap_stressed_loss == D("615.990760")
     assert preview.planned_loss < preview.gap_stressed_loss
     assert preview.environment is TradingEnvironment.TESTNET
     assert preview.mode is TradingMode.MANUAL
@@ -583,6 +603,116 @@ def test_preview_uses_quote_without_chasing_and_shows_futures_risk_values() -> N
     assert preview.risk_policy_hash == "sha256:risk-policy-v1"
     assert preview.limit_utilization == MANUAL_LIMIT_UTILIZATION
     assert preview.limit_remaining == MANUAL_LIMIT_REMAINING
+
+
+@pytest.mark.unit
+def test_perpetual_preview_separates_contracts_from_economic_base_quantity() -> None:
+    terms = FuturesExecutionTerms(
+        symbol="VVV_USDT",
+        metadata_hash="sha256:metadata-v1",
+        quanto_multiplier=D("0.0001"),
+        contract_quantum=D("1"),
+        contract_min=D("1"),
+        contract_max=D("100000"),
+        price_tick=D("0.1"),
+    )
+    preview = build_preview(
+        _preview_request(
+            budget=D("100"),
+            leverage=D("1"),
+            quantity_quantum=D("1"),
+            price_tick=D("0.1"),
+            quoted_entries=(D("1000"),),
+            targets=(D("1100"),),
+            stop_price=D("900"),
+            quote=_quote(best_ask=D("1000"), best_bid=D("999")),
+            current_price_condition=CurrentPriceCondition.QUOTED_ONLY,
+            context=_context(metadata_hash=terms.metadata_hash),
+            futures_execution_terms=terms,
+            futures=FuturesPreviewInputs(
+                maintenance_margin_rate=D("0.005"),
+                liquidation_price=D("800"),
+                mark_price=D("1000"),
+                gap_stress_ratio=D("0.15"),
+                liquidation_buffer=D("0.05"),
+                funding_rate=D("0.001"),
+                trigger_basis="MARK_PRICE",
+            ),
+        )
+    )
+
+    assert preview.venue_quantity_unit is VenueQuantityUnit.CONTRACT
+    assert preview.venue_entry_quantities == (D("1000"),)
+    assert preview.economic_base_entry_quantities == (D("0.1"),)
+    assert preview.entry_quantities == preview.economic_base_entry_quantities
+    assert preview.venue_target_quantities == (D("1000"),)
+    assert preview.economic_base_target_quantities == (D("0.1"),)
+    assert preview.notional == D("100")
+    assert preview.quantity_residual_notional == D("0")
+
+
+@pytest.mark.unit
+def test_spot_preview_keeps_base_as_venue_and_economic_quantity() -> None:
+    preview = build_preview(
+        _preview_request(
+            market=MarketType.SPOT,
+            leverage=D("1"),
+            futures=None,
+        )
+    )
+
+    assert preview.venue_quantity_unit is VenueQuantityUnit.BASE_ASSET
+    assert preview.venue_quantity_quantum == D("0.001")
+    assert preview.venue_entry_quantities == (D("5"), D("5.263"))
+    assert (
+        preview.venue_entry_quantities
+        == preview.economic_base_entry_quantities
+        == preview.entry_quantities
+    )
+    assert (
+        preview.venue_target_quantities
+        == preview.economic_base_target_quantities
+        == preview.target_quantities
+    )
+    assert preview.futures_execution_terms is None
+
+
+@pytest.mark.unit
+def test_perpetual_preview_rejects_missing_execution_terms() -> None:
+    with pytest.raises(PreviewError, match="futures_execution_terms_required"):
+        build_preview(_preview_request(futures_execution_terms=None))
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("symbol", "OTHER_USDT"),
+        ("metadata_hash", "sha256:other-metadata"),
+        ("contract_quantum", D("0.1")),
+        ("price_tick", D("1")),
+    ],
+)
+def test_perpetual_preview_rejects_execution_terms_drift(
+    field: str,
+    value: object,
+) -> None:
+    terms = FuturesExecutionTerms(
+        symbol="VVV_USDT",
+        metadata_hash="sha256:metadata-v1",
+        quanto_multiplier=D("0.0001"),
+        contract_quantum=D("1"),
+        contract_min=D("1"),
+        contract_max=D("100000"),
+        price_tick=D("0.01"),
+    )
+
+    with pytest.raises(PreviewError, match="futures_execution_terms_mismatch"):
+        build_preview(
+            _preview_request(
+                futures_execution_terms=replace(terms, **{field: value}),
+            )
+        )
 
 
 @pytest.mark.unit
@@ -1254,12 +1384,15 @@ def test_confirmation_record_binds_nonidentifying_telegram_receipt_and_preview_h
         pytest.param(
             lambda preview: replace(
                 preview,
-                entry_quantities=(D("4.99"), D("5.273")),
+                economic_base_entry_quantities=(D("4.99"), D("5.273")),
             ),
             id="entry-quantities",
         ),
         pytest.param(
-            lambda preview: replace(preview, target_quantities=(D("10.262"),)),
+            lambda preview: replace(
+                preview,
+                economic_base_target_quantities=(D("10.262"),),
+            ),
             id="target-quantities",
         ),
         pytest.param(

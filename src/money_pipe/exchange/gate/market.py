@@ -8,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 
 from money_pipe.config import Environment
 from money_pipe.domain.enums import OrderSide, PositionDirection, SubmissionAction
+from money_pipe.domain.quantity import FuturesExecutionTerms
 from money_pipe.domain.values import (
     quantize_entry_price,
     quantize_quantity,
@@ -116,6 +117,68 @@ def select_perpetual(
         enable_decimal=enable_decimal,
         leverage_min=_positive_decimal(selected, "leverage_min"),
         leverage_max=_positive_decimal(selected, "leverage_max"),
+    )
+
+
+def resolve_futures_execution_terms(
+    metadata: FuturesContract,
+    *,
+    metadata_hash: str,
+    environment: Environment,
+    hashed_account: str,
+    now: datetime,
+    size_capability: DecimalSizeCapabilityAttestation | None,
+) -> FuturesExecutionTerms:
+    """Bind authoritative Gate contract metadata to one execution quantity unit."""
+    if (
+        not isinstance(metadata, FuturesContract)
+        or not isinstance(metadata_hash, str)
+        or not metadata_hash
+    ):
+        raise GateMarketError("futures_execution_metadata_required")
+    if (
+        environment is not Environment.TESTNET
+        or not isinstance(hashed_account, str)
+        or _HASHED_ACCOUNT.fullmatch(hashed_account) is None
+        or not isinstance(now, datetime)
+        or now.utcoffset() != timedelta(0)
+    ):
+        raise GateMarketError("testnet_sizing_context_required")
+    values = (
+        metadata.quanto_multiplier,
+        metadata.price_tick,
+        metadata.size_min,
+        metadata.size_max,
+    )
+    if (
+        any(not isinstance(value, Decimal) or not value.is_finite() for value in values)
+        or metadata.quanto_multiplier <= 0
+        or metadata.price_tick <= 0
+        or metadata.size_min <= 0
+        or metadata.size_max < metadata.size_min
+    ):
+        raise GateMarketError("futures_execution_metadata_rejected")
+    if metadata.enable_decimal:
+        if not _valid_size_capability(
+            size_capability,
+            metadata=metadata,
+            environment=environment,
+            hashed_account=hashed_account,
+            now=now,
+        ):
+            raise GateMarketError("UNSUPPORTED_SIZE_QUANTUM_CAPABILITY")
+        assert size_capability is not None
+        contract_quantum = size_capability.size_quantum
+    else:
+        contract_quantum = Decimal(1)
+    return FuturesExecutionTerms(
+        symbol=metadata.name,
+        metadata_hash=metadata_hash,
+        quanto_multiplier=metadata.quanto_multiplier,
+        contract_quantum=contract_quantum,
+        contract_min=metadata.size_min,
+        contract_max=metadata.size_max,
+        price_tick=metadata.price_tick,
     )
 
 

@@ -20,6 +20,7 @@ from money_pipe.exchange.gate.market import (
     quantize_contract_size,
     quantize_entry,
     quantize_stop,
+    resolve_futures_execution_terms,
     resolve_leverage,
     select_perpetual,
     select_spot,
@@ -38,6 +39,7 @@ from money_pipe.exchange.gate.models import (
     PerpetualCapabilityEvidence,
     PerpetualCapabilityPort,
 )
+from money_pipe.execution.authority import _mint_order_authority
 from money_pipe.execution.identity import (
     LogicalSubmission,
     LogicalSubmissionIdentity,
@@ -45,6 +47,7 @@ from money_pipe.execution.identity import (
 )
 
 NOW = datetime(2026, 7, 17, tzinfo=UTC)
+ORDER_CAPABILITY = _mint_order_authority()
 
 
 class QueueTransport(GateTransport):
@@ -379,6 +382,53 @@ def test_risk_tier_and_position_schema_fail_closed() -> None:
 
 
 @pytest.mark.contract
+@pytest.mark.parametrize(
+    ("enable_decimal", "capability", "expected_quantum"),
+    [
+        (False, None, Decimal("1")),
+        (
+            True,
+            decimal_size_attestation(size_quantum=Decimal("0.0001")),
+            Decimal("0.0001"),
+        ),
+    ],
+)
+def test_perpetual_execution_terms_bind_authoritative_contract_metadata(
+    enable_decimal: bool,
+    capability: DecimalSizeCapabilityAttestation | None,
+    expected_quantum: Decimal,
+) -> None:
+    metadata = select_perpetual(
+        [
+            contract_payload(
+                enable_decimal=enable_decimal,
+                order_size_min="0.001",
+                order_size_max="123.456",
+            )
+        ],
+        "BTC_USDT",
+        settle="USDT",
+    )
+
+    terms = resolve_futures_execution_terms(
+        metadata,
+        metadata_hash="sha256:metadata-v1",
+        environment=Environment.TESTNET,
+        hashed_account="sha256:" + "b" * 64,
+        now=NOW,
+        size_capability=capability,
+    )
+
+    assert terms.symbol == metadata.name
+    assert terms.metadata_hash == "sha256:metadata-v1"
+    assert terms.quanto_multiplier == Decimal("0.0001")
+    assert terms.contract_quantum == expected_quantum
+    assert terms.contract_min == Decimal("0.001")
+    assert terms.contract_max == Decimal("123.456")
+    assert terms.price_tick == Decimal("0.1")
+
+
+@pytest.mark.contract
 def test_order_size_min_is_a_bound_not_a_decimal_quantum() -> None:
     metadata = select_perpetual(
         [contract_payload(enable_decimal=True, order_size_min="0.001")],
@@ -520,6 +570,7 @@ async def test_unsupported_auto_margin_capability_fails_closed_without_fake_fiel
 
     with pytest.raises(GateMarketError, match="UNSUPPORTED_AUTO_ADD_MARGIN_CAPABILITY"):
         await client.configure_perpetual(
+            capability=ORDER_CAPABILITY,
             contract="BTC_USDT",
             leverage_range=(Decimal("3"), Decimal("4")),
             risk_policy_max=Decimal("5"),
@@ -537,6 +588,7 @@ async def test_invalid_or_unavailable_capability_attestation_fails_closed(raises
 
     with pytest.raises(GateMarketError, match="UNSUPPORTED_AUTO_ADD_MARGIN_CAPABILITY"):
         await client.configure_perpetual(
+            capability=ORDER_CAPABILITY,
             contract="BTC_USDT",
             leverage_range=(Decimal("3"), Decimal("4")),
             risk_policy_max=Decimal("5"),
@@ -566,6 +618,7 @@ async def test_initial_position_contract_mismatch_fails_before_capability_and_wr
 
     with pytest.raises(GateMarketError, match="readback_contract_mismatch"):
         await client.configure_perpetual(
+            capability=ORDER_CAPABILITY,
             contract="BTC_USDT",
             leverage_range=(Decimal("3"), Decimal("4")),
             risk_policy_max=Decimal("5"),
@@ -582,6 +635,7 @@ async def test_leverage_isolated_and_current_risk_tier_are_read_back_with_attest
     )
 
     readback = await client.configure_perpetual(
+        capability=ORDER_CAPABILITY,
         contract="BTC_USDT",
         leverage_range=(Decimal("3"), Decimal("4")),
         risk_policy_max=Decimal("5"),
@@ -627,6 +681,7 @@ async def test_post_write_leverage_isolation_and_tier_mismatch_fail_closed(
     )
     with pytest.raises(GateMarketError, match=error_code):
         await client.configure_perpetual(
+            capability=ORDER_CAPABILITY,
             contract="BTC_USDT",
             leverage_range=(Decimal("3"), Decimal("4")),
             risk_policy_max=Decimal("5"),
@@ -657,6 +712,7 @@ async def test_leverage_mutation_response_itself_must_match_authoritative_state(
 
     with pytest.raises(GateMarketError, match=error_code):
         await client.configure_perpetual(
+            capability=ORDER_CAPABILITY,
             contract="BTC_USDT",
             leverage_range=(Decimal("3"), Decimal("4")),
             risk_policy_max=Decimal("5"),
@@ -682,6 +738,7 @@ async def test_invalid_or_out_of_tier_leverage_is_rejected_without_clamping(
     )
     with pytest.raises(GateMarketError, match="leverage_range_rejected"):
         await client.configure_perpetual(
+            capability=ORDER_CAPABILITY,
             contract="BTC_USDT",
             leverage_range=leverage_range,
             risk_policy_max=Decimal("5"),
@@ -928,6 +985,7 @@ async def test_reduce_only_order_sends_the_exact_serialized_body_once() -> None:
     result = await gate.create_reduce_only_order(
         close,
         identity=identity,
+        capability=ORDER_CAPABILITY,
         request_expiry_ms=int(NOW.timestamp() * 1000) + 30_000,
     )
 
@@ -969,6 +1027,7 @@ async def test_full_close_sends_the_exact_serialized_body_once() -> None:
     result = await gate.create_reduce_only_order(
         close,
         identity=identity,
+        capability=ORDER_CAPABILITY,
         request_expiry_ms=int(NOW.timestamp() * 1000) + 30_000,
     )
 
@@ -1047,6 +1106,7 @@ async def test_signed_zero_full_close_size_is_rejected_before_transport() -> Non
         await gate.create_reduce_only_order(
             signed_zero_close,
             identity=identity,
+            capability=ORDER_CAPABILITY,
             request_expiry_ms=int(NOW.timestamp() * 1000) + 30_000,
         )
     assert transport.requests == []
@@ -1134,6 +1194,7 @@ async def test_full_close_semantics_must_match_identity_before_transport(
         await gate.create_reduce_only_order(
             tampered_close,
             identity=mismatched_identity,
+            capability=ORDER_CAPABILITY,
             request_expiry_ms=int(NOW.timestamp() * 1000) + 30_000,
         )
     assert transport.requests == []

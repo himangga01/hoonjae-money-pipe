@@ -24,6 +24,13 @@ class MarketType(StrEnum):
     PERPETUAL = "PERPETUAL"
 
 
+class VenueQuantityUnit(StrEnum):
+    """Unit carried by an exchange order or fill payload."""
+
+    BASE_ASSET = "BASE_ASSET"
+    CONTRACT = "CONTRACT"
+
+
 class OrderLegType(StrEnum):
     """Logical role of an order within an intent."""
 
