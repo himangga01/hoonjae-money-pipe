@@ -21,6 +21,9 @@ dependencies = [
   "websockets>=15,<17",
 ]
 
+[project.scripts]
+money-pipe = "money_pipe.cli:main"
+
 [dependency-groups]
 dev = [
   "hypothesis>=6.151,<7",
