@@ -3,10 +3,12 @@
 import hashlib
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from decimal import Decimal
 from enum import StrEnum
 from typing import Protocol
 
 from money_pipe.config import is_canonical_sha256_reference
+from money_pipe.promotion.evidence import content_hash
 from money_pipe.promotion.live_lock import LiveLock
 from money_pipe.promotion.state import (
     PromotionSecurityState,
@@ -75,6 +77,84 @@ class TotpProvider(Protocol):
     def verify(self, one_time_code: str, *, at: datetime) -> TotpVerification:
         """Verify in the provider without exposing its secret."""
         ...
+
+
+class VaultTotpVerifier(Protocol):
+    """Narrow vault boundary that never returns or accepts a TOTP secret."""
+
+    def verify_totp(
+        self,
+        *,
+        key_ref: str,
+        one_time_code: str,
+        at: datetime,
+    ) -> TotpVerification:
+        """Verify one code against a vault-owned key reference."""
+        ...
+
+
+@dataclass(frozen=True, slots=True)
+class VaultBackedTotpProvider:
+    """Adapter binding the core provider port to a vault-owned TOTP key."""
+
+    verifier: VaultTotpVerifier
+    key_ref: str
+
+    def __post_init__(self) -> None:
+        if not self.key_ref or self.key_ref != self.key_ref.strip():
+            raise ValueError("vault_key_reference_required")
+
+    def verify(self, one_time_code: str, *, at: datetime) -> TotpVerification:
+        return self.verifier.verify_totp(
+            key_ref=self.key_ref,
+            one_time_code=one_time_code,
+            at=at,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class PromotionStepUpTarget:
+    """All authority values cryptographically bound to one step-up operation."""
+
+    operation: StepUpOperation
+    execution_attestation_id: str
+    promotion_decision_hash: str
+    approval_event_hash: str
+    risk_policy_hash: str
+    live_epoch: int
+    risk_policy_epoch: int
+    current_exposure_usdt: Decimal
+    requested_exposure_usdt: Decimal
+
+    def __post_init__(self) -> None:
+        for value in (
+            self.execution_attestation_id,
+            self.promotion_decision_hash,
+            self.approval_event_hash,
+            self.risk_policy_hash,
+        ):
+            if not is_canonical_sha256_reference(value):
+                raise ValueError("canonical_sha256_reference_required")
+        for epoch in (self.live_epoch, self.risk_policy_epoch):
+            if isinstance(epoch, bool) or not isinstance(epoch, int) or epoch < 0:
+                raise ValueError("nonnegative_epoch_required")
+        for value in (
+            self.current_exposure_usdt,
+            self.requested_exposure_usdt,
+        ):
+            if not isinstance(value, Decimal) or not value.is_finite() or value < 0:
+                raise ValueError("nonnegative_finite_exposure_required")
+        if self.requested_exposure_usdt <= 0:
+            raise ValueError("bounded_exposure_required")
+        if (
+            self.operation is StepUpOperation.RISK_LIMIT_INCREASE
+            and self.requested_exposure_usdt <= self.current_exposure_usdt
+        ):
+            raise ValueError("risk_increase_required")
+
+    @property
+    def target_hash(self) -> str:
+        return content_hash(self)
 
 
 @dataclass(frozen=True, slots=True)
@@ -155,6 +235,20 @@ class StepUpService:
             state.issued_challenges[challenge_hash] = _stored_challenge(challenge)
             return challenge
 
+    def issue_bound_challenge(
+        self,
+        target: PromotionStepUpTarget,
+        *,
+        now: datetime,
+    ) -> StepUpChallenge:
+        """Issue a challenge bound to promotion, approval, exposure, and epochs."""
+        self._require_current_target(target)
+        return self.issue_challenge(
+            operation=target.operation,
+            target_hash=target.target_hash,
+            now=now,
+        )
+
     def verify_and_consume(
         self,
         challenge: StepUpChallenge,
@@ -201,6 +295,28 @@ class StepUpService:
             verified_at=now,
         )
 
+    def verify_bound_and_consume(
+        self,
+        challenge: StepUpChallenge,
+        *,
+        target: PromotionStepUpTarget,
+        one_time_code: str,
+        now: datetime,
+    ) -> StepUpAuthorization:
+        """Verify only the exact immutable target used to issue the challenge."""
+        if (
+            challenge.operation is not target.operation
+            or challenge.target_hash != target.target_hash
+        ):
+            raise StepUpOperationMismatchError("target_mismatch")
+        self._require_current_target(target)
+        return self.verify_and_consume(
+            challenge,
+            operation=target.operation,
+            one_time_code=one_time_code,
+            now=now,
+        )
+
     def new_exposure_paused(self, now: datetime) -> bool:
         """Return whether the 15-minute security pause is active."""
         with self._live_lock._transaction() as state:
@@ -219,6 +335,15 @@ class StepUpService:
             state.issued_challenges.clear()
             state.locked_until = None
             relock_promotion_state(state, f"step_up_{action.value}")
+
+    def _require_current_target(self, target: PromotionStepUpTarget) -> None:
+        with self._live_lock._transaction() as state:
+            if (
+                state.execution_attestation_id != target.execution_attestation_id
+                or state.live_epoch != target.live_epoch
+                or state.risk_policy_epoch != target.risk_policy_epoch
+            ):
+                raise StepUpOperationMismatchError("security_binding_mismatch")
 
     @staticmethod
     def _require_not_locked(state: PromotionSecurityState, now: datetime) -> None:

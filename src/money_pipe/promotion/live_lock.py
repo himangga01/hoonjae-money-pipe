@@ -110,6 +110,11 @@ class LiveLock:
         with self._transaction() as state:
             return state.reason_code
 
+    @property
+    def execution_attestation_id(self) -> str | None:
+        with self._transaction() as state:
+            return state.execution_attestation_id
+
     def bind_attestation(self, attestation_id: str) -> None:
         """Bind only a content hash, never account identity or raw evidence."""
         if not is_canonical_sha256_reference(attestation_id):
@@ -121,6 +126,14 @@ class LiveLock:
         """Atomically increment the durable epoch and relock every projection."""
         with self._transaction() as state:
             return relock_promotion_state(state, reason_code)
+
+    def mark_candidate(self, reason_code: str = "bounded_live_candidate") -> None:
+        """Record a non-submitting evidence candidate without unlocking live."""
+        with self._transaction() as state:
+            if state.live_state is LiveState.LATCHED:
+                raise LiveAuthorityError("latched_live_state")
+            state.live_state = LiveState.CANDIDATE
+            state.reason_code = reason_code
 
     def require_submission_authority(
         self,
