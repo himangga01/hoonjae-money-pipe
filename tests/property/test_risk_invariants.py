@@ -16,6 +16,7 @@ from money_pipe.control.confirmation import (
 from money_pipe.domain.enums import MarketType, PositionDirection
 from money_pipe.risk.policy import ManualRiskPolicy, RiskCode, RiskRequest, RiskSnapshot
 from money_pipe.risk.preview import (
+    FuturesExecutionTerms,
     FuturesPreviewInputs,
     OrderPreview,
     PreviewContext,
@@ -208,6 +209,15 @@ def _preview(
             liquidation_buffer=Decimal("0.05"),
             funding_rate=Decimal("0.001"),
             trigger_basis="MARK_PRICE",
+        ),
+        futures_execution_terms=FuturesExecutionTerms(
+            symbol="X_USDT",
+            metadata_hash=context.metadata_hash,
+            quanto_multiplier=Decimal("1"),
+            contract_quantum=Decimal("0.001"),
+            contract_min=Decimal("0.001"),
+            contract_max=Decimal("1000000000"),
+            price_tick=Decimal("0.01"),
         ),
     )
     return build_preview(request), context
@@ -440,6 +450,8 @@ def test_preview_liquidation_buffer_boundary_is_strict(
     stop = boundary + offset if direction is PositionDirection.LONG else boundary - offset
     _, context = _preview(direction)
     request_preview, _ = _preview(direction)
+    execution_terms = request_preview.futures_execution_terms
+    assert execution_terms is not None
     request = PreviewRequest(
         preview_id="buffer-property",
         environment=request_preview.environment,
@@ -476,6 +488,10 @@ def test_preview_liquidation_buffer_boundary_is_strict(
             liquidation_buffer=Decimal("0.05"),
             funding_rate=Decimal("0.001"),
             trigger_basis="MARK_PRICE",
+        ),
+        futures_execution_terms=replace(
+            execution_terms,
+            price_tick=Decimal("0.0001"),
         ),
     )
 
