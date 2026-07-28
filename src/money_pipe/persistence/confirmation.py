@@ -216,6 +216,11 @@ class ManualCommandUnitOfWork(Protocol):
         preview_id: str,
     ) -> DurableManualPreview | None: ...
 
+    async def load_preview(
+        self,
+        preview_id: str,
+    ) -> DurableManualPreview | None: ...
+
     async def confirm_and_persist(
         self,
         command: ConfirmAndPersistCommand,
@@ -462,6 +467,29 @@ class SqlAlchemyManualCommandUnitOfWork:
         except SQLAlchemyError:
             raise DurableConfirmationError("preview_read_unavailable") from None
 
+    async def load_preview(
+        self,
+        preview_id: str,
+    ) -> DurableManualPreview | None:
+        """Load immutable preview context even after confirmation consumption."""
+        _require_uuid(preview_id, "canonical_preview_id_required")
+        try:
+            async with self._sessions() as session:
+                preview_row = await session.get(ManualPreviewRow, preview_id)
+                if preview_row is None:
+                    return None
+                preview = OrderPreview.from_canonical_bytes(
+                    bytes(preview_row.canonical_preview)
+                )
+                if (
+                    preview.preview_id != preview_row.preview_id
+                    or preview.preview_hash != preview_row.preview_hash
+                ):
+                    raise DurableConfirmationError("persisted_preview_corrupt")
+                return _pending_from_row(preview_row, preview)
+        except SQLAlchemyError:
+            raise DurableConfirmationError("preview_read_unavailable") from None
+
     async def confirm_and_persist(
         self,
         command: ConfirmAndPersistCommand,
@@ -479,7 +507,7 @@ class SqlAlchemyManualCommandUnitOfWork:
             or command.intent.intent_id != command.envelope.intent_id
             or command.expected_authority != command.envelope.authority
             or command.intent.authority != command.expected_authority
-            or command.receipt.callback_query_ref != command.nonce_hash
+            or command.receipt.callback_query_ref is None
         ):
             raise DurableConfirmationError("confirm_command_binding_mismatch")
         try:
@@ -569,6 +597,9 @@ class SqlAlchemyManualCommandUnitOfWork:
                 )
                 confirmation_row.state = ConfirmationStatus.CONSUMED.value
                 confirmation_row.intent_id = command.intent.intent_id
+                confirmation_row.telegram_receipt_ref = (
+                    command.receipt.telegram_receipt_ref
+                )
                 confirmation_row.consumed_at = consumed.consumed_at
                 confirmation_row.version += 1
                 session.add(
@@ -803,7 +834,8 @@ async def _receipt_result(
     if receipt.callback_query_id is not None:
         confirmation = await session.scalar(
             select(ManualConfirmationRow).where(
-                ManualConfirmationRow.nonce_hash == receipt.callback_query_id
+                ManualConfirmationRow.telegram_receipt_ref
+                == receipt.telegram_receipt_ref
             )
         )
         if confirmation is not None:
