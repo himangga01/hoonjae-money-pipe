@@ -11,6 +11,7 @@ import httpx
 
 from money_pipe.config import Environment
 from money_pipe.domain.enums import OrderSide
+from money_pipe.execution.gate_result import GateOrderReadResult
 
 
 class GateContractError(ValueError):
@@ -106,6 +107,47 @@ class SpotOrder:
     gross_quote: Decimal
     fee_quote: Decimal
     all_in_quote: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class SpotFill:
+    """Validated authoritative Gate spot trade for one recovered order."""
+
+    fill_id: str
+    order_id: str
+    symbol: str
+    side: OrderSide
+    amount: Decimal
+    price: Decimal
+    fee: Decimal
+    fee_currency: str
+    create_time: Decimal
+
+
+class SpotOrderReconciliationState(StrEnum):
+    """Safe spot-order outcome after one write and authoritative reads."""
+
+    SUBMITTED = "SUBMITTED"
+    RECONCILED = "RECONCILED"
+    ORDER_OPEN = "ORDER_OPEN"
+    AMBIGUOUS = "AMBIGUOUS"
+    FAILED = "FAILED"
+
+
+@dataclass(frozen=True, slots=True)
+class SpotOrderSubmission(GateOrderReadResult):
+    """Spot result backed by an exact logical identity, order, and trades."""
+
+    state: SpotOrderReconciliationState
+    order_id: str | None
+    fill_ids: tuple[str, ...] = ()
+    status: str | None = None
+    replacement_allowed: bool = False
+    fills: tuple[SpotFill, ...] = ()
+    order_amount: Decimal | None = None
+    order_left: Decimal | None = None
+    filled_base: Decimal | None = None
+    filled_quote: Decimal | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -302,6 +344,7 @@ class FuturesFill:
     contract: str
     size: Decimal
     price: Decimal
+    fee: Decimal
     create_time: Decimal
 
 
@@ -327,7 +370,7 @@ class FuturesOrderReconciliationState(StrEnum):
 
 
 @dataclass(frozen=True, slots=True)
-class FuturesOrderSubmission:
+class FuturesOrderSubmission(GateOrderReadResult):
     """Ordinary order result backed by validated order, fills, and position."""
 
     state: FuturesOrderReconciliationState

@@ -2,6 +2,9 @@
 
 from money_pipe.exchange.gate.client import (
     GateApiError,
+    GateDefinitiveRejectionError,
+    GateReadUnavailableError,
+    GateReconcileExistingError,
     GateRestClient,
     GateUnknownOutcomeError,
 )
@@ -46,6 +49,12 @@ from money_pipe.exchange.gate.signing import (
     SignedGateRequest,
     sign_request,
 )
+from money_pipe.execution.gate_result import (
+    GateAuthoritativeOrderSnapshot,
+    GateOrderReadResult,
+    GateSubmissionOutcome,
+    VenueOrderState,
+)
 
 __all__ = [
     "DecimalSizeCapabilityAttestation",
@@ -58,14 +67,20 @@ __all__ = [
     "FuturesOrderSubmission",
     "FuturesRiskTier",
     "GateApiError",
+    "GateAuthoritativeOrderSnapshot",
     "GateContractError",
+    "GateDefinitiveRejectionError",
     "GateHttpRequest",
     "GateHttpResponse",
     "GateMarketError",
+    "GateOrderReadResult",
+    "GateReadUnavailableError",
+    "GateReconcileExistingError",
     "GateRestClient",
     "GateSigningError",
     "GateTransport",
     "GateUnknownOutcomeError",
+    "GateSubmissionOutcome",
     "HttpxGateTransport",
     "PerpetualCapabilityAttestation",
     "PerpetualCapabilityEvidence",
@@ -78,6 +93,7 @@ __all__ = [
     "TriggerReconciliationState",
     "TriggerRequest",
     "TriggerSubmission",
+    "VenueOrderState",
     "build_futures_close_order",
     "build_spot_order",
     "decimal_size_capability_hash",

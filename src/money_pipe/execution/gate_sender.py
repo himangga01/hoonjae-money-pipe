@@ -47,6 +47,7 @@ from money_pipe.execution.gate_result import (
     GateOrderDisposition,
     GateOrderResult,
     GateOrderResultError,
+    GateSubmissionOutcome,
     GateVenueState,
     NormalizedGateFill,
 )
@@ -401,6 +402,17 @@ def _gate_order_result(
     leg: ManualGateLeg,
     submission: SpotOrderSubmission | FuturesOrderSubmission,
 ) -> GateOrderResult:
+    if submission.outcome is GateSubmissionOutcome.READ_UNAVAILABLE:
+        raise TimeoutError("manual_gate_read_unavailable")
+    if (
+        submission.outcome is GateSubmissionOutcome.SUBMISSION_UNKNOWN
+        and submission.state
+        in {
+            SpotOrderReconciliationState.AMBIGUOUS,
+            FuturesOrderReconciliationState.AMBIGUOUS,
+        }
+    ):
+        raise TimeoutError("manual_gate_outcome_unknown")
     exchange_order_id = _bound_exchange_order_id(message, leg)
     requested_quantity = leg.identity.submission.quantized_quantity
     if isinstance(submission, SpotOrderSubmission):

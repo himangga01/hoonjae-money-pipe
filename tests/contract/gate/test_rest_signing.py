@@ -1,7 +1,7 @@
 """Gate REST signing, redaction, and concrete HTTP transport contracts."""
 
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -16,10 +16,12 @@ from money_pipe.exchange.gate.models import (
     HttpxGateTransport,
 )
 from money_pipe.exchange.gate.signing import GateSigningError, sign_request
+from money_pipe.execution.authority import OrderAuthorityError, _mint_order_authority
 
 TIMESTAMP_SECONDS = 1_784_246_400
 EXPIRY_MILLISECONDS = TIMESTAMP_SECONDS * 1_000 + 30_000
 BODY = b'{"contract":"BTC_USDT","size":"-1","price":"65000.10"}'
+ORDER_CAPABILITY = _mint_order_authority()
 
 
 class RecordingTransport(GateTransport):
@@ -29,6 +31,63 @@ class RecordingTransport(GateTransport):
     async def send(self, request: GateHttpRequest) -> GateHttpResponse:
         self.requests.append(request)
         return GateHttpResponse(status_code=200, payload={"id_string": "12345"})
+
+
+@pytest.mark.contract
+async def test_public_client_request_cannot_select_a_write_method() -> None:
+    transport = RecordingTransport()
+    client = GateRestClient(
+        api_key="test-key",
+        api_secret=b"test-secret",
+        transport=transport,
+        clock=lambda: datetime.fromtimestamp(TIMESTAMP_SECONDS, tz=UTC),
+    )
+
+    with pytest.raises(TypeError):
+        await cast(Any, client.request)("POST", "/futures/usdt/orders", body=BODY)
+    assert transport.requests == []
+
+
+@pytest.mark.contract
+async def test_private_signed_write_requires_keyword_only_capability() -> None:
+    transport = RecordingTransport()
+    client = GateRestClient(
+        api_key="test-key",
+        api_secret=b"test-secret",
+        transport=transport,
+        clock=lambda: datetime.fromtimestamp(TIMESTAMP_SECONDS, tz=UTC),
+    )
+
+    with pytest.raises(TypeError):
+        await cast(Any, client)._request(
+            "POST",
+            "/futures/usdt/orders",
+            body=BODY,
+        )
+    assert transport.requests == []
+
+
+@pytest.mark.contract
+async def test_low_level_send_at_rejects_direct_write_without_capability() -> None:
+    transport = RecordingTransport()
+    client = GateRestClient(
+        api_key="test-key",
+        api_secret=b"test-secret",
+        transport=transport,
+        clock=lambda: datetime.fromtimestamp(TIMESTAMP_SECONDS, tz=UTC),
+    )
+
+    with pytest.raises(OrderAuthorityError, match="order_authority_required"):
+        await cast(Any, client)._send_at(
+            "POST",
+            "/futures/usdt/orders",
+            query="",
+            body=BODY,
+            request_expiry_ms=EXPIRY_MILLISECONDS,
+            now=datetime.fromtimestamp(TIMESTAMP_SECONDS, tz=UTC),
+        )
+
+    assert transport.requests == []
 
 
 def signed_http_request() -> GateHttpRequest:
@@ -109,7 +168,12 @@ async def test_client_default_expiry_is_thirty_seconds_in_unix_milliseconds() ->
         clock=lambda: datetime.fromtimestamp(TIMESTAMP_SECONDS + 0.123, tz=UTC),
     )
 
-    await client.request("POST", "/futures/usdt/orders", body=BODY)
+    await client._request(
+        "POST",
+        "/futures/usdt/orders",
+        capability=ORDER_CAPABILITY,
+        body=BODY,
+    )
 
     request = transport.requests[0]
     assert request.body is BODY
@@ -128,9 +192,10 @@ async def test_client_rejects_expiry_already_past_within_current_second() -> Non
     )
 
     with pytest.raises(GateSigningError, match="future_request_expiry_ms_required"):
-        await client.request(
+        await client._request(
             "POST",
             "/futures/usdt/orders",
+            capability=ORDER_CAPABILITY,
             body=BODY,
             request_expiry_ms=TIMESTAMP_SECONDS * 1_000 + 100,
         )
@@ -148,9 +213,10 @@ async def test_client_rejects_malformed_expiry_with_stable_error() -> None:
     )
 
     with pytest.raises(GateContractError, match="future_request_expiry_ms_required"):
-        await client.request(
+        await client._request(
             "POST",
             "/futures/usdt/orders",
+            capability=ORDER_CAPABILITY,
             body=BODY,
             request_expiry_ms={},  # type: ignore[arg-type]
         )
@@ -347,5 +413,5 @@ async def test_client_rejects_nonrelative_path_before_transport() -> None:
     )
 
     with pytest.raises(GateSigningError, match="relative_gate_path_required"):
-        await client.request("GET", "futures/usdt/orders")
+        await client.request("futures/usdt/orders")
     assert transport.requests == []

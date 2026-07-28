@@ -1,5 +1,6 @@
-"""Testnet-only Gate REST port with authoritative trigger reconciliation."""
+"""Testnet-only Gate REST port with authoritative order reconciliation."""
 
+import json
 import re
 from collections.abc import Callable, Mapping, Sequence
 from datetime import datetime
@@ -7,6 +8,7 @@ from decimal import Decimal, InvalidOperation
 
 from money_pipe.config import TESTNET_GATE_REST_URL, Environment
 from money_pipe.domain.enums import OrderSide, SubmissionAction
+from money_pipe.domain.values import ensure_utc
 from money_pipe.exchange.gate.market import (
     GateMarketError,
     parse_perpetual_readback,
@@ -30,17 +32,37 @@ from money_pipe.exchange.gate.models import (
     PerpetualCapabilityPort,
     PerpetualReadback,
     ReduceOnlyOrder,
+    SpotFill,
+    SpotOrder,
+    SpotOrderReconciliationState,
+    SpotOrderSubmission,
     TriggerReconciliationState,
     TriggerRequest,
     TriggerSubmission,
 )
 from money_pipe.exchange.gate.signing import GateSigningError, sign_request
+from money_pipe.execution.authority import (
+    OrderAuthorityCapability,
+    require_order_authority,
+)
 from money_pipe.execution.identity import LogicalSubmissionIdentity
+from money_pipe.execution.gate_result import (
+    GateAuthoritativeOrderSnapshot,
+    GateSubmissionOutcome,
+    NormalizedGateFill,
+    VenueOrderState,
+)
 
 _CONTRACT = re.compile(r"[A-Z0-9]{1,32}_USDT\Z")
+_SPOT_PAIR = re.compile(r"[A-Z0-9]{1,32}_USDT\Z")
+_CURRENCY = re.compile(r"[A-Z0-9]{1,32}\Z")
 _VENUE_IDENTIFIER = re.compile(r"[1-9][0-9]{0,63}\Z")
 _PAGE_SIZE = 100
 _MAX_PAGES = 100
+_ERROR_LABEL = re.compile(r"[A-Z][A-Z0-9_]{0,63}\Z")
+_RECONCILE_EXISTING_LABELS = frozenset(
+    {"DUPLICATE_REQUEST", "ORDER_EXISTS", "REPEATED_CREATION"}
+)
 
 
 class GateApiError(GateContractError):
@@ -49,6 +71,41 @@ class GateApiError(GateContractError):
 
 class GateUnknownOutcomeError(GateApiError):
     """A write response that cannot establish whether Gate applied the mutation."""
+
+
+class GateDefinitiveRejectionError(GateApiError):
+    """A non-ambiguous Gate 4xx response proving the mutation was rejected."""
+
+    error_label: str | None
+
+    def __init__(
+        self,
+        code: str = "gate_request_rejected",
+        *,
+        error_label: str | None = None,
+    ) -> None:
+        self.error_label = error_label
+        super().__init__(code)
+
+
+class GateReadUnavailableError(GateApiError):
+    """A read failed without changing the disposition of an earlier POST."""
+
+    error_label: str
+
+    def __init__(self, error_label: str) -> None:
+        self.error_label = error_label
+        super().__init__("gate_read_unavailable")
+
+
+class GateReconcileExistingError(GateUnknownOutcomeError):
+    """A duplicate-family POST response that requires read-only reconciliation."""
+
+    error_label: str
+
+    def __init__(self, error_label: str) -> None:
+        self.error_label = error_label
+        super().__init__("gate_reconcile_existing")
 
 
 class GateRestClient:
@@ -84,24 +141,47 @@ class GateRestClient:
 
     async def request(
         self,
-        method: str,
         path: str,
         *,
         query: str = "",
-        body: bytes = b"",
         request_expiry_ms: int | None = None,
     ) -> GateHttpResponse:
-        """Sign and send one exact-byte request through the injected transport."""
-        return await self._request_at(
+        """Sign and send one read-only GET through the injected transport."""
+        return await self._send_at(
+            "GET",
+            path,
+            query=query,
+            body=b"",
+            request_expiry_ms=request_expiry_ms,
+            now=self._clock(),
+        )
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        capability: OrderAuthorityCapability,
+        query: str = "",
+        body: bytes = b"",
+        request_expiry_ms: int | None = None,
+        now: datetime | None = None,
+    ) -> GateHttpResponse:
+        """Sign and send one capability-authorized non-GET request."""
+        require_order_authority(capability)
+        if method == "GET":
+            raise GateSigningError("non_get_gate_method_required")
+        return await self._send_at(
             method,
             path,
             query=query,
             body=body,
             request_expiry_ms=request_expiry_ms,
-            now=self._clock(),
+            now=self._clock() if now is None else now,
+            capability=capability,
         )
 
-    async def _request_at(
+    async def _send_at(
         self,
         method: str,
         path: str,
@@ -110,8 +190,11 @@ class GateRestClient:
         body: bytes,
         request_expiry_ms: int | None,
         now: datetime,
+        capability: OrderAuthorityCapability | None = None,
     ) -> GateHttpResponse:
         """Send using the same clock observation that defines its recovery window."""
+        if method != "GET":
+            require_order_authority(capability)
         if not isinstance(path, str) or not path.startswith("/") or "?" in path or "\n" in path:
             raise GateSigningError("relative_gate_path_required")
         timestamp_seconds = int(now.timestamp())
@@ -131,39 +214,56 @@ class GateRestClient:
             request_expiry_ms=expiry_ms,
         )
         suffix = f"?{query}" if query else ""
-        response = await self._transport.send(
-            GateHttpRequest(
-                method=method,
-                url=f"{self._base_url}{path}{suffix}",
-                path=path,
-                query=query,
-                headers=signed.headers,
-                body=signed.body,
+        try:
+            response = await self._transport.send(
+                GateHttpRequest(
+                    method=method,
+                    url=f"{self._base_url}{path}{suffix}",
+                    path=path,
+                    query=query,
+                    headers=signed.headers,
+                    body=signed.body,
+                )
             )
-        )
+        except ConnectionError, OSError, TimeoutError:
+            if method == "GET":
+                raise GateReadUnavailableError("TRANSPORT_UNAVAILABLE") from None
+            raise GateUnknownOutcomeError("gate_request_outcome_unknown")
+        if method == "GET" and not 200 <= response.status_code < 300:
+            raise GateReadUnavailableError(
+                _response_error_label(response) or f"HTTP_{response.status_code}"
+            )
         if response.status_code in {408, 429} or response.status_code >= 500:
             raise GateUnknownOutcomeError("gate_request_outcome_unknown")
+        if 400 <= response.status_code < 500:
+            error_label = _response_error_label(response)
+            if error_label in _RECONCILE_EXISTING_LABELS:
+                raise GateReconcileExistingError(error_label)
+            if error_label is None:
+                raise GateUnknownOutcomeError("gate_request_outcome_unknown")
+            raise GateDefinitiveRejectionError(error_label=error_label)
         if response.status_code < 200 or response.status_code >= 300:
-            raise GateApiError("gate_request_rejected")
+            raise GateUnknownOutcomeError("gate_request_outcome_unknown")
         return response
 
     async def configure_perpetual(
         self,
         *,
+        capability: OrderAuthorityCapability,
         contract: str,
         leverage_range: tuple[Decimal, Decimal],
         risk_policy_max: Decimal,
     ) -> PerpetualReadback:
         """Attest safety, set isolated leverage, and verify every write readback."""
+        require_order_authority(capability)
         _require_contract(contract)
         metadata = await self._get_contract(contract)
         tiers_response = await self.request(
-            "GET",
             "/futures/usdt/risk_limit_tiers",
             query=f"contract={contract}",
         )
         tiers = parse_risk_tiers(_sequence(tiers_response.payload))
-        before_response = await self.request("GET", f"/futures/usdt/positions/{contract}")
+        before_response = await self.request(f"/futures/usdt/positions/{contract}")
         before = parse_perpetual_readback(before_response.payload, tiers)
         if before.contract != contract:
             raise GateMarketError("readback_contract_mismatch")
@@ -176,9 +276,10 @@ class GateRestClient:
         await self._require_perpetual_capability(contract)
 
         leverage_text = _decimal_text(leverage)
-        mutation_response = await self.request(
+        mutation_response = await self._request(
             "POST",
             f"/futures/usdt/positions/{contract}/leverage",
+            capability=capability,
             query=f"leverage={leverage_text}",
         )
         mutation_readback = parse_perpetual_readback(mutation_response.payload, tiers)
@@ -189,7 +290,7 @@ class GateRestClient:
             initial_risk_limit=before.risk_limit,
         )
 
-        after_response = await self.request("GET", f"/futures/usdt/positions/{contract}")
+        after_response = await self.request(f"/futures/usdt/positions/{contract}")
         after = parse_perpetual_readback(after_response.payload, tiers)
         _validate_leverage_write(
             after,
@@ -203,16 +304,19 @@ class GateRestClient:
         self,
         request: TriggerRequest,
         *,
+        capability: OrderAuthorityCapability,
         request_expiry_ms: int,
     ) -> TriggerSubmission:
         """Submit once; every ambiguous outcome switches to read-only reconciliation."""
+        require_order_authority(capability)
         _validate_trigger_request(request)
         submitted_at = self._clock()
         sent_at_seconds = Decimal(int(submitted_at.timestamp()))
         try:
-            response = await self._request_at(
+            response = await self._request(
                 "POST",
                 "/futures/usdt/price_orders",
+                capability=capability,
                 query="",
                 body=request.body,
                 request_expiry_ms=request_expiry_ms,
@@ -236,13 +340,99 @@ class GateRestClient:
         order: FuturesOrder,
         *,
         identity: LogicalSubmissionIdentity,
+        capability: OrderAuthorityCapability,
         request_expiry_ms: int,
     ) -> FuturesOrderSubmission:
         """Submit an ordinary futures order once and reconcile every unknown write."""
+        require_order_authority(capability)
         _validate_futures_order(order, identity)
         return await self._submit_futures_order(
             order,
             body=order.body,
+            identity=identity,
+            economic_quantity=identity.submission.quantized_quantity,
+            capability=capability,
+            request_expiry_ms=request_expiry_ms,
+        )
+
+    async def reconcile_futures_order(
+        self,
+        order: FuturesOrder,
+        *,
+        identity: LogicalSubmissionIdentity,
+        sent_at: datetime,
+        request_expiry_ms: int,
+    ) -> FuturesOrderSubmission:
+        """Reconcile a persisted futures submission using read-only Gate calls."""
+        economic_quantity = identity.submission.quantized_quantity
+        _validate_futures_order(
+            order,
+            identity,
+            allow_full_close=True,
+            semantic_side=identity.submission.side,
+            economic_quantity=economic_quantity,
+        )
+        return await self._reconcile_futures_order_unknown(
+            order,
+            identity=identity,
+            economic_quantity=economic_quantity,
+            sent_at_seconds=_reconciliation_sent_at(sent_at, request_expiry_ms),
+            request_expiry_ms=request_expiry_ms,
+        )
+
+    async def create_spot_order(
+        self,
+        order: SpotOrder,
+        *,
+        identity: LogicalSubmissionIdentity,
+        capability: OrderAuthorityCapability,
+        request_expiry_ms: int,
+    ) -> SpotOrderSubmission:
+        """Submit one identity-bound spot order and recover unknown outcomes by reads."""
+        require_order_authority(capability)
+        body = _validate_spot_order(order, identity)
+        submitted_at = self._clock()
+        sent_at_seconds = Decimal(int(submitted_at.timestamp()))
+        try:
+            response = await self._request(
+                "POST",
+                "/spot/orders",
+                capability=capability,
+                query="",
+                body=body,
+                request_expiry_ms=request_expiry_ms,
+                now=submitted_at,
+            )
+        except GateUnknownOutcomeError, ConnectionError, OSError, TimeoutError:
+            pass
+        else:
+            order_id = _identifier(_mapping(response.payload), "id", "id")
+            return SpotOrderSubmission(
+                state=SpotOrderReconciliationState.SUBMITTED,
+                order_id=order_id,
+                outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
+            )
+        return await self._reconcile_spot_order_unknown(
+            order,
+            identity=identity,
+            sent_at_seconds=sent_at_seconds,
+            request_expiry_ms=request_expiry_ms,
+        )
+
+    async def reconcile_spot_order(
+        self,
+        order: SpotOrder,
+        *,
+        identity: LogicalSubmissionIdentity,
+        sent_at: datetime,
+        request_expiry_ms: int,
+    ) -> SpotOrderSubmission:
+        """Reconcile a persisted spot submission using read-only Gate calls."""
+        _validate_spot_order(order, identity)
+        return await self._reconcile_spot_order_unknown(
+            order,
+            identity=identity,
+            sent_at_seconds=_reconciliation_sent_at(sent_at, request_expiry_ms),
             request_expiry_ms=request_expiry_ms,
         )
 
@@ -251,9 +441,11 @@ class GateRestClient:
         order: ReduceOnlyOrder,
         *,
         identity: LogicalSubmissionIdentity,
+        capability: OrderAuthorityCapability,
         request_expiry_ms: int,
     ) -> FuturesOrderSubmission:
         """Send the exact bytes owned by a validated reduce-only close DTO."""
+        require_order_authority(capability)
         if not isinstance(order, ReduceOnlyOrder):
             raise GateApiError("reduce_only_order_required")
         normalized = FuturesOrder(
@@ -277,6 +469,9 @@ class GateRestClient:
         return await self._submit_futures_order(
             normalized,
             body=order.body,
+            identity=identity,
+            economic_quantity=order.economic_quantity,
+            capability=capability,
             request_expiry_ms=request_expiry_ms,
         )
 
@@ -285,14 +480,18 @@ class GateRestClient:
         order: FuturesOrder,
         *,
         body: bytes,
+        identity: LogicalSubmissionIdentity,
+        economic_quantity: Decimal,
+        capability: OrderAuthorityCapability,
         request_expiry_ms: int,
     ) -> FuturesOrderSubmission:
         submitted_at = self._clock()
         sent_at_seconds = Decimal(int(submitted_at.timestamp()))
         try:
-            response = await self._request_at(
+            response = await self._request(
                 "POST",
                 "/futures/usdt/orders",
+                capability=capability,
                 query="",
                 body=body,
                 request_expiry_ms=request_expiry_ms,
@@ -301,6 +500,8 @@ class GateRestClient:
         except GateUnknownOutcomeError, ConnectionError, OSError, TimeoutError:
             return await self._reconcile_futures_order_unknown(
                 order,
+                identity=identity,
+                economic_quantity=economic_quantity,
                 sent_at_seconds=sent_at_seconds,
                 request_expiry_ms=request_expiry_ms,
             )
@@ -308,12 +509,13 @@ class GateRestClient:
         return FuturesOrderSubmission(
             state=FuturesOrderReconciliationState.SUBMITTED,
             order_id=order_id,
+            outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
         )
 
     async def resolve_trigger(self, parent_id: str) -> TriggerSubmission:
         """Resolve parent, returned child, and authoritative fills as separate records."""
         _require_identifier(parent_id)
-        response = await self.request("GET", f"/futures/usdt/price_orders/{parent_id}")
+        response = await self.request(f"/futures/usdt/price_orders/{parent_id}")
         parent = _mapping(response.payload)
         observed_parent = _identifier(parent, "id_string", "id")
         if observed_parent != parent_id:
@@ -321,7 +523,7 @@ class GateRestClient:
         return await self._resolve_parent(parent)
 
     async def _get_contract(self, contract: str) -> FuturesContract:
-        response = await self.request("GET", f"/futures/usdt/contracts/{contract}")
+        response = await self.request(f"/futures/usdt/contracts/{contract}")
         return select_perpetual([response.payload], contract, settle="USDT")
 
     async def _require_perpetual_capability(self, contract: str) -> None:
@@ -376,14 +578,36 @@ class GateRestClient:
         self,
         order: FuturesOrder,
         *,
+        identity: LogicalSubmissionIdentity,
+        economic_quantity: Decimal,
         sent_at_seconds: Decimal,
         request_expiry_ms: int,
     ) -> FuturesOrderSubmission:
-        candidates: list[Mapping[str, object]] = []
-        for status in ("open", "finished"):
-            candidates.extend(
-                await self._list_futures_orders(status=status, contract=order.contract)
+        try:
+            direct = await self.request(
+                f"/futures/usdt/orders/{identity.client_text}"
             )
+        except (GateReadUnavailableError, GateSigningError) as error:
+            return _futures_read_unavailable(_read_error_label(error))
+        candidates: list[Mapping[str, object]]
+        if isinstance(direct.payload, Mapping):
+            candidates = [_mapping(direct.payload)]
+        elif isinstance(direct.payload, Sequence) and not isinstance(
+            direct.payload,
+            (str, bytes, bytearray),
+        ):
+            candidates = [_mapping(item) for item in direct.payload]
+            try:
+                candidates.extend(
+                    await self._list_futures_orders(
+                        status="finished",
+                        contract=order.contract,
+                    )
+                )
+            except (GateReadUnavailableError, GateSigningError) as error:
+                return _futures_read_unavailable(_read_error_label(error))
+        else:
+            return _futures_read_unavailable("READ_SCHEMA_UNAVAILABLE")
         matches = [
             candidate
             for candidate in candidates
@@ -398,8 +622,302 @@ class GateRestClient:
             return FuturesOrderSubmission(
                 state=FuturesOrderReconciliationState.AMBIGUOUS,
                 order_id=None,
+                outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
             )
-        return await self._resolve_futures_order(matches[0], order)
+        try:
+            return await self._resolve_futures_order(
+                matches[0],
+                order,
+                identity=identity,
+                economic_quantity=economic_quantity,
+            )
+        except (GateReadUnavailableError, GateSigningError) as error:
+            return _futures_read_unavailable(_read_error_label(error))
+
+    async def _reconcile_spot_order_unknown(
+        self,
+        order: SpotOrder,
+        *,
+        identity: LogicalSubmissionIdentity,
+        sent_at_seconds: Decimal,
+        request_expiry_ms: int,
+    ) -> SpotOrderSubmission:
+        try:
+            direct = await self.request(
+                f"/spot/orders/{identity.client_text}",
+                query=f"currency_pair={order.symbol}&account=spot",
+            )
+        except (GateReadUnavailableError, GateSigningError) as error:
+            return _spot_read_unavailable(_read_error_label(error))
+        candidates: list[Mapping[str, object]]
+        if isinstance(direct.payload, Mapping):
+            candidates = [_mapping(direct.payload)]
+        elif isinstance(direct.payload, Sequence) and not isinstance(
+            direct.payload,
+            (str, bytes, bytearray),
+        ):
+            candidates = [_mapping(item) for item in direct.payload]
+            try:
+                candidates.extend(
+                    await self._list_spot_orders(
+                        status="finished",
+                        currency_pair=order.symbol,
+                    )
+                )
+            except (GateReadUnavailableError, GateSigningError) as error:
+                return _spot_read_unavailable(_read_error_label(error))
+        else:
+            return _spot_read_unavailable("READ_SCHEMA_UNAVAILABLE")
+        identity_candidates = [
+            candidate
+            for candidate in candidates
+            if _matches_spot_identity_window(
+                candidate,
+                client_text=identity.client_text,
+                sent_at_seconds=sent_at_seconds,
+                request_expiry_ms=request_expiry_ms,
+            )
+        ]
+        if not identity_candidates:
+            return SpotOrderSubmission(
+                state=SpotOrderReconciliationState.AMBIGUOUS,
+                order_id=None,
+                outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
+            )
+        if len(identity_candidates) > 1:
+            return SpotOrderSubmission(
+                state=SpotOrderReconciliationState.AMBIGUOUS,
+                order_id=None,
+                outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
+            )
+        candidate = identity_candidates[0]
+        if not _matches_spot_order(
+            candidate,
+            order,
+            client_text=identity.client_text,
+            sent_at_seconds=sent_at_seconds,
+            request_expiry_ms=request_expiry_ms,
+        ):
+            return SpotOrderSubmission(
+                state=SpotOrderReconciliationState.AMBIGUOUS,
+                order_id=None,
+                outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
+            )
+        try:
+            return await self._resolve_spot_order(candidate, order, identity=identity)
+        except (GateReadUnavailableError, GateSigningError) as error:
+            return _spot_read_unavailable(_read_error_label(error))
+
+    async def _list_spot_orders(
+        self,
+        *,
+        status: str,
+        currency_pair: str,
+    ) -> list[Mapping[str, object]]:
+        records: list[Mapping[str, object]] = []
+        for page_number in range(1, _MAX_PAGES + 1):
+            response = await self.request(
+                "/spot/orders",
+                query=(
+                    f"currency_pair={currency_pair}&status={status}"
+                    f"&page={page_number}&limit={_PAGE_SIZE}&account=spot"
+                ),
+            )
+            page = _sequence(response.payload)
+            if len(page) > _PAGE_SIZE:
+                raise GateApiError("spot_order_page_size_exceeded")
+            records.extend(_mapping(item) for item in page)
+            if len(page) < _PAGE_SIZE:
+                return records
+        raise GateApiError("spot_order_pagination_limit_exceeded")
+
+    async def _resolve_spot_order(
+        self,
+        observed: Mapping[str, object],
+        requested: SpotOrder,
+        *,
+        identity: LogicalSubmissionIdentity,
+    ) -> SpotOrderSubmission:
+        order_id = _identifier(observed, "id", "id")
+        status = observed.get("status")
+        if not isinstance(status, str) or status not in ("open", "closed", "cancelled"):
+            raise GateApiError("spot_order_status_required")
+        amount = _required_order_decimal(
+            observed.get("amount"),
+            "valid_spot_order_amount_required",
+        )
+        left = _required_order_decimal(
+            observed.get("left"),
+            "valid_spot_order_left_required",
+        )
+        filled_total = _required_order_decimal(
+            observed.get("filled_total"),
+            "valid_spot_filled_total_required",
+        )
+        fills = await self._list_spot_fills(
+            currency_pair=requested.symbol,
+            order_id=order_id,
+            side=identity.submission.side,
+            limit_price=requested.price,
+        )
+        if fills is None:
+            return SpotOrderSubmission(
+                state=SpotOrderReconciliationState.AMBIGUOUS,
+                order_id=order_id,
+                status=status,
+                outcome=GateSubmissionOutcome.SUBMISSION_UNKNOWN,
+            )
+        filled_base = sum((fill.amount for fill in fills), start=Decimal(0))
+        filled_quote = sum(
+            (fill.amount * fill.price for fill in fills),
+            start=Decimal(0),
+        )
+        authoritative = (
+            amount == requested.amount
+            and Decimal(0) <= left <= amount
+            and filled_total >= 0
+            and filled_base == amount - left
+            and filled_quote == filled_total
+        )
+        if not authoritative:
+            state = SpotOrderReconciliationState.AMBIGUOUS
+        elif status == "open":
+            state = SpotOrderReconciliationState.ORDER_OPEN
+        elif status == "closed":
+            state = (
+                SpotOrderReconciliationState.RECONCILED
+                if left.is_zero() and bool(fills)
+                else SpotOrderReconciliationState.AMBIGUOUS
+            )
+        else:
+            state = SpotOrderReconciliationState.FAILED
+        snapshot: GateAuthoritativeOrderSnapshot | None = None
+        outcome = GateSubmissionOutcome.SUBMISSION_UNKNOWN
+        if state is SpotOrderReconciliationState.ORDER_OPEN:
+            venue_state = (
+                VenueOrderState.WORKING
+                if filled_base.is_zero()
+                else VenueOrderState.PARTIALLY_FILLED
+            )
+            outcome = (
+                GateSubmissionOutcome.RECONCILED_OPEN
+                if filled_base.is_zero()
+                else GateSubmissionOutcome.RECONCILED_PARTIAL
+            )
+        elif state is SpotOrderReconciliationState.RECONCILED:
+            venue_state = VenueOrderState.FILLED
+            outcome = GateSubmissionOutcome.RECONCILED_TERMINAL
+        elif state is SpotOrderReconciliationState.FAILED and authoritative:
+            venue_state = VenueOrderState.CANCELLED
+            outcome = GateSubmissionOutcome.RECONCILED_TERMINAL
+        else:
+            venue_state = None
+        if venue_state is not None:
+            snapshot = GateAuthoritativeOrderSnapshot.build(
+                gate_order_id=order_id,
+                client_text=identity.client_text,
+                venue_state=venue_state,
+                requested_venue_quantity=amount,
+                cumulative_venue_fill=filled_base,
+                left_venue_quantity=left,
+                fills=tuple(
+                    NormalizedGateFill(
+                        gate_trade_id=fill.fill_id,
+                        quantity=fill.amount,
+                        price=fill.price,
+                        fee_amount=fill.fee,
+                        fee_currency=fill.fee_currency,
+                        event_time=fill.create_time,
+                    )
+                    for fill in fills
+                ),
+                finish_as=("cancelled" if status == "cancelled" else None),
+                observed_at=ensure_utc(self._clock()),
+            )
+        return SpotOrderSubmission(
+            state=state,
+            order_id=order_id,
+            fill_ids=tuple(fill.fill_id for fill in fills),
+            status=status,
+            fills=fills,
+            order_amount=amount,
+            order_left=left,
+            filled_base=filled_base,
+            filled_quote=filled_quote,
+            outcome=outcome,
+            snapshot=snapshot,
+        )
+
+    async def _list_spot_fills(
+        self,
+        *,
+        currency_pair: str,
+        order_id: str,
+        side: OrderSide,
+        limit_price: Decimal,
+    ) -> tuple[SpotFill, ...] | None:
+        fills: list[SpotFill] = []
+        fill_ids: set[str] = set()
+        for page_number in range(1, _MAX_PAGES + 1):
+            response = await self.request(
+                "/spot/my_trades",
+                query=(
+                    f"currency_pair={currency_pair}&order_id={order_id}"
+                    f"&page={page_number}&limit={_PAGE_SIZE}&account=spot"
+                ),
+            )
+            page = _sequence(response.payload)
+            if len(page) > _PAGE_SIZE:
+                raise GateApiError("spot_fill_page_size_exceeded")
+            for payload in page:
+                fill = _mapping(payload)
+                fill_id = _optional_identifier(fill.get("id"))
+                observed_order_id = _optional_identifier(fill.get("order_id"))
+                amount = _normalized_decimal(fill.get("amount"))
+                price = _normalized_decimal(fill.get("price"))
+                create_time = _normalized_decimal(fill.get("create_time"))
+                fee = _normalized_decimal(fill.get("fee"))
+                fee_currency = fill.get("fee_currency")
+                observed_side = fill.get("side")
+                price_is_safe = isinstance(price, Decimal) and (
+                    (side is OrderSide.BUY and price <= limit_price)
+                    or (side is OrderSide.SELL and price >= limit_price)
+                )
+                if (
+                    fill_id is None
+                    or fill_id in fill_ids
+                    or observed_order_id != order_id
+                    or fill.get("currency_pair") != currency_pair
+                    or observed_side != side.value.lower()
+                    or amount is None
+                    or amount <= 0
+                    or price is None
+                    or price <= 0
+                    or not price_is_safe
+                    or create_time is None
+                    or create_time <= 0
+                    or fee is None
+                    or not isinstance(fee_currency, str)
+                    or _CURRENCY.fullmatch(fee_currency) is None
+                ):
+                    return None
+                fill_ids.add(fill_id)
+                fills.append(
+                    SpotFill(
+                        fill_id=fill_id,
+                        order_id=order_id,
+                        symbol=currency_pair,
+                        side=side,
+                        amount=amount,
+                        price=price,
+                        fee=fee,
+                        fee_currency=fee_currency,
+                        create_time=create_time,
+                    )
+                )
+            if len(page) < _PAGE_SIZE:
+                return tuple(fills)
+        raise GateApiError("spot_fill_pagination_limit_exceeded")
 
     async def _list_futures_orders(
         self,
@@ -411,7 +929,6 @@ class GateRestClient:
         offset = 0
         for _ in range(_MAX_PAGES):
             response = await self.request(
-                "GET",
                 "/futures/usdt/orders",
                 query=(f"status={status}&contract={contract}&limit={_PAGE_SIZE}&offset={offset}"),
             )
@@ -428,6 +945,9 @@ class GateRestClient:
         self,
         observed: Mapping[str, object],
         requested: FuturesOrder,
+        *,
+        identity: LogicalSubmissionIdentity,
+        economic_quantity: Decimal,
     ) -> FuturesOrderSubmission:
         order_id = _identifier(observed, "id_string", "id")
         if observed.get("contract") != requested.contract:
@@ -451,11 +971,37 @@ class GateRestClient:
         fills = await self._list_child_fills(contract=requested.contract, child_id=order_id)
         position_size = await self._read_position_size(requested.contract)
         fill_total = sum((fill.size for fill in fills), start=Decimal(0))
-        truth = (
-            fill_total == size - left
-            and position_size == -left
-            and all(fill.size.is_signed() == size.is_signed() for fill in fills)
+        submission = identity.submission
+        common_truth = fill_total == size - left and all(
+            fill.size.is_signed() == size.is_signed() for fill in fills
         )
+        if submission.action is SubmissionAction.CREATE:
+            truth = (
+                common_truth
+                and economic_quantity == submission.quantized_quantity == abs(size)
+                and (position_size.is_zero() or position_size.is_signed() == size.is_signed())
+                and abs(position_size) >= abs(fill_total)
+            )
+        elif requested.close:
+            expected_fill = (
+                economic_quantity if submission.side is OrderSide.BUY else -economic_quantity
+            )
+            expected_position = -expected_fill + fill_total
+            truth = (
+                size.is_zero()
+                and left.is_zero()
+                and economic_quantity == submission.quantized_quantity
+                and abs(fill_total) <= economic_quantity
+                and (fill_total.is_zero() or fill_total.is_signed() == expected_fill.is_signed())
+                and all(fill.size.is_signed() == expected_fill.is_signed() for fill in fills)
+                and position_size == expected_position
+            )
+        else:
+            truth = (
+                common_truth
+                and (position_size.is_zero() or position_size.is_signed() != size.is_signed())
+                and abs(position_size) >= abs(left)
+            )
         if status == "open":
             state = (
                 FuturesOrderReconciliationState.ORDER_OPEN
@@ -468,6 +1014,51 @@ class GateRestClient:
                 if finish_as == "filled" and left.is_zero() and bool(fills) and truth
                 else FuturesOrderReconciliationState.FAILED
             )
+        cumulative_fill = sum((abs(fill.size) for fill in fills), start=Decimal(0))
+        left_quantity = economic_quantity - cumulative_fill
+        snapshot: GateAuthoritativeOrderSnapshot | None = None
+        outcome = GateSubmissionOutcome.SUBMISSION_UNKNOWN
+        if state is FuturesOrderReconciliationState.ORDER_OPEN:
+            venue_state = (
+                VenueOrderState.WORKING
+                if cumulative_fill.is_zero()
+                else VenueOrderState.PARTIALLY_FILLED
+            )
+            outcome = (
+                GateSubmissionOutcome.RECONCILED_OPEN
+                if cumulative_fill.is_zero()
+                else GateSubmissionOutcome.RECONCILED_PARTIAL
+            )
+        elif state is FuturesOrderReconciliationState.RECONCILED:
+            venue_state = VenueOrderState.FILLED
+            outcome = GateSubmissionOutcome.RECONCILED_TERMINAL
+        elif state is FuturesOrderReconciliationState.FAILED and truth:
+            venue_state = _terminal_futures_state(finish_as)
+            outcome = GateSubmissionOutcome.RECONCILED_TERMINAL
+        else:
+            venue_state = None
+        if venue_state is not None:
+            snapshot = GateAuthoritativeOrderSnapshot.build(
+                gate_order_id=order_id,
+                client_text=identity.client_text,
+                venue_state=venue_state,
+                requested_venue_quantity=economic_quantity,
+                cumulative_venue_fill=cumulative_fill,
+                left_venue_quantity=left_quantity,
+                fills=tuple(
+                    NormalizedGateFill(
+                        gate_trade_id=fill.fill_id,
+                        quantity=abs(fill.size),
+                        price=fill.price,
+                        fee_amount=fill.fee,
+                        fee_currency="USDT",
+                        event_time=fill.create_time,
+                    )
+                    for fill in fills
+                ),
+                finish_as=finish_as,
+                observed_at=ensure_utc(self._clock()),
+            )
         return FuturesOrderSubmission(
             state=state,
             order_id=order_id,
@@ -477,6 +1068,8 @@ class GateRestClient:
             order_size=size,
             order_left=left,
             position_size=position_size,
+            outcome=outcome,
+            snapshot=snapshot,
         )
 
     async def _list_price_orders(
@@ -489,7 +1082,6 @@ class GateRestClient:
         offset = 0
         for _ in range(_MAX_PAGES):
             response = await self.request(
-                "GET",
                 "/futures/usdt/price_orders",
                 query=(f"status={status}&contract={contract}&limit={_PAGE_SIZE}&offset={offset}"),
             )
@@ -540,7 +1132,7 @@ class GateRestClient:
             )
 
         contract = _parent_contract(parent)
-        child_response = await self.request("GET", f"/futures/usdt/orders/{child_id}")
+        child_response = await self.request(f"/futures/usdt/orders/{child_id}")
         child = _mapping(child_response.payload)
         observed_child = _identifier(child, "id_string", "id")
         if observed_child != child_id:
@@ -621,7 +1213,6 @@ class GateRestClient:
         offset = 0
         for _ in range(_MAX_PAGES):
             response = await self.request(
-                "GET",
                 "/futures/usdt/my_trades",
                 query=(f"contract={contract}&order={child_id}&limit={_PAGE_SIZE}&offset={offset}"),
             )
@@ -649,6 +1240,7 @@ class GateRestClient:
                 )
                 if create_time <= 0:
                     raise GateApiError("valid_fill_time_required")
+                fee = _required_order_decimal(fill.get("fee"), "valid_fill_fee_required")
                 fill_ids.add(fill_id)
                 fills.append(
                     FuturesFill(
@@ -657,6 +1249,7 @@ class GateRestClient:
                         contract=contract,
                         size=size,
                         price=price,
+                        fee=fee,
                         create_time=create_time,
                     )
                 )
@@ -666,7 +1259,7 @@ class GateRestClient:
         raise GateApiError("fill_pagination_limit_exceeded")
 
     async def _read_position_size(self, contract: str) -> Decimal:
-        response = await self.request("GET", f"/futures/usdt/positions/{contract}")
+        response = await self.request(f"/futures/usdt/positions/{contract}")
         position = _mapping(response.payload)
         if position.get("contract") != contract:
             raise GateApiError("position_contract_mismatch")
@@ -684,6 +1277,58 @@ def _validate_leverage_write(
         raise GateMarketError("leverage_readback_mismatch")
     if readback.risk_limit != initial_risk_limit:
         raise GateMarketError("risk_tier_changed_after_leverage_write")
+
+
+def _futures_read_unavailable(error_label: str) -> FuturesOrderSubmission:
+    return FuturesOrderSubmission(
+        state=FuturesOrderReconciliationState.AMBIGUOUS,
+        order_id=None,
+        outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+        error_label=error_label,
+    )
+
+
+def _spot_read_unavailable(error_label: str) -> SpotOrderSubmission:
+    return SpotOrderSubmission(
+        state=SpotOrderReconciliationState.AMBIGUOUS,
+        order_id=None,
+        outcome=GateSubmissionOutcome.READ_UNAVAILABLE,
+        error_label=error_label,
+    )
+
+
+def _terminal_futures_state(finish_as: str | None) -> VenueOrderState:
+    if finish_as == "filled":
+        return VenueOrderState.FILLED
+    if finish_as == "liquidated":
+        return VenueOrderState.LIQUIDATED
+    if finish_as == "auto_deleveraged":
+        return VenueOrderState.AUTO_DELEVERAGED
+    if finish_as in {
+        "cancelled",
+        "ioc",
+        "reduce_only",
+        "position_closed",
+        "reduce_out",
+        "stp",
+    }:
+        return VenueOrderState.CANCELLED
+    return VenueOrderState.FAILED
+
+
+def _response_error_label(response: GateHttpResponse) -> str | None:
+    if not isinstance(response.payload, Mapping):
+        return None
+    label = response.payload.get("label")
+    if not isinstance(label, str) or _ERROR_LABEL.fullmatch(label) is None:
+        return None
+    return label
+
+
+def _read_error_label(error: GateReadUnavailableError | GateSigningError) -> str:
+    if isinstance(error, GateReadUnavailableError):
+        return error.error_label
+    return "READ_SIGNING_UNAVAILABLE"
 
 
 def _matches_trigger_request(
@@ -725,6 +1370,50 @@ def _matches_futures_order(
         and observed.get("is_reduce_only") is requested.reduce_only
         and observed.get("is_close") is requested.close
     )
+
+
+def _matches_spot_order(
+    observed: Mapping[str, object],
+    requested: SpotOrder,
+    *,
+    client_text: str,
+    sent_at_seconds: Decimal,
+    request_expiry_ms: int,
+) -> bool:
+    if not _matches_spot_identity_window(
+        observed,
+        client_text=client_text,
+        sent_at_seconds=sent_at_seconds,
+        request_expiry_ms=request_expiry_ms,
+    ):
+        return False
+    return (
+        observed.get("currency_pair") == requested.symbol
+        and observed.get("type") == "limit"
+        and observed.get("account") == "spot"
+        and observed.get("side") == requested.side.lower()
+        and _normalized_decimal(observed.get("amount")) == requested.amount
+        and _normalized_decimal(observed.get("price")) == requested.price
+        and observed.get("time_in_force") == "gtc"
+        and isinstance(observed.get("status"), str)
+        and observed.get("status") in ("open", "closed", "cancelled")
+    )
+
+
+def _matches_spot_identity_window(
+    observed: Mapping[str, object],
+    *,
+    client_text: str,
+    sent_at_seconds: Decimal,
+    request_expiry_ms: int,
+) -> bool:
+    created = _normalized_decimal(observed.get("create_time"))
+    if created is None:
+        return False
+    expiry_seconds = Decimal(request_expiry_ms) / Decimal(1_000)
+    if created < sent_at_seconds or created > expiry_seconds:
+        return False
+    return observed.get("text") == client_text
 
 
 def _projected_equal(observed: object, expected: object) -> bool:
@@ -855,6 +1544,66 @@ def _validate_futures_order(
         raise GateApiError("logical_order_identity_mismatch")
 
 
+def _validate_spot_order(
+    order: SpotOrder,
+    identity: LogicalSubmissionIdentity,
+) -> bytes:
+    if not isinstance(order, SpotOrder):
+        raise GateApiError("spot_order_required")
+    _require_spot_pair(order.symbol)
+    values = (
+        order.amount,
+        order.price,
+        order.gross_quote,
+        order.fee_quote,
+        order.all_in_quote,
+    )
+    if (
+        not isinstance(order.side, str)
+        or order.side not in (OrderSide.BUY.value, OrderSide.SELL.value)
+        or any(not isinstance(value, Decimal) or not value.is_finite() for value in values)
+        or order.amount <= 0
+        or order.price <= 0
+        or order.gross_quote <= 0
+        or order.fee_quote < 0
+        or order.all_in_quote <= 0
+        or order.gross_quote != order.amount * order.price
+        or order.all_in_quote != order.gross_quote + order.fee_quote
+    ):
+        raise GateApiError("valid_spot_order_economics_required")
+    if not isinstance(identity, LogicalSubmissionIdentity):
+        raise GateApiError("logical_submission_identity_required")
+    validate_ordinary_client_text(identity.client_text, identity)
+    submission = identity.submission
+    if (
+        submission.environment is not Environment.TESTNET
+        or submission.action is not SubmissionAction.CREATE
+        or submission.side.value != order.side
+        or submission.quantized_price != order.price
+        or submission.quantized_quantity != order.amount
+    ):
+        raise GateApiError("logical_spot_order_identity_mismatch")
+    try:
+        return json.dumps(
+            {
+                "text": identity.client_text,
+                "currency_pair": order.symbol,
+                "type": "limit",
+                "account": "spot",
+                "side": order.side.lower(),
+                "amount": _decimal_text(order.amount),
+                "price": _decimal_text(order.price),
+                "time_in_force": "gtc",
+                "auto_borrow": False,
+            },
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+    except TypeError, ValueError, UnicodeError:
+        raise GateApiError("valid_spot_order_body_required") from None
+
+
 def _parent_contract(parent: Mapping[str, object]) -> str:
     initial = parent.get("initial")
     if not isinstance(initial, Mapping):
@@ -872,6 +1621,11 @@ def _parent_contract(parent: Mapping[str, object]) -> str:
 def _require_contract(contract: str) -> None:
     if not isinstance(contract, str) or _CONTRACT.fullmatch(contract) is None:
         raise GateMarketError("exact_usdt_contract_required")
+
+
+def _require_spot_pair(currency_pair: str) -> None:
+    if not isinstance(currency_pair, str) or _SPOT_PAIR.fullmatch(currency_pair) is None:
+        raise GateMarketError("exact_usdt_spot_pair_required")
 
 
 def _mapping(payload: object) -> Mapping[str, object]:
@@ -943,6 +1697,21 @@ def _required_order_decimal(value: object, code: str) -> Decimal:
     if result is None:
         raise GateApiError(code)
     return result
+
+
+def _reconciliation_sent_at(sent_at: datetime, request_expiry_ms: int) -> Decimal:
+    try:
+        ensure_utc(sent_at)
+    except TypeError, ValueError:
+        raise GateApiError("utc_sent_at_required") from None
+    sent_at_ms = int(sent_at.timestamp()) * 1_000 + sent_at.microsecond // 1_000
+    if (
+        isinstance(request_expiry_ms, bool)
+        or not isinstance(request_expiry_ms, int)
+        or request_expiry_ms <= sent_at_ms
+    ):
+        raise GateApiError("future_request_expiry_ms_required")
+    return Decimal(int(sent_at.timestamp()))
 
 
 def _decimal_text(value: Decimal) -> str:

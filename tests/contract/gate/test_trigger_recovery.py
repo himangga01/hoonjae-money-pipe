@@ -9,7 +9,11 @@ import pytest
 
 from money_pipe.config import Environment
 from money_pipe.domain.enums import OrderLegType, OrderSide, SubmissionAction
-from money_pipe.exchange.gate.client import GateApiError, GateRestClient
+from money_pipe.exchange.gate.client import (
+    GateApiError,
+    GateDefinitiveRejectionError,
+    GateRestClient,
+)
 from money_pipe.exchange.gate.market import GateMarketError
 from money_pipe.exchange.gate.models import (
     FuturesOrder,
@@ -18,17 +22,21 @@ from money_pipe.exchange.gate.models import (
     GateHttpRequest,
     GateHttpResponse,
     GateTransport,
+    ReduceOnlyOrder,
     TriggerReconciliationState,
     TriggerRequest,
 )
+from money_pipe.execution.authority import _mint_order_authority
 from money_pipe.execution.identity import (
     LogicalSubmission,
     LogicalSubmissionIdentity,
     LogicalSubmissionRegistry,
 )
+from money_pipe.execution.gate_result import GateSubmissionOutcome, VenueOrderState
 
 NOW = datetime(2026, 7, 17, 0, 0, tzinfo=UTC)
 EXPIRY_MS = int(NOW.timestamp() * 1_000) + 30_000
+ORDER_CAPABILITY = _mint_order_authority()
 
 
 class TriggerTransport(GateTransport):
@@ -117,6 +125,7 @@ def fill_payload(fill_id: int, child_id: str) -> dict[str, object]:
         "create_time": NOW.timestamp() + 0.125,
         "size": "-2",
         "price": "63999.9",
+        "fee": "0.125",
     }
 
 
@@ -163,6 +172,57 @@ def futures_order(identity: LogicalSubmissionIdentity | None = None) -> FuturesO
         reduce_only=True,
         close=False,
     )
+
+
+def create_order_identity(*, side: OrderSide) -> LogicalSubmissionIdentity:
+    return LogicalSubmissionRegistry().register(
+        LogicalSubmission(
+            environment=Environment.TESTNET,
+            hashed_subaccount="sha256:" + "a" * 64,
+            intent_id="018f1e2d-3c4b-7a69-8f01-23456789abcd",
+            leg_type=OrderLegType.ENTRY,
+            leg_index=0,
+            protection_generation=None,
+            exit_attempt_sequence=None,
+            action=SubmissionAction.CREATE,
+            side=side,
+            quantized_price=Decimal("64000"),
+            quantized_quantity=Decimal("2"),
+        )
+    )
+
+
+def create_futures_order(identity: LogicalSubmissionIdentity) -> FuturesOrder:
+    size = Decimal("2") if identity.submission.side is OrderSide.BUY else Decimal("-2")
+    return FuturesOrder(
+        contract="BTC_USDT",
+        size=size,
+        price=Decimal("64000"),
+        text=identity.client_text,
+    )
+
+
+def observed_futures_order(
+    identity: LogicalSubmissionIdentity,
+    order: FuturesOrder,
+    *,
+    status: str,
+    left: str,
+) -> dict[str, object]:
+    return {
+        "id_string": "99887766",
+        "contract": order.contract,
+        "create_time": NOW.timestamp() + 0.125,
+        "status": status,
+        "finish_as": "" if status == "open" else "filled",
+        "size": str(order.size),
+        "left": left,
+        "price": str(order.price),
+        "text": identity.client_text,
+        "tif": order.tif,
+        "is_reduce_only": order.reduce_only,
+        "is_close": order.close,
+    }
 
 
 def ordinary_order_payload(
@@ -247,7 +307,11 @@ async def test_parent_child_and_terminal_fill_are_verified_separately() -> None:
         ]
     )
 
-    created = await gate.create_trigger(request, request_expiry_ms=EXPIRY_MS)
+    created = await gate.create_trigger(
+        request,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
     assert created.parent_id is not None
     resolved = await gate.resolve_trigger(created.parent_id)
 
@@ -258,6 +322,7 @@ async def test_parent_child_and_terminal_fill_are_verified_separately() -> None:
     assert resolved.parent_id == "1432329"
     assert resolved.child_trade_id == "99887766"
     assert resolved.fill_ids == ("7001",)
+    assert resolved.fills[0].fee == Decimal("0.125")
     assert [item.path for item in transport.requests[-3:]] == [
         "/futures/usdt/orders/99887766",
         "/futures/usdt/my_trades",
@@ -277,7 +342,11 @@ async def test_ambiguous_http_status_transitions_to_reconciliation(status_code: 
         ]
     )
 
-    result = await gate.create_trigger(request, request_expiry_ms=EXPIRY_MS)
+    result = await gate.create_trigger(
+        request,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
 
     assert result.state is TriggerReconciliationState.AMBIGUOUS
     assert result.replacement_allowed is False
@@ -295,8 +364,12 @@ async def test_unambiguous_client_error_is_rejected_without_reconciliation() -> 
         [GateHttpResponse(status_code=400, payload={"label": "INVALID_PARAM_VALUE"})]
     )
 
-    with pytest.raises(GateApiError, match="gate_request_rejected"):
-        await gate.create_trigger(request, request_expiry_ms=EXPIRY_MS)
+    with pytest.raises(GateDefinitiveRejectionError, match="gate_request_rejected"):
+        await gate.create_trigger(
+            request,
+            capability=ORDER_CAPABILITY,
+            request_expiry_ms=EXPIRY_MS,
+        )
     assert len(transport.requests) == 1
 
 
@@ -326,7 +399,11 @@ async def test_invalid_trigger_requests_fail_before_transport(
 ) -> None:
     gate, transport = client([])
     with pytest.raises((GateApiError, GateMarketError), match=error_code):
-        await gate.create_trigger(trigger, request_expiry_ms=EXPIRY_MS)
+        await gate.create_trigger(
+            trigger,
+            capability=ORDER_CAPABILITY,
+            request_expiry_ms=EXPIRY_MS,
+        )
     assert transport.requests == []
 
 
@@ -369,7 +446,11 @@ async def test_timeout_matches_canonical_projection_and_normalizes_seconds_times
         ]
     )
 
-    result = await gate.create_trigger(request, request_expiry_ms=EXPIRY_MS)
+    result = await gate.create_trigger(
+        request,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
 
     assert result.state is TriggerReconciliationState.RECONCILED
     assert result.parent_id == "1432329"
@@ -400,7 +481,11 @@ async def test_integer_create_time_matches_fractional_local_send_second() -> Non
         now=fractional_now,
     )
 
-    result = await gate.create_trigger(request, request_expiry_ms=expiry_ms)
+    result = await gate.create_trigger(
+        request,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=expiry_ms,
+    )
     assert result.state is TriggerReconciliationState.PARENT_OPEN
 
 
@@ -433,7 +518,11 @@ async def test_submission_timestamp_and_recovery_window_share_one_clock_observat
     )
     expiry_ms = int(first.timestamp() * 1_000) + 30_000
 
-    result = await gate.create_trigger(request, request_expiry_ms=expiry_ms)
+    result = await gate.create_trigger(
+        request,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=expiry_ms,
+    )
 
     assert result.state is TriggerReconciliationState.PARENT_OPEN
     assert transport.requests[0].headers["Timestamp"] == str(int(first.timestamp()))
@@ -459,7 +548,11 @@ async def test_parent_outside_send_window_does_not_match() -> None:
         ]
     )
 
-    result = await gate.create_trigger(request, request_expiry_ms=EXPIRY_MS)
+    result = await gate.create_trigger(
+        request,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
     assert result.state is TriggerReconciliationState.AMBIGUOUS
 
 
@@ -477,7 +570,11 @@ async def test_malformed_canonical_parent_projection_is_ignored(malformation: st
         ]
     )
 
-    result = await gate.create_trigger(request, request_expiry_ms=EXPIRY_MS)
+    result = await gate.create_trigger(
+        request,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
     assert result.state is TriggerReconciliationState.AMBIGUOUS
 
 
@@ -492,7 +589,11 @@ async def test_multiple_projected_parent_matches_prohibit_replacement() -> None:
         ]
     )
 
-    result = await gate.create_trigger(request, request_expiry_ms=EXPIRY_MS)
+    result = await gate.create_trigger(
+        request,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
 
     assert result.state is TriggerReconciliationState.AMBIGUOUS
     assert result.parent_id is None
@@ -524,7 +625,11 @@ async def test_finished_failed_or_expired_parent_is_not_successfully_reconciled(
         ]
     )
 
-    result = await gate.create_trigger(request, request_expiry_ms=EXPIRY_MS)
+    result = await gate.create_trigger(
+        request,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
 
     assert result.state is TriggerReconciliationState.FAILED
     assert result.parent_finish_as == finish_as
@@ -553,7 +658,11 @@ async def test_finished_succeeded_parent_without_child_is_failed_not_reconciled(
         ]
     )
 
-    result = await gate.create_trigger(request, request_expiry_ms=EXPIRY_MS)
+    result = await gate.create_trigger(
+        request,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
     assert result.state is TriggerReconciliationState.FAILED
 
 
@@ -568,7 +677,11 @@ async def test_open_parent_remains_pending_and_never_allows_replacement() -> Non
         ]
     )
 
-    result = await gate.create_trigger(request, request_expiry_ms=EXPIRY_MS)
+    result = await gate.create_trigger(
+        request,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
     assert result.state is TriggerReconciliationState.PARENT_OPEN
     assert result.replacement_allowed is False
 
@@ -818,7 +931,11 @@ async def test_parent_scan_paginates_with_contract_filter() -> None:
         ]
     )
 
-    result = await gate.create_trigger(request, request_expiry_ms=EXPIRY_MS)
+    result = await gate.create_trigger(
+        request,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
 
     assert result.state is TriggerReconciliationState.PARENT_OPEN
     assert [item.query for item in transport.requests[1:]] == [
@@ -941,7 +1058,11 @@ async def test_parent_page_larger_than_requested_limit_fails_closed() -> None:
     )
 
     with pytest.raises(GateApiError, match="price_order_page_size_exceeded"):
-        await gate.create_trigger(request, request_expiry_ms=EXPIRY_MS)
+        await gate.create_trigger(
+            request,
+            capability=ORDER_CAPABILITY,
+            request_expiry_ms=EXPIRY_MS,
+        )
 
 
 @pytest.mark.contract
@@ -1128,6 +1249,211 @@ async def test_terminal_fill_requires_zero_remaining_position_for_full_close() -
 
 
 @pytest.mark.contract
+@pytest.mark.parametrize("side", [OrderSide.BUY, OrderSide.SELL])
+@pytest.mark.parametrize(
+    "unknown_outcome",
+    [TimeoutError(), GateHttpResponse(status_code=503, payload=None)],
+)
+@pytest.mark.parametrize(
+    ("status", "left_magnitude", "fill_magnitude", "expected_state"),
+    [
+        ("open", "2", "0", FuturesOrderReconciliationState.ORDER_OPEN),
+        ("open", "1.5", "0.5", FuturesOrderReconciliationState.ORDER_OPEN),
+        ("finished", "0", "2", FuturesOrderReconciliationState.RECONCILED),
+    ],
+)
+async def test_create_futures_unknown_reconciles_signed_zero_baseline_exposure(
+    side: OrderSide,
+    unknown_outcome: GateHttpResponse | Exception,
+    status: str,
+    left_magnitude: str,
+    fill_magnitude: str,
+    expected_state: FuturesOrderReconciliationState,
+) -> None:
+    identity = create_order_identity(side=side)
+    order = create_futures_order(identity)
+    sign = Decimal(1) if side is OrderSide.BUY else Decimal(-1)
+    left = sign * Decimal(left_magnitude)
+    fill = sign * Decimal(fill_magnitude)
+    observed = observed_futures_order(
+        identity,
+        order,
+        status=status,
+        left=str(left),
+    )
+    open_page = [observed] if status == "open" else []
+    finished_page = [observed] if status == "finished" else []
+    fills = [] if fill.is_zero() else [{**fill_payload(7001, "99887766"), "size": str(fill)}]
+    gate, transport = client(
+        [
+            unknown_outcome,
+            GateHttpResponse(status_code=200, payload=open_page),
+            GateHttpResponse(status_code=200, payload=finished_page),
+            GateHttpResponse(status_code=200, payload=fills),
+            GateHttpResponse(status_code=200, payload=position_payload(size=str(fill))),
+        ]
+    )
+
+    result = await gate.create_futures_order(
+        order,
+        identity=identity,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
+
+    assert result.state is expected_state
+    assert result.order_left == left
+    assert result.position_size == fill
+    assert sum(item.method == "POST" for item in transport.requests) == 1
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("side", [OrderSide.BUY, OrderSide.SELL])
+async def test_create_reconciliation_accepts_position_from_prior_entry_legs(
+    side: OrderSide,
+) -> None:
+    identity = create_order_identity(side=side)
+    order = create_futures_order(identity)
+    sign = Decimal(1) if side is OrderSide.BUY else Decimal(-1)
+    observed = observed_futures_order(
+        identity,
+        order,
+        status="open",
+        left=str(sign * Decimal("1.5")),
+    )
+    gate, _ = client(
+        [
+            TimeoutError(),
+            GateHttpResponse(status_code=200, payload=[observed]),
+            GateHttpResponse(status_code=200, payload=[]),
+            GateHttpResponse(
+                status_code=200,
+                payload=[
+                    {
+                        **fill_payload(7001, "99887766"),
+                        "size": str(sign * Decimal("0.5")),
+                    }
+                ],
+            ),
+            GateHttpResponse(
+                status_code=200,
+                payload=position_payload(size=str(sign * Decimal("2.5"))),
+            ),
+        ]
+    )
+
+    result = await gate.create_futures_order(
+        order,
+        identity=identity,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
+
+    assert result.state is FuturesOrderReconciliationState.ORDER_OPEN
+    assert result.position_size == sign * Decimal("2.5")
+
+
+@pytest.mark.contract
+async def test_public_futures_reconcile_reads_persisted_identity_without_post() -> None:
+    identity = create_order_identity(side=OrderSide.BUY)
+    order = create_futures_order(identity)
+    observed = observed_futures_order(
+        identity,
+        order,
+        status="finished",
+        left="0",
+    )
+    gate, transport = client(
+        [
+            GateHttpResponse(status_code=200, payload=[]),
+            GateHttpResponse(status_code=200, payload=[observed]),
+            GateHttpResponse(
+                status_code=200,
+                payload=[{**fill_payload(7001, "99887766"), "size": "2"}],
+            ),
+            GateHttpResponse(status_code=200, payload=position_payload(size="2")),
+        ]
+    )
+
+    result = await gate.reconcile_futures_order(
+        order,
+        identity=identity,
+        sent_at=NOW,
+        request_expiry_ms=EXPIRY_MS,
+    )
+
+    assert result.state is FuturesOrderReconciliationState.RECONCILED
+    assert result.order_id == "99887766"
+    assert transport.requests
+    assert all(request.method == "GET" for request in transport.requests)
+
+
+@pytest.mark.contract
+@pytest.mark.parametrize("side", [OrderSide.BUY, OrderSide.SELL])
+@pytest.mark.parametrize(
+    "unknown_outcome",
+    [TimeoutError(), GateHttpResponse(status_code=503, payload=None)],
+)
+async def test_full_close_unknown_reconciles_identity_quantity_without_blind_retry(
+    side: OrderSide,
+    unknown_outcome: GateHttpResponse | Exception,
+) -> None:
+    identity = order_identity(action=SubmissionAction.CLOSE, side=side, quantity="2")
+    order = ReduceOnlyOrder(
+        contract="BTC_USDT",
+        size=Decimal(0),
+        price=Decimal("64000"),
+        text=identity.client_text,
+        side=side,
+        economic_quantity=Decimal("2"),
+        reduce_only=True,
+        close=True,
+    )
+    fill_size = Decimal("2") if side is OrderSide.BUY else Decimal("-2")
+    observed = {
+        **observed_futures_order(
+            identity,
+            FuturesOrder(
+                contract=order.contract,
+                size=order.size,
+                price=order.price,
+                text=order.text,
+                tif=order.tif,
+                reduce_only=order.reduce_only,
+                close=order.close,
+            ),
+            status="finished",
+            left="0",
+        ),
+        "finish_as": "filled",
+    }
+    gate, transport = client(
+        [
+            unknown_outcome,
+            GateHttpResponse(status_code=200, payload=[]),
+            GateHttpResponse(status_code=200, payload=[observed]),
+            GateHttpResponse(
+                status_code=200,
+                payload=[{**fill_payload(7001, "99887766"), "size": str(fill_size)}],
+            ),
+            GateHttpResponse(status_code=200, payload=position_payload(size="0")),
+        ]
+    )
+
+    result = await gate.create_reduce_only_order(
+        order,
+        identity=identity,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
+
+    assert result.state is FuturesOrderReconciliationState.RECONCILED
+    assert result.order_size == 0
+    assert result.position_size == 0
+    assert sum(item.method == "POST" for item in transport.requests) == 1
+
+
+@pytest.mark.contract
 @pytest.mark.parametrize(
     "unknown_outcome",
     [
@@ -1159,6 +1485,7 @@ async def test_ordinary_order_unknown_outcome_reconciles_without_blind_retry(
     result = await gate.create_futures_order(
         order,
         identity=identity,
+        capability=ORDER_CAPABILITY,
         request_expiry_ms=EXPIRY_MS,
     )
 
@@ -1167,10 +1494,129 @@ async def test_ordinary_order_unknown_outcome_reconciles_without_blind_retry(
     assert result.fill_ids == ("7001",)
     assert result.position_size == 0
     assert sum(item.method == "POST" for item in transport.requests) == 1
+    assert transport.requests[1].path == (
+        f"/futures/usdt/orders/{identity.client_text}"
+    )
     assert [item.query for item in transport.requests[1:3]] == [
-        "status=open&contract=BTC_USDT&limit=100&offset=0",
+        "",
         "status=finished&contract=BTC_USDT&limit=100&offset=0",
     ]
+
+
+@pytest.mark.contract
+async def test_unknown_post_followed_by_get_failure_is_not_rejected() -> None:
+    identity = order_identity()
+    order = futures_order(identity)
+    gate, transport = client(
+        [
+            TimeoutError("private-post-detail"),
+            GateHttpResponse(
+                status_code=503,
+                payload={"label": "SERVICE_UNAVAILABLE"},
+            ),
+        ]
+    )
+
+    result = await gate.create_futures_order(
+        order,
+        identity=identity,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
+
+    assert result.outcome is GateSubmissionOutcome.READ_UNAVAILABLE
+    assert result.snapshot is None
+    assert result.error_label == "SERVICE_UNAVAILABLE"
+    assert [request.method for request in transport.requests] == ["POST", "GET"]
+    assert transport.requests[1].path.endswith(f"/orders/{identity.client_text}")
+
+
+@pytest.mark.contract
+async def test_futures_unknown_post_looks_up_fixed_text_before_listing() -> None:
+    identity = order_identity()
+    order = futures_order(identity)
+    observed = ordinary_order_payload(identity, "99887766")
+    gate, transport = client(
+        [
+            TimeoutError(),
+            GateHttpResponse(status_code=200, payload=observed),
+            GateHttpResponse(status_code=200, payload=[fill_payload(7001, "99887766")]),
+            GateHttpResponse(status_code=200, payload=position_payload()),
+        ]
+    )
+
+    result = await gate.create_futures_order(
+        order,
+        identity=identity,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
+
+    assert result.outcome is GateSubmissionOutcome.RECONCILED_TERMINAL
+    assert result.snapshot is not None
+    assert result.snapshot.venue_state is VenueOrderState.FILLED
+    assert transport.requests[1].path == (
+        f"/futures/usdt/orders/{identity.client_text}"
+    )
+    assert all("status=" not in request.query for request in transport.requests[1:])
+
+
+@pytest.mark.contract
+async def test_duplicate_family_409_reconciles_existing_without_second_post() -> None:
+    identity = order_identity()
+    order = futures_order(identity)
+    gate, transport = client(
+        [
+            GateHttpResponse(
+                status_code=409,
+                payload={"label": "ORDER_EXISTS"},
+            ),
+            GateHttpResponse(
+                status_code=200,
+                payload=ordinary_order_payload(identity, "99887766"),
+            ),
+            GateHttpResponse(status_code=200, payload=[fill_payload(7001, "99887766")]),
+            GateHttpResponse(status_code=200, payload=position_payload()),
+        ]
+    )
+
+    result = await gate.create_futures_order(
+        order,
+        identity=identity,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
+
+    assert result.outcome is GateSubmissionOutcome.RECONCILED_TERMINAL
+    assert sum(request.method == "POST" for request in transport.requests) == 1
+    assert transport.requests[1].path.endswith(f"/orders/{identity.client_text}")
+
+
+@pytest.mark.contract
+async def test_order_not_found_never_allows_replacement() -> None:
+    identity = order_identity()
+    order = futures_order(identity)
+    gate, transport = client(
+        [
+            TimeoutError(),
+            GateHttpResponse(
+                status_code=404,
+                payload={"label": "ORDER_NOT_FOUND"},
+            ),
+        ]
+    )
+
+    result = await gate.create_futures_order(
+        order,
+        identity=identity,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
+
+    assert result.outcome is GateSubmissionOutcome.READ_UNAVAILABLE
+    assert result.error_label == "ORDER_NOT_FOUND"
+    assert result.replacement_allowed is False
+    assert sum(request.method == "POST" for request in transport.requests) == 1
 
 
 @pytest.mark.contract
@@ -1201,6 +1647,7 @@ async def test_ordinary_open_order_recovery_reads_empty_fills_and_position() -> 
     result = await gate.create_futures_order(
         order,
         identity=identity,
+        capability=ORDER_CAPABILITY,
         request_expiry_ms=EXPIRY_MS,
     )
 
@@ -1208,6 +1655,45 @@ async def test_ordinary_open_order_recovery_reads_empty_fills_and_position() -> 
     assert result.fill_ids == ()
     assert result.order_left == -2
     assert result.position_size == 2
+
+
+@pytest.mark.contract
+async def test_partial_reduce_only_reconciliation_accepts_larger_remaining_position() -> None:
+    identity = order_identity()
+    order = futures_order(identity)
+    gate, _ = client(
+        [
+            TimeoutError(),
+            GateHttpResponse(
+                status_code=200,
+                payload=[
+                    ordinary_order_payload(
+                        identity,
+                        "99887766",
+                        status="open",
+                        finish_as="",
+                        left="-1.5",
+                    )
+                ],
+            ),
+            GateHttpResponse(status_code=200, payload=[]),
+            GateHttpResponse(
+                status_code=200,
+                payload=[{**fill_payload(7001, "99887766"), "size": "-0.5"}],
+            ),
+            GateHttpResponse(status_code=200, payload=position_payload(size="4.5")),
+        ]
+    )
+
+    result = await gate.create_futures_order(
+        order,
+        identity=identity,
+        capability=ORDER_CAPABILITY,
+        request_expiry_ms=EXPIRY_MS,
+    )
+
+    assert result.state is FuturesOrderReconciliationState.ORDER_OPEN
+    assert result.position_size == Decimal("4.5")
 
 
 @pytest.mark.contract
@@ -1238,6 +1724,7 @@ async def test_ordinary_cancelled_partial_fill_keeps_authoritative_terminal_trut
     result = await gate.create_futures_order(
         order,
         identity=identity,
+        capability=ORDER_CAPABILITY,
         request_expiry_ms=EXPIRY_MS,
     )
 
@@ -1268,6 +1755,7 @@ async def test_ordinary_unknown_outcome_with_multiple_identity_matches_is_ambigu
     result = await gate.create_futures_order(
         order,
         identity=identity,
+        capability=ORDER_CAPABILITY,
         request_expiry_ms=EXPIRY_MS,
     )
 
@@ -1287,6 +1775,7 @@ async def test_ordinary_order_requires_validated_logical_identity_before_post() 
         await gate.create_futures_order(
             order,
             identity=identity,
+            capability=ORDER_CAPABILITY,
             request_expiry_ms=EXPIRY_MS,
         )
     assert transport.requests == []
@@ -1306,6 +1795,7 @@ async def test_ordinary_open_order_binds_create_identity_to_exact_wire_body() ->
     result = await gate.create_futures_order(
         order,
         identity=identity,
+        capability=ORDER_CAPABILITY,
         request_expiry_ms=EXPIRY_MS,
     )
 
@@ -1358,6 +1848,7 @@ async def test_signed_zero_market_price_is_rejected_before_transport() -> None:
         await gate.create_futures_order(
             order,
             identity=identity,
+            capability=ORDER_CAPABILITY,
             request_expiry_ms=EXPIRY_MS,
         )
     assert transport.requests == []
@@ -1393,6 +1884,7 @@ async def test_signed_zero_ordinary_or_partial_size_is_rejected_before_transport
         await gate.create_futures_order(
             order,
             identity=identity,
+            capability=ORDER_CAPABILITY,
             request_expiry_ms=EXPIRY_MS,
         )
     assert transport.requests == []
@@ -1413,6 +1905,7 @@ async def test_unsigned_zero_market_price_keeps_canonical_wire_body() -> None:
     result = await gate.create_futures_order(
         order,
         identity=identity,
+        capability=ORDER_CAPABILITY,
         request_expiry_ms=EXPIRY_MS,
     )
 
@@ -1608,6 +2101,7 @@ async def test_futures_order_semantics_must_match_identity_before_transport(
         await gate.create_futures_order(
             order,
             identity=identity,
+            capability=ORDER_CAPABILITY,
             request_expiry_ms=EXPIRY_MS,
         )
     assert transport.requests == []
@@ -1623,6 +2117,7 @@ async def test_ordinary_order_unhashable_tif_is_a_stable_contract_error() -> Non
         await gate.create_futures_order(
             order,
             identity=identity,
+            capability=ORDER_CAPABILITY,
             request_expiry_ms=EXPIRY_MS,
         )
     assert transport.requests == []
