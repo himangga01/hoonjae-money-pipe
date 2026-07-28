@@ -10,8 +10,18 @@ from money_pipe.config import (
     Environment,
     Settings,
 )
+from money_pipe.control.telegram.router import (
+    TelegramCommandRouter,
+    TelegramControlPort,
+)
+from money_pipe.execution.automation import AutomationScheduler
 from money_pipe.promotion.gates import AutomatedPromotionGate, ManualPromotionGate
+from money_pipe.promotion.live_activation import LiveActivationService
 from money_pipe.promotion.live_lock import LiveLock, LiveState
+from money_pipe.promotion.service import (
+    InMemoryPromotionRepository,
+    PromotionService,
+)
 from money_pipe.signals.models import ParsedSignal
 from money_pipe.signals.parser import parse_signal
 
@@ -28,6 +38,10 @@ class OfflineApplication:
     live_lock: LiveLock
     automated_promotion_gate: AutomatedPromotionGate
     manual_promotion_gate: ManualPromotionGate
+    promotion_repository: InMemoryPromotionRepository
+    automation_scheduler: AutomationScheduler
+    promotion_service: PromotionService
+    live_activation_service: LiveActivationService
     offline: bool = True
     network_enabled: bool = False
     database_enabled: bool = False
@@ -60,6 +74,17 @@ class OfflineApplication:
         """Expose the deterministic parser without adding order authority."""
         return parse_signal(text)
 
+    def create_telegram_router(
+        self,
+        *,
+        control: TelegramControlPort,
+    ) -> TelegramCommandRouter:
+        """Build a pure router whose live-unlock path has no injected evidence."""
+        return TelegramCommandRouter(
+            control=control,
+            live_activation=self.live_activation_service,
+        )
+
 
 def build_offline_settings(environment: Environment) -> Settings:
     """Build explicit settings without reading or opening a credential file."""
@@ -91,11 +116,27 @@ def assemble_testnet_application(
     selected = settings or build_offline_settings(Environment.TESTNET)
     if selected.environment is not Environment.TESTNET:
         raise ApplicationAssemblyError("testnet_application_required")
+    live_lock = LiveLock.locked()
+    automated_gate = AutomatedPromotionGate()
+    promotion_repository = InMemoryPromotionRepository()
+    automation_scheduler = AutomationScheduler()
     return OfflineApplication(
         settings=selected,
-        live_lock=LiveLock.locked(),
-        automated_promotion_gate=AutomatedPromotionGate(),
+        live_lock=live_lock,
+        automated_promotion_gate=automated_gate,
         manual_promotion_gate=ManualPromotionGate(),
+        promotion_repository=promotion_repository,
+        automation_scheduler=automation_scheduler,
+        promotion_service=PromotionService(
+            live_lock,
+            automation_scheduler,
+            promotion_repository,
+            gate=automated_gate,
+        ),
+        live_activation_service=LiveActivationService(
+            live_lock=live_lock,
+            promotion_repository=promotion_repository,
+        ),
     )
 
 
