@@ -21,16 +21,20 @@ from money_pipe.execution.gate_sender import build_manual_gate_plan
 from money_pipe.execution.outbox import AuthorityEpochs, OutboxClaim, OutboxKind, OutboxMessage
 from money_pipe.execution.pre_send import ManualPreSendEnvelope
 from money_pipe.persistence.models import (
+    AuditEventRow,
     ExchangeOrderRow,
     ExchangeOrderUpdateRow,
     ExecutionControlRow,
     ExecutionIncidentRow,
+    ExitAttemptRow,
     FillRow,
     ManualOrderPayloadRow,
     OrderIntentRow,
     OrderLegRow,
     OrderReconciliationRow,
     OutboxMessageRow,
+    OwnedQuantityLedgerRow,
+    ProtectionGenerationRow,
     RiskReservationRow,
 )
 from money_pipe.persistence.repository import (
@@ -40,6 +44,7 @@ from money_pipe.persistence.repository import (
     SqlAlchemyPreSendPayloadStore,
     SqlAlchemyReservationValidator,
     UnitOfWork,
+    _persist_gate_result,
     validate_intent_outbox_envelope,
 )
 
@@ -119,6 +124,14 @@ class FakeSession:
             return tuple(row for row in self.added if isinstance(row, ExchangeOrderRow))
         if "FROM order_leg" in rendered:
             return tuple(row for row in self.added if isinstance(row, OrderLegRow))
+        if "FROM owned_quantity_ledger" in rendered:
+            return tuple(
+                row for row in self.added if isinstance(row, OwnedQuantityLedgerRow)
+            )
+        if "FROM exit_attempt" in rendered:
+            return tuple(row for row in self.added if isinstance(row, ExitAttemptRow))
+        if "FROM audit_event" in rendered:
+            return tuple(row for row in self.added if isinstance(row, AuditEventRow))
         return self.active
 
     async def scalar(self, statement: object) -> object | None:
@@ -138,6 +151,11 @@ class FakeSession:
             return self.outbox or self._added(OutboxMessageRow)
         if "exchange_order_update" in rendered:
             return self._added(ExchangeOrderUpdateRow)
+        if "protection_generation" in rendered:
+            return self._added(ProtectionGenerationRow)
+        if "audit_event" in rendered:
+            events = [row for row in self.added if isinstance(row, AuditEventRow)]
+            return events[-1] if events else None
         if "FROM fill" in rendered:
             return self._added(FillRow)
         raise AssertionError("unexpected scalar statement")
@@ -174,6 +192,12 @@ class FakeSession:
             return self._added_by_key(
                 OrderReconciliationRow,
                 "exchange_order_id",
+                key,
+            )
+        if model is ProtectionGenerationRow:
+            return self._added_by_key(
+                ProtectionGenerationRow,
+                "protection_generation_id",
                 key,
             )
         raise AssertionError("unexpected model")
@@ -688,6 +712,69 @@ async def test_sql_acknowledge_atomically_persists_exact_gate_result_and_fill() 
     assert fills[0].fee_amount == result.fills[0].fee_amount
     assert fills[0].fee_currency == result.fills[0].fee_currency
     assert fills[0].event_at == datetime.fromtimestamp(1784246400.125, tz=UTC)
+    ledgers = [
+        row for row in session.added if isinstance(row, OwnedQuantityLedgerRow)
+    ]
+    protection = cast(
+        ProtectionGenerationRow,
+        session._added(ProtectionGenerationRow),
+    )
+    attempts = [row for row in session.added if isinstance(row, ExitAttemptRow)]
+    protection_outboxes = [
+        row
+        for row in session.added
+        if isinstance(row, OutboxMessageRow) and not row.exposure_increasing
+    ]
+    audit_types = [
+        row.event_type
+        for row in session.added
+        if isinstance(row, AuditEventRow)
+    ]
+    assert [(row.source_kind, row.source_id, row.signed_quantity) for row in ledgers] == [
+        ("FILL", result.fill_ids[0], result.cumulative_fill)
+    ]
+    assert protection.generation == 1
+    assert protection.protected_quantity == result.cumulative_fill
+    assert protection.pending_stop_exchange_order_id is not None
+    assert protection.active_stop_exchange_order_id is None
+    assert len(attempts) == 1
+    assert attempts[0].sequence == 0
+    assert attempts[0].quantity_unit == "BASE_ASSET"
+    assert not attempts[0].reduce_only
+    assert protection_outboxes
+    assert all(row.kind == OutboxKind.GATE_ORDER.value for row in protection_outboxes)
+    assert audit_types == [
+        "gate.result.reconciled",
+        "fill.observed",
+        "protection.generation.changed",
+    ]
+
+    counts_before_replay = {
+        model: len([row for row in session.added if isinstance(row, model)])
+        for model in (
+            ExchangeOrderUpdateRow,
+            FillRow,
+            OwnedQuantityLedgerRow,
+            ProtectionGenerationRow,
+            ExitAttemptRow,
+            AuditEventRow,
+        )
+    }
+    replay = await _persist_gate_result(
+        cast(Any, session),
+        intent=intent,
+        order=current_order,
+        leg=current_leg,
+        result=result,
+        now=now + timedelta(seconds=1),
+    )
+
+    assert replay.new_fill_ids == ()
+    assert replay.protection_generation == 1
+    assert {
+        model: len([row for row in session.added if isinstance(row, model)])
+        for model in counts_before_replay
+    } == counts_before_replay
 
 
 async def test_sql_acknowledge_rejects_unbound_gate_result_before_mutation() -> None:

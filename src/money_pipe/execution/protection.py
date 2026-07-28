@@ -4,6 +4,8 @@ from dataclasses import dataclass
 from decimal import Decimal
 from threading import RLock
 
+from money_pipe.domain.enums import VenueQuantityUnit
+
 
 class ProtectionError(ValueError):
     """Secret-safe protection invariant violation."""
@@ -21,6 +23,96 @@ class ExitAttempt:
     generation: int
     sequence: int
     quantity: Decimal
+
+
+@dataclass(frozen=True, slots=True)
+class ProtectionSnapshot:
+    """Durable protection state used as the planner's sole prior-state input."""
+
+    intent_id: str
+    generation: int
+    protected_quantity: Decimal
+    next_exit_sequence: int
+    active_stop_exchange_order_id: str | None
+    pending_stop_exchange_order_id: str | None
+    latched_critical: bool
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.intent_id, str)
+            or not self.intent_id
+            or self.intent_id != self.intent_id.strip()
+        ):
+            raise ProtectionError("intent_id_required")
+        if (
+            isinstance(self.generation, bool)
+            or not isinstance(self.generation, int)
+            or self.generation <= 0
+        ):
+            raise ProtectionError("positive_protection_generation_required")
+        _require_nonnegative(
+            self.protected_quantity,
+            "nonnegative_protected_quantity_required",
+        )
+        if (
+            isinstance(self.next_exit_sequence, bool)
+            or not isinstance(self.next_exit_sequence, int)
+            or self.next_exit_sequence < 0
+        ):
+            raise ProtectionError("nonnegative_exit_sequence_required")
+        for value in (
+            self.active_stop_exchange_order_id,
+            self.pending_stop_exchange_order_id,
+        ):
+            if value is not None and (
+                not isinstance(value, str) or not value or value != value.strip()
+            ):
+                raise ProtectionError("canonical_stop_order_identity_required")
+        if not isinstance(self.latched_critical, bool):
+            raise ProtectionError("boolean_critical_latch_required")
+
+
+@dataclass(frozen=True, slots=True)
+class ProtectionPlan:
+    """Desired protection for the latest authoritative owned quantity."""
+
+    generation: int
+    desired_quantity: Decimal
+    target_quantities: tuple[Decimal, ...]
+    quantity_unit: VenueQuantityUnit
+    reduce_only: bool
+    create_before_cancel: bool
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.generation, bool)
+            or not isinstance(self.generation, int)
+            or self.generation <= 0
+        ):
+            raise ProtectionError("positive_protection_generation_required")
+        _require_positive(
+            self.desired_quantity,
+            "positive_protected_quantity_required",
+        )
+        if (
+            not isinstance(self.target_quantities, tuple)
+            or not self.target_quantities
+            or any(
+                not _supported_decimal(quantity, max_significant_digits=32)
+                or quantity <= 0
+                for quantity in self.target_quantities
+            )
+            or _sum_exact(self.target_quantities) != self.desired_quantity
+        ):
+            raise ProtectionError("valid_target_allocation_required")
+        if not isinstance(self.quantity_unit, VenueQuantityUnit):
+            raise ProtectionError("venue_quantity_unit_required")
+        if self.reduce_only is not (
+            self.quantity_unit is VenueQuantityUnit.CONTRACT
+        ):
+            raise ProtectionError("quantity_unit_reduce_only_mismatch")
+        if not isinstance(self.create_before_cancel, bool):
+            raise ProtectionError("boolean_replace_order_required")
 
 
 class ProtectionCoordinator:
@@ -50,6 +142,73 @@ class ProtectionCoordinator:
             self._next_sequence = 0
             self._protected_quantity = protected_quantity
             return self._generation
+
+    def plan_owned_quantity(
+        self,
+        current: ProtectionSnapshot | None,
+        *,
+        intent_id: str,
+        authoritative_owned: Decimal,
+        target_count: int,
+        quantity_quantum: Decimal,
+        quantity_unit: VenueQuantityUnit,
+    ) -> ProtectionPlan:
+        """Plan protection without mutating process-local state.
+
+        The first positive ownership creates generation one. Later fills resize the
+        same durable generation, and an active stop is never replaced by cancelling
+        it before the new stop has authoritative WORKING evidence.
+        """
+        if (
+            not isinstance(intent_id, str)
+            or not intent_id
+            or intent_id != intent_id.strip()
+            or intent_id != self._intent_id
+        ):
+            raise ProtectionError("intent_id_required")
+        _require_positive(
+            authoritative_owned,
+            "positive_owned_quantity_required",
+        )
+        if (
+            isinstance(target_count, bool)
+            or not isinstance(target_count, int)
+            or target_count <= 0
+            or not _supported_decimal(quantity_quantum, max_significant_digits=32)
+            or quantity_quantum <= 0
+            or not isinstance(quantity_unit, VenueQuantityUnit)
+        ):
+            raise ProtectionError("valid_protection_plan_required")
+        if current is not None:
+            if not isinstance(current, ProtectionSnapshot):
+                raise ProtectionError("protection_snapshot_required")
+            if current.intent_id != intent_id:
+                raise ProtectionError("protection_intent_mismatch")
+            if current.latched_critical:
+                raise ProtectionError("critical_latch_active")
+            if current.pending_stop_exchange_order_id is not None:
+                raise ProtectionError("pending_stop_reconciliation_required")
+            generation = current.generation
+            replacing = (
+                current.active_stop_exchange_order_id is not None
+                and current.protected_quantity != authoritative_owned
+            )
+        else:
+            generation = 1
+            replacing = False
+        targets = _allocate_targets(
+            authoritative_owned,
+            target_count,
+            quantity_quantum,
+        )
+        return ProtectionPlan(
+            generation=generation,
+            desired_quantity=authoritative_owned,
+            target_quantities=targets,
+            quantity_unit=quantity_unit,
+            reduce_only=quantity_unit is VenueQuantityUnit.CONTRACT,
+            create_before_cancel=replacing,
+        )
 
     def next_exit(self, authoritative_owned: Decimal) -> ExitAttempt:
         """Open at most one close, capped so it cannot create reverse exposure."""
@@ -184,3 +343,35 @@ def _decimal_from_coefficient(coefficient: int, exponent: int) -> Decimal:
         raise ProtectionError("quantity_calculation_out_of_range")
     digits = tuple(int(character) for character in str(absolute))
     return Decimal((sign, digits, exponent))
+
+
+def _allocate_targets(
+    actual_owned: Decimal,
+    target_count: int,
+    quantity_quantum: Decimal,
+) -> tuple[Decimal, ...]:
+    quotient = actual_owned / quantity_quantum
+    integral = quotient.to_integral_value()
+    if quotient != integral:
+        raise ProtectionError("valid_target_allocation_required")
+    units = int(integral)
+    per_target = units // target_count
+    if per_target <= 0:
+        raise ProtectionError("target_allocation_dust")
+    final_target = units - per_target * (target_count - 1)
+    ordinary = _exact_quantity_add(
+        Decimal(0),
+        quantity_quantum * per_target,
+    )
+    final = _exact_quantity_add(
+        Decimal(0),
+        quantity_quantum * final_target,
+    )
+    return (ordinary,) * (target_count - 1) + (final,)
+
+
+def _sum_exact(values: tuple[Decimal, ...]) -> Decimal:
+    total = Decimal(0)
+    for value in values:
+        total = _exact_quantity_add(total, value)
+    return total

@@ -9,10 +9,12 @@ import pytest
 
 from money_pipe.execution.accounting import OwnedLedger, allocate_targets
 from money_pipe.execution.gate_result import GateCostKind
+from money_pipe.domain.enums import VenueQuantityUnit
 from money_pipe.execution.protection import (
     ConcurrentCloseError,
     ProtectionCoordinator,
     ProtectionError,
+    ProtectionSnapshot,
 )
 
 D = Decimal
@@ -184,6 +186,59 @@ def test_one_fenced_close_and_monotonic_sequence_handle_late_fill() -> None:
     assert (third.generation, third.sequence, third.quantity) == (2, 2, D("0.1"))
     protection.complete(third, D("0.1"))
     assert protection.residue_report() == D("0")
+
+
+@pytest.mark.unit
+def test_first_positive_owned_creates_generation_one_and_late_fill_resizes_same_generation() -> None:
+    coordinator = ProtectionCoordinator("intent-1")
+
+    first = coordinator.plan_owned_quantity(
+        None,
+        intent_id="intent-1",
+        authoritative_owned=D("0.70"),
+        target_count=2,
+        quantity_quantum=D("0.01"),
+        quantity_unit=VenueQuantityUnit.BASE_ASSET,
+    )
+    late = coordinator.plan_owned_quantity(
+        ProtectionSnapshot(
+            intent_id="intent-1",
+            generation=first.generation,
+            protected_quantity=first.desired_quantity,
+            next_exit_sequence=0,
+            active_stop_exchange_order_id="stop-order-1",
+            pending_stop_exchange_order_id=None,
+            latched_critical=False,
+        ),
+        intent_id="intent-1",
+        authoritative_owned=D("1.00"),
+        target_count=2,
+        quantity_quantum=D("0.01"),
+        quantity_unit=VenueQuantityUnit.BASE_ASSET,
+    )
+
+    assert first.generation == late.generation == 1
+    assert late.target_quantities == (D("0.50"), D("0.50"))
+    assert late.create_before_cancel
+
+
+@pytest.mark.unit
+def test_perpetual_replacement_uses_contract_quantity_and_reduce_only() -> None:
+    coordinator = ProtectionCoordinator("intent-1")
+    plan = coordinator.plan_owned_quantity(
+        None,
+        intent_id="intent-1",
+        authoritative_owned=D("7"),
+        target_count=2,
+        quantity_quantum=D("1"),
+        quantity_unit=VenueQuantityUnit.CONTRACT,
+    )
+
+    assert plan.desired_quantity == D("7")
+    assert plan.target_quantities == (D("3"), D("4"))
+    assert plan.quantity_unit is VenueQuantityUnit.CONTRACT
+    assert plan.reduce_only
+    assert not plan.create_before_cancel
 
 
 @pytest.mark.unit

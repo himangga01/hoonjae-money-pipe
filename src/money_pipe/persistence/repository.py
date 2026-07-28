@@ -7,6 +7,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from enum import StrEnum
 from uuid import NAMESPACE_URL, uuid5
 
 from sqlalchemy import and_, exists, func, or_, select
@@ -14,20 +15,32 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
-from money_pipe.domain.values import decimal_from, ensure_utc
-from money_pipe.domain.enums import VenueQuantityUnit
+from money_pipe.audit.models import AuditEventDraft
+from money_pipe.config import Environment
+from money_pipe.domain.values import canonical_decimal_text, decimal_from, ensure_utc
+from money_pipe.domain.enums import (
+    OrderLegType,
+    OrderSide,
+    SubmissionAction,
+    VenueQuantityUnit,
+)
 from money_pipe.execution.authority import (
     OrderAuthorityCapability,
     require_order_authority,
 )
 from money_pipe.execution.gate_result import (
     GateAuthoritativeOrderSnapshot,
+    GateCostKind,
     GateOrderDisposition,
     GateOrderResult,
     GateSubmissionOutcome,
     GateVenueState,
     NormalizedGateFill,
     VenueOrderState,
+)
+from money_pipe.execution.identity import (
+    LogicalSubmission,
+    LogicalSubmissionRegistry,
 )
 from money_pipe.execution.execution_control import (
     ExecutionAccount,
@@ -53,33 +66,63 @@ from money_pipe.execution.outbox import (
     StaleClaimError,
 )
 from money_pipe.execution.pre_send import ManualPreSendEnvelope, PreSendError
+from money_pipe.execution.protection import (
+    ProtectionCoordinator,
+    ProtectionPlan,
+    ProtectionSnapshot,
+)
 from money_pipe.execution.reconciliation import (
     ReconciliationClaim,
     ReconciliationContext,
     ReconciliationMergeResult,
     StaleReconciliationClaimError,
 )
+from money_pipe.persistence.audit import SqlAlchemyAuditWriter
 from money_pipe.persistence.models import (
     ACTIVE_INTENT_STATES,
+    AuditEventRow,
     ExchangeOrderRow,
     ExchangeOrderUpdateRow,
     ExecutionControlRow,
     ExecutionIncidentRow,
+    ExitAttemptRow,
     FillRow,
     ManualOrderPayloadRow,
     OrderIntentRow,
     OrderLegRow,
     OrderReconciliationRow,
     OutboxMessageRow,
+    OwnedQuantityLedgerRow,
+    ProtectionGenerationRow,
     RiskReservationRow,
 )
 from money_pipe.risk.policy import ManualRiskPolicy, RiskRequest, RiskSnapshot
 
 _SAFE_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+_AUDIT_WRITER = SqlAlchemyAuditWriter()
 
 
 class PersistenceContractError(ValueError):
     """Reject a non-atomic or authority-inconsistent persistence request."""
+
+
+class OrderEvidenceSource(StrEnum):
+    """Closed provenance for a merged Gate order observation."""
+
+    POST_RESPONSE = "POST_RESPONSE"
+    AUTHORITATIVE_READ = "AUTHORITATIVE_READ"
+
+
+@dataclass(frozen=True, slots=True)
+class OrderMergeResult:
+    """Atomic result shared by direct POST evidence and reconciliation reads."""
+
+    exchange_order_id: str
+    venue_state: VenueOrderState
+    result_hash: str
+    new_fill_ids: tuple[str, ...]
+    authoritative_owned_quantity: Decimal
+    protection_generation: int | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -973,7 +1016,7 @@ class SqlAlchemyOrderReconciliationRepository:
                     gate_order_id=order.gate_order_id,
                     client_text=order.client_text,
                     prior_submission_outcome=_prior_submission_outcome(order),
-                    requested_venue_quantity=decimal_from(
+                    requested_venue_quantity=_db_decimal(
                         order.requested_venue_quantity
                     ),
                     venue_quantity_unit=VenueQuantityUnit(
@@ -982,7 +1025,7 @@ class SqlAlchemyOrderReconciliationRepository:
                     quanto_multiplier=(
                         None
                         if order.quanto_multiplier is None
-                        else decimal_from(order.quanto_multiplier)
+                        else _db_decimal(order.quanto_multiplier)
                     ),
                     payload_ref=None if outbox is None else outbox.payload_ref,
                     submission_sequence=(
@@ -1049,53 +1092,26 @@ class SqlAlchemyOrderReconciliationRepository:
                     or snapshot.gate_order_id
                     != (order.gate_order_id or snapshot.gate_order_id)
                     or snapshot.requested_venue_quantity
-                    != decimal_from(order.requested_venue_quantity)
+                    != _db_decimal(order.requested_venue_quantity)
                 ):
                     raise PersistenceContractError(
                         "reconciliation_snapshot_binding_mismatch"
                     )
-                existing_fill_ids = {
-                    row.gate_trade_id
-                    for row in await session.scalars(
-                        select(FillRow).where(
-                            FillRow.exchange_order_id == order.exchange_order_id
-                        )
-                    )
-                }
-                multiplier = (
-                    Decimal(1)
-                    if order.quanto_multiplier is None
-                    else decimal_from(order.quanto_multiplier)
-                )
-                disposition = (
-                    GateOrderDisposition.REJECTED
-                    if snapshot.venue_state is VenueOrderState.FAILED
-                    and snapshot.cumulative_venue_fill.is_zero()
-                    else GateOrderDisposition.ACCEPTED
-                )
-                result = GateOrderResult.build(
-                    exchange_order_id=order.exchange_order_id,
-                    client_text=order.client_text,
-                    logical_submission_hash=order.logical_submission_hash,
-                    gate_order_id=snapshot.gate_order_id,
-                    venue_state=snapshot.venue_state,
-                    requested_venue_quantity=snapshot.requested_venue_quantity,
-                    cumulative_venue_fill=snapshot.cumulative_venue_fill,
-                    order_left_venue_quantity=snapshot.left_venue_quantity,
-                    quantity_unit=VenueQuantityUnit(order.venue_quantity_unit),
-                    quanto_multiplier=multiplier,
-                    fills=snapshot.fills,
-                    finish_as=snapshot.finish_as,
-                    disposition=disposition,
-                )
-                await _persist_gate_result(
+                merged = await _merge_order_snapshot(
                     session,
                     intent=intent,
                     order=order,
                     leg=leg,
-                    result=result,
+                    snapshot=snapshot,
                     now=now,
-                    evidence_source="AUTHORITATIVE_READ",
+                    evidence_source=OrderEvidenceSource.AUTHORITATIVE_READ,
+                    audit_writer=_AUDIT_WRITER,
+                )
+                await _activate_pending_stop_if_working(
+                    session,
+                    order=order,
+                    venue_state=snapshot.venue_state,
+                    now=now,
                 )
                 terminal = snapshot.venue_state in {
                     VenueOrderState.FILLED,
@@ -1135,15 +1151,9 @@ class SqlAlchemyOrderReconciliationRepository:
                 return ReconciliationMergeResult(
                     exchange_order_id=order.exchange_order_id,
                     venue_state=snapshot.venue_state,
-                    new_fill_ids=tuple(
-                        fill.gate_trade_id
-                        for fill in snapshot.fills
-                        if fill.gate_trade_id not in existing_fill_ids
-                    ),
-                    authoritative_owned_quantity=(
-                        snapshot.cumulative_venue_fill * multiplier
-                    ),
-                    protection_generation=None,
+                    new_fill_ids=merged.new_fill_ids,
+                    authoritative_owned_quantity=merged.authoritative_owned_quantity,
+                    protection_generation=merged.protection_generation,
                     completed=completed,
                     next_poll_at=reconciliation.next_poll_at,
                 )
@@ -1608,6 +1618,56 @@ async def _lock_gate_context(
     return intent, reservation, order, leg, siblings
 
 
+async def _merge_order_snapshot(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    order: ExchangeOrderRow,
+    leg: OrderLegRow,
+    snapshot: GateAuthoritativeOrderSnapshot,
+    evidence_source: OrderEvidenceSource,
+    now: datetime,
+    audit_writer: SqlAlchemyAuditWriter,
+) -> OrderMergeResult:
+    """Merge an authoritative read through the same core used by direct POST evidence."""
+    multiplier = (
+        Decimal(1)
+        if order.quanto_multiplier is None
+        else _db_decimal(order.quanto_multiplier)
+    )
+    disposition = (
+        GateOrderDisposition.REJECTED
+        if snapshot.venue_state is VenueOrderState.FAILED
+        and snapshot.cumulative_venue_fill.is_zero()
+        else GateOrderDisposition.ACCEPTED
+    )
+    result = GateOrderResult.build(
+        exchange_order_id=order.exchange_order_id,
+        client_text=order.client_text,
+        logical_submission_hash=order.logical_submission_hash,
+        gate_order_id=snapshot.gate_order_id,
+        venue_state=snapshot.venue_state,
+        requested_venue_quantity=snapshot.requested_venue_quantity,
+        cumulative_venue_fill=snapshot.cumulative_venue_fill,
+        order_left_venue_quantity=snapshot.left_venue_quantity,
+        quantity_unit=VenueQuantityUnit(order.venue_quantity_unit),
+        quanto_multiplier=multiplier,
+        fills=snapshot.fills,
+        finish_as=snapshot.finish_as,
+        disposition=disposition,
+    )
+    return await _persist_gate_result(
+        session,
+        intent=intent,
+        order=order,
+        leg=leg,
+        result=result,
+        now=now,
+        evidence_source=evidence_source,
+        audit_writer=audit_writer,
+    )
+
+
 async def _persist_gate_result(
     session: AsyncSession,
     *,
@@ -1616,9 +1676,10 @@ async def _persist_gate_result(
     leg: OrderLegRow,
     result: GateOrderResult,
     now: datetime,
-    evidence_source: str = "POST_RESPONSE",
-) -> None:
-    if evidence_source not in {"POST_RESPONSE", "AUTHORITATIVE_READ"}:
+    evidence_source: OrderEvidenceSource = OrderEvidenceSource.POST_RESPONSE,
+    audit_writer: SqlAlchemyAuditWriter = _AUDIT_WRITER,
+) -> OrderMergeResult:
+    if not isinstance(evidence_source, OrderEvidenceSource):
         raise PersistenceContractError("order_evidence_source_required")
     if (
         result.exchange_order_id != order.exchange_order_id
@@ -1671,7 +1732,12 @@ async def _persist_gate_result(
             or existing_update.cumulative_fill != result.cumulative_fill
         ):
             raise PersistenceContractError("gate_update_identity_conflict")
-        return
+        return await _current_order_merge_result(
+            session,
+            intent=intent,
+            order=order,
+            result=result,
+        )
 
     next_version = order.version + 1
     session.add(
@@ -1690,12 +1756,15 @@ async def _persist_gate_result(
             exchange_version=next_version,
             state=result.venue_state.value,
             cumulative_fill=result.cumulative_fill,
-            evidence_source=evidence_source,
+            evidence_source=evidence_source.value,
             result_hash=result.result_hash,
             event_at=now,
         )
     )
-    for fill in result.fills:
+    new_fills = tuple(
+        fill for fill in result.fills if fill.gate_trade_id not in existing_fills
+    )
+    for fill in new_fills:
         if fill.gate_trade_id not in existing_fills:
             session.add(
                 _fill_row(
@@ -1722,6 +1791,740 @@ async def _persist_gate_result(
         leg.state = "FAILED"
     else:
         leg.state = "WORKING"
+
+    await _persist_owned_quantity_entries(
+        session,
+        intent=intent,
+        order=order,
+        leg=leg,
+        result=result,
+        new_fills=new_fills,
+        now=now,
+    )
+    await session.flush()
+    authoritative_owned = await _authoritative_owned_quantity(
+        session,
+        intent_id=intent.intent_id,
+    )
+    protection_generation = await _current_protection_generation(
+        session,
+        intent_id=intent.intent_id,
+    )
+    if new_fills and leg.leg_type == OrderLegType.ENTRY.value:
+        protection_generation = await _persist_protection_plan(
+            session,
+            intent=intent,
+            authoritative_owned=authoritative_owned,
+            now=now,
+        )
+
+    gate_event = await audit_writer.append(
+        session,
+        AuditEventDraft(
+            event_type="gate.result.reconciled",
+            entity_ref=f"intent:{intent.intent_id}",
+            redacted_payload_ref=None,
+            source_hash=result.result_hash,
+            causal_parent_refs=(),
+            evidence_refs=(result.result_hash,),
+            occurred_at=now,
+        ),
+        recorded_at=now,
+    )
+    fill_event_hashes: list[str] = []
+    for fill in new_fills:
+        fill_event = await audit_writer.append(
+            session,
+            AuditEventDraft(
+                event_type="fill.observed",
+                entity_ref=f"intent:{intent.intent_id}",
+                redacted_payload_ref=None,
+                source_hash=result.result_hash,
+                causal_parent_refs=(gate_event.event_hash,),
+                evidence_refs=(
+                    result.result_hash,
+                    _gate_trade_evidence_hash(
+                        intent.environment,
+                        intent.hashed_account,
+                        fill.gate_trade_id,
+                    ),
+                ),
+                occurred_at=_gate_event_datetime(fill.event_time),
+            ),
+            recorded_at=now,
+        )
+        fill_event_hashes.append(fill_event.event_hash)
+    if protection_generation is not None and new_fills:
+        await audit_writer.append(
+            session,
+            AuditEventDraft(
+                event_type="protection.generation.changed",
+                entity_ref=f"intent:{intent.intent_id}",
+                redacted_payload_ref=None,
+                source_hash=result.result_hash,
+                causal_parent_refs=tuple(fill_event_hashes),
+                evidence_refs=(result.result_hash,),
+                occurred_at=now,
+            ),
+            recorded_at=now,
+        )
+    return OrderMergeResult(
+        exchange_order_id=order.exchange_order_id,
+        venue_state=_normalized_order_state(result),
+        result_hash=result.result_hash,
+        new_fill_ids=tuple(fill.gate_trade_id for fill in new_fills),
+        authoritative_owned_quantity=authoritative_owned,
+        protection_generation=protection_generation,
+    )
+
+
+async def _current_order_merge_result(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    order: ExchangeOrderRow,
+    result: GateOrderResult,
+) -> OrderMergeResult:
+    return OrderMergeResult(
+        exchange_order_id=order.exchange_order_id,
+        venue_state=_normalized_order_state(result),
+        result_hash=result.result_hash,
+        new_fill_ids=(),
+        authoritative_owned_quantity=await _authoritative_owned_quantity(
+            session,
+            intent_id=intent.intent_id,
+        ),
+        protection_generation=await _current_protection_generation(
+            session,
+            intent_id=intent.intent_id,
+        ),
+    )
+
+
+def _normalized_order_state(result: GateOrderResult) -> VenueOrderState:
+    if isinstance(result.venue_state, VenueOrderState):
+        return result.venue_state
+    if result.disposition is GateOrderDisposition.REJECTED:
+        return VenueOrderState.FAILED
+    if result.cumulative_fill == result.requested_quantity:
+        return VenueOrderState.FILLED
+    if result.cumulative_fill > 0:
+        return VenueOrderState.PARTIALLY_FILLED
+    return VenueOrderState.WORKING
+
+
+async def _persist_owned_quantity_entries(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    order: ExchangeOrderRow,
+    leg: OrderLegRow,
+    result: GateOrderResult,
+    new_fills: tuple[NormalizedGateFill, ...],
+    now: datetime,
+) -> None:
+    quantity_currency = (
+        intent.base_asset
+        if result.quantity_unit is VenueQuantityUnit.BASE_ASSET
+        else intent.symbol
+    )
+    if quantity_currency is None:
+        raise PersistenceContractError("owned_quantity_currency_required")
+    entry = leg.leg_type == OrderLegType.ENTRY.value
+    sign = Decimal(1) if entry else Decimal(-1)
+    for fill in new_fills:
+        quantity = fill.quantity
+        if not entry and fill.close_quantity > 0:
+            quantity = fill.close_quantity
+        session.add(
+            _owned_ledger_row(
+                intent_id=intent.intent_id,
+                source_kind="FILL" if entry else "EXIT",
+                source_id=fill.gate_trade_id,
+                signed_quantity=sign * quantity,
+                currency=quantity_currency,
+                now=now,
+            )
+        )
+        if (
+            entry
+            and result.quantity_unit is VenueQuantityUnit.BASE_ASSET
+            and fill.fee_currency == intent.base_asset
+            and fill.fee_amount != 0
+        ):
+            source_kind = "BASE_FEE" if fill.fee_amount > 0 else "BASE_REBATE"
+            signed = -abs(fill.fee_amount) if fill.fee_amount > 0 else abs(fill.fee_amount)
+            session.add(
+                _owned_ledger_row(
+                    intent_id=intent.intent_id,
+                    source_kind=source_kind,
+                    source_id=fill.gate_trade_id,
+                    signed_quantity=signed,
+                    currency=quantity_currency,
+                    now=now,
+                )
+            )
+    if entry and result.quantity_unit is VenueQuantityUnit.BASE_ASSET:
+        for cost in result.costs:
+            if cost.currency != intent.base_asset or cost.source_ref in result.fill_ids:
+                continue
+            session.add(
+                _owned_ledger_row(
+                    intent_id=intent.intent_id,
+                    source_kind=(
+                        "BASE_FEE"
+                        if cost.kind is GateCostKind.FEE
+                        else "BASE_REBATE"
+                    ),
+                    source_id=cost.source_ref,
+                    signed_quantity=(
+                        -cost.amount
+                        if cost.kind is GateCostKind.FEE
+                        else cost.amount
+                    ),
+                    currency=quantity_currency,
+                    now=now,
+                )
+            )
+
+
+def _owned_ledger_row(
+    *,
+    intent_id: str,
+    source_kind: str,
+    source_id: str,
+    signed_quantity: Decimal,
+    currency: str,
+    now: datetime,
+) -> OwnedQuantityLedgerRow:
+    identity = (
+        intent_id
+        + ":"
+        + source_kind
+        + ":"
+        + source_id
+    )
+    return OwnedQuantityLedgerRow(
+        ledger_entry_id=str(
+            uuid5(
+                NAMESPACE_URL,
+                "money-pipe:owned-quantity-ledger:" + identity,
+            )
+        ),
+        intent_id=intent_id,
+        source_kind=source_kind,
+        source_id=source_id,
+        signed_quantity=signed_quantity,
+        currency=currency,
+        created_at=now,
+    )
+
+
+async def _authoritative_owned_quantity(
+    session: AsyncSession,
+    *,
+    intent_id: str,
+) -> Decimal:
+    rows = tuple(
+        await session.scalars(
+            select(OwnedQuantityLedgerRow).where(
+                OwnedQuantityLedgerRow.intent_id == intent_id
+            )
+        )
+    )
+    total = sum((_db_decimal(row.signed_quantity) for row in rows), Decimal(0))
+    return max(Decimal(0), total)
+
+
+async def _current_protection_generation(
+    session: AsyncSession,
+    *,
+    intent_id: str,
+) -> int | None:
+    row = await session.scalar(
+        select(ProtectionGenerationRow)
+        .where(
+            ProtectionGenerationRow.intent_id == intent_id,
+            ProtectionGenerationRow.state.notin_(("CLOSED", "SUPERSEDED")),
+        )
+        .with_for_update()
+    )
+    return None if row is None else row.generation
+
+
+async def _persist_protection_plan(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    authoritative_owned: Decimal,
+    now: datetime,
+) -> int | None:
+    if authoritative_owned <= 0:
+        return await _current_protection_generation(
+            session,
+            intent_id=intent.intent_id,
+        )
+    payload = await session.scalar(
+        select(ManualOrderPayloadRow)
+        .where(ManualOrderPayloadRow.intent_id == intent.intent_id)
+        .with_for_update()
+    )
+    if payload is None:
+        raise PersistenceContractError("manual_protection_payload_required")
+    envelope = _verified_payload_envelope(payload)
+    current_row = await session.scalar(
+        select(ProtectionGenerationRow)
+        .where(
+            ProtectionGenerationRow.intent_id == intent.intent_id,
+            ProtectionGenerationRow.state.notin_(("CLOSED", "SUPERSEDED")),
+        )
+        .with_for_update()
+    )
+    current = (
+        None
+        if current_row is None
+        else ProtectionSnapshot(
+            intent_id=current_row.intent_id,
+            generation=current_row.generation,
+            protected_quantity=_db_decimal(current_row.protected_quantity),
+            next_exit_sequence=current_row.next_exit_sequence,
+            active_stop_exchange_order_id=current_row.active_stop_exchange_order_id,
+            pending_stop_exchange_order_id=current_row.pending_stop_exchange_order_id,
+            latched_critical=intent.state == "LATCHED_CRITICAL",
+        )
+    )
+    plan = ProtectionCoordinator(intent.intent_id).plan_owned_quantity(
+        current,
+        intent_id=intent.intent_id,
+        authoritative_owned=authoritative_owned,
+        target_count=len(envelope.preview.targets),
+        quantity_quantum=envelope.preview.venue_quantity_quantum,
+        quantity_unit=envelope.preview.venue_quantity_unit,
+    )
+    if (
+        current_row is not None
+        and current_row.protected_quantity == plan.desired_quantity
+    ):
+        return current_row.generation
+    stop_exchange_order_id = await _persist_protection_order_plan(
+        session,
+        intent=intent,
+        envelope=envelope,
+        plan=plan,
+        now=now,
+    )
+    if current_row is None:
+        current_row = ProtectionGenerationRow(
+            protection_generation_id=str(
+                uuid5(
+                    NAMESPACE_URL,
+                    "money-pipe:protection-generation:"
+                    f"{intent.intent_id}:{plan.generation}",
+                )
+            ),
+            intent_id=intent.intent_id,
+            generation=plan.generation,
+            owner_kind="LOCAL_RECOVERY",
+            state="PENDING_STOP",
+            lease_owner=None,
+            fencing_token=0,
+            lease_until=None,
+            protected_quantity=plan.desired_quantity,
+            stop_trigger=envelope.preview.stop_price,
+            quantity_unit=plan.quantity_unit.value,
+            next_exit_sequence=1,
+            active_stop_exchange_order_id=None,
+            pending_stop_exchange_order_id=stop_exchange_order_id,
+            updated_at=now,
+        )
+        session.add(current_row)
+    else:
+        current_row.protected_quantity = plan.desired_quantity
+        current_row.stop_trigger = envelope.preview.stop_price
+        current_row.quantity_unit = plan.quantity_unit.value
+        current_row.pending_stop_exchange_order_id = stop_exchange_order_id
+        current_row.state = "REPLACING" if plan.create_before_cancel else "PENDING_STOP"
+        current_row.next_exit_sequence += 1
+        current_row.updated_at = now
+    return plan.generation
+
+
+async def _persist_protection_order_plan(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    envelope: ManualPreSendEnvelope,
+    plan: ProtectionPlan,
+    now: datetime,
+) -> str:
+    existing_legs = tuple(
+        await session.scalars(
+            select(OrderLegRow)
+            .where(OrderLegRow.intent_id == intent.intent_id)
+            .with_for_update()
+        )
+    )
+    existing_outboxes = tuple(
+        await session.scalars(
+            select(OutboxMessageRow)
+            .where(OutboxMessageRow.intent_id == intent.intent_id)
+            .with_for_update()
+        )
+    )
+    existing_attempts = tuple(
+        await session.scalars(
+            select(ExitAttemptRow)
+            .where(
+                ExitAttemptRow.intent_id == intent.intent_id,
+                ExitAttemptRow.protection_generation == plan.generation,
+            )
+            .with_for_update()
+        )
+    )
+    next_stop_index = 1 + max(
+        (
+            row.leg_index
+            for row in existing_legs
+            if row.leg_type == OrderLegType.STOP.value
+        ),
+        default=-1,
+    )
+    next_target_index = 1 + max(
+        (
+            row.leg_index
+            for row in existing_legs
+            if row.leg_type == OrderLegType.TARGET.value
+        ),
+        default=-1,
+    )
+    next_exit_sequence = 1 + max(
+        (row.sequence for row in existing_attempts),
+        default=-1,
+    )
+    next_submission_sequence = 1 + max(
+        (row.submission_sequence for row in existing_outboxes),
+        default=-1,
+    )
+    side = (
+        OrderSide.SELL
+        if intent.direction == "LONG"
+        else OrderSide.BUY
+    )
+    environment = Environment(intent.environment.lower())
+    registry = LogicalSubmissionRegistry()
+    authority = AuthorityEpochs(
+        intent.execution_attestation_id,
+        intent.live_epoch,
+        intent.risk_policy_epoch,
+    )
+
+    stop_identity = registry.register(
+        LogicalSubmission(
+            environment=environment,
+            hashed_subaccount=intent.hashed_account,
+            intent_id=intent.intent_id,
+            leg_type=OrderLegType.STOP,
+            leg_index=next_stop_index,
+            protection_generation=plan.generation,
+            exit_attempt_sequence=next_exit_sequence,
+            action=SubmissionAction.CLOSE,
+            side=side,
+            quantized_price=envelope.preview.stop_price,
+            quantized_quantity=plan.desired_quantity,
+        )
+    )
+    stop_leg_id = str(
+        uuid5(NAMESPACE_URL, "money-pipe:protection-leg:" + stop_identity.full_hash)
+    )
+    stop_attempt_id = str(
+        uuid5(
+            NAMESPACE_URL,
+            "money-pipe:protection-exit-attempt:" + stop_identity.full_hash,
+        )
+    )
+    stop_order_id = str(
+        uuid5(
+            NAMESPACE_URL,
+            "money-pipe:protection-exchange-order:" + stop_identity.full_hash,
+        )
+    )
+    session.add(
+        OrderLegRow(
+            leg_id=stop_leg_id,
+            intent_id=intent.intent_id,
+            leg_type=OrderLegType.STOP.value,
+            leg_index=next_stop_index,
+            requested_quantity=plan.desired_quantity,
+            filled_quantity=Decimal(0),
+            exited_quantity=Decimal(0),
+            owned_quantity=Decimal(0),
+            state="PLANNED",
+        )
+    )
+    session.add(
+        ExitAttemptRow(
+            exit_attempt_id=stop_attempt_id,
+            intent_id=intent.intent_id,
+            protection_generation=plan.generation,
+            sequence=next_exit_sequence,
+            state="OPEN",
+            authoritative_owned_quantity=plan.desired_quantity,
+            requested_quantity=plan.desired_quantity,
+            request_fingerprint=stop_identity.full_hash,
+            quantity_unit=plan.quantity_unit.value,
+            reduce_only=plan.reduce_only,
+        )
+    )
+    session.add(
+        _protection_exchange_order_row(
+            intent,
+            identity=stop_identity,
+            exchange_order_id=stop_order_id,
+            leg_id=stop_leg_id,
+            exit_attempt_id=stop_attempt_id,
+            quantity_unit=plan.quantity_unit,
+            quanto_multiplier=(
+                Decimal(1)
+                if envelope.preview.futures_execution_terms is None
+                else envelope.preview.futures_execution_terms.quanto_multiplier
+            ),
+            now=now,
+        )
+    )
+    session.add(
+        _outbox_row(
+            OutboxMessage.pending(
+                outbox_id=str(
+                    uuid5(
+                        NAMESPACE_URL,
+                        "money-pipe:protection-outbox:" + stop_identity.full_hash,
+                    )
+                ),
+                intent_id=intent.intent_id,
+                idempotency_key="protect-stop-" + stop_identity.full_hash.removeprefix("sha256:"),
+                kind=OutboxKind.GATE_ORDER,
+                payload_ref=envelope.payload_ref,
+                exposure_increasing=False,
+                authority=authority,
+                created_at=now,
+                next_retry_at=now,
+                exchange_order_id=stop_order_id,
+                submission_sequence=next_submission_sequence,
+            )
+        )
+    )
+
+    for offset, (price, quantity) in enumerate(
+        zip(
+            envelope.preview.targets,
+            plan.target_quantities,
+            strict=True,
+        ),
+        start=1,
+    ):
+        identity = registry.register(
+            LogicalSubmission(
+                environment=environment,
+                hashed_subaccount=intent.hashed_account,
+                intent_id=intent.intent_id,
+                leg_type=OrderLegType.TARGET,
+                leg_index=next_target_index + offset - 1,
+                protection_generation=plan.generation,
+                exit_attempt_sequence=None,
+                action=SubmissionAction.CLOSE,
+                side=side,
+                quantized_price=price,
+                quantized_quantity=quantity,
+            )
+        )
+        leg_id = str(
+            uuid5(NAMESPACE_URL, "money-pipe:protection-leg:" + identity.full_hash)
+        )
+        exchange_order_id = str(
+            uuid5(
+                NAMESPACE_URL,
+                "money-pipe:protection-exchange-order:" + identity.full_hash,
+            )
+        )
+        session.add(
+            OrderLegRow(
+                leg_id=leg_id,
+                intent_id=intent.intent_id,
+                leg_type=OrderLegType.TARGET.value,
+                leg_index=next_target_index + offset - 1,
+                requested_quantity=quantity,
+                filled_quantity=Decimal(0),
+                exited_quantity=Decimal(0),
+                owned_quantity=Decimal(0),
+                state="PLANNED",
+            )
+        )
+        session.add(
+            _protection_exchange_order_row(
+                intent,
+                identity=identity,
+                exchange_order_id=exchange_order_id,
+                leg_id=leg_id,
+                exit_attempt_id=None,
+                quantity_unit=plan.quantity_unit,
+                quanto_multiplier=(
+                    Decimal(1)
+                    if envelope.preview.futures_execution_terms is None
+                    else envelope.preview.futures_execution_terms.quanto_multiplier
+                ),
+                now=now,
+            )
+        )
+        session.add(
+            _outbox_row(
+                OutboxMessage.pending(
+                    outbox_id=str(
+                        uuid5(
+                            NAMESPACE_URL,
+                            "money-pipe:protection-outbox:" + identity.full_hash,
+                        )
+                    ),
+                    intent_id=intent.intent_id,
+                    idempotency_key=(
+                        "protect-target-" + identity.full_hash.removeprefix("sha256:")
+                    ),
+                    kind=OutboxKind.GATE_ORDER,
+                    payload_ref=envelope.payload_ref,
+                    exposure_increasing=False,
+                    authority=authority,
+                    created_at=now,
+                    next_retry_at=now,
+                    exchange_order_id=exchange_order_id,
+                    submission_sequence=next_submission_sequence + offset,
+                )
+            )
+        )
+    return stop_order_id
+
+
+def _protection_exchange_order_row(
+    intent: OrderIntentRow,
+    *,
+    identity: object,
+    exchange_order_id: str,
+    leg_id: str,
+    exit_attempt_id: str | None,
+    quantity_unit: VenueQuantityUnit,
+    quanto_multiplier: Decimal,
+    now: datetime,
+) -> ExchangeOrderRow:
+    submission_identity = identity
+    submission = submission_identity.submission
+    return ExchangeOrderRow(
+        exchange_order_id=exchange_order_id,
+        intent_id=intent.intent_id,
+        leg_id=leg_id,
+        exit_attempt_id=exit_attempt_id,
+        client_text=submission_identity.client_text,
+        logical_submission_hash=submission_identity.full_hash,
+        logical_submission_bytes=submission_identity.canonical_bytes,
+        gate_order_id=None,
+        side=submission.side.value,
+        action=submission.action.value,
+        price=submission.quantized_price,
+        requested_venue_quantity=submission.quantized_quantity,
+        venue_quantity_unit=quantity_unit.value,
+        quanto_multiplier=quanto_multiplier,
+        venue_state="CREATED",
+        cumulative_venue_fill=Decimal(0),
+        finish_as=None,
+        terminal_at=None,
+        last_reconciled_at=None,
+        version=0,
+        created_at=now,
+    )
+
+
+async def _activate_pending_stop_if_working(
+    session: AsyncSession,
+    *,
+    order: ExchangeOrderRow,
+    venue_state: VenueOrderState,
+    now: datetime,
+) -> None:
+    if venue_state is not VenueOrderState.WORKING:
+        return
+    protection = await session.scalar(
+        select(ProtectionGenerationRow)
+        .where(
+            ProtectionGenerationRow.pending_stop_exchange_order_id
+            == order.exchange_order_id
+        )
+        .with_for_update()
+    )
+    if protection is None:
+        return
+    prior_active = protection.active_stop_exchange_order_id
+    protection.active_stop_exchange_order_id = order.exchange_order_id
+    protection.pending_stop_exchange_order_id = None
+    protection.state = "ACTIVE"
+    protection.updated_at = now
+    if prior_active is None or prior_active == order.exchange_order_id:
+        return
+    payload = await session.scalar(
+        select(ManualOrderPayloadRow).where(
+            ManualOrderPayloadRow.intent_id == order.intent_id
+        )
+    )
+    intent = await session.get(OrderIntentRow, order.intent_id)
+    if payload is None or intent is None:
+        raise PersistenceContractError("protection_cancel_context_required")
+    cancel_identity = hashlib.sha256(
+        (
+            "PROTECTION_CANCEL_V1|"
+            + order.intent_id
+            + "|"
+            + prior_active
+            + "|"
+            + order.exchange_order_id
+        ).encode("utf-8")
+    ).hexdigest()
+    session.add(
+        _outbox_row(
+            OutboxMessage.pending(
+                outbox_id=str(
+                    uuid5(
+                        NAMESPACE_URL,
+                        "money-pipe:protection-cancel:" + cancel_identity,
+                    )
+                ),
+                intent_id=order.intent_id,
+                idempotency_key="protect-cancel-" + cancel_identity,
+                kind=OutboxKind.GATE_CANCEL,
+                payload_ref=payload.payload_ref,
+                exposure_increasing=False,
+                authority=AuthorityEpochs(
+                    intent.execution_attestation_id,
+                    intent.live_epoch,
+                    intent.risk_policy_epoch,
+                ),
+                created_at=now,
+                next_retry_at=now,
+                exchange_order_id=prior_active,
+            )
+        )
+    )
+
+
+def _gate_trade_evidence_hash(
+    environment: str,
+    hashed_account: str,
+    gate_trade_id: str,
+) -> str:
+    canonical = (
+        "GATE_TRADE_EVIDENCE_V1|"
+        + environment
+        + "|"
+        + hashed_account
+        + "|"
+        + gate_trade_id
+    ).encode("utf-8")
+    return "sha256:" + hashlib.sha256(canonical).hexdigest()
 
 
 def _exchange_order_state(result: GateOrderResult) -> str:
@@ -2310,3 +3113,15 @@ def _require_utc(value: datetime) -> None:
         ensure_utc(value)
     except TypeError, ValueError:
         raise PersistenceContractError("utc_datetime_required") from None
+
+
+def _db_decimal(value: object) -> Decimal:
+    """Accept SQL NUMERIC Decimal values while keeping non-finite data fail-closed."""
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise PersistenceContractError("finite_persisted_decimal_required")
+        return value
+    try:
+        return decimal_from(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        raise PersistenceContractError("finite_persisted_decimal_required") from None

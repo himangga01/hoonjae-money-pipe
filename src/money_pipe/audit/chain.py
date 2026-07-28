@@ -51,19 +51,11 @@ class AuditChain:
         with self._lock:
             sequence = len(self._events) + 1
             previous_hash = self._events[-1].event_hash if self._events else GENESIS_HASH
-            event_hash = _audit_event_hash(sequence, previous_hash, draft, recorded_at)
-            event = AuditEvent(
+            event = build_audit_event(
                 sequence=sequence,
                 previous_hash=previous_hash,
-                event_type=draft.event_type,
-                entity_ref=draft.entity_ref,
-                redacted_payload_ref=draft.redacted_payload_ref,
-                source_hash=draft.source_hash,
-                causal_parent_refs=draft.causal_parent_refs,
-                evidence_refs=draft.evidence_refs,
-                occurred_at=draft.occurred_at,
+                draft=draft,
                 recorded_at=recorded_at,
-                event_hash=event_hash,
             )
             self._events.append(event)
             return event
@@ -208,6 +200,45 @@ def _audit_event_hash(
         separators=(",", ":"),
     ).encode("utf-8")
     return _chained_hash(previous_hash, canonical)
+
+
+def build_audit_event(
+    *,
+    sequence: int,
+    previous_hash: str,
+    draft: AuditEventDraft,
+    recorded_at: datetime,
+) -> AuditEvent:
+    """Purely build one chain event for in-memory and transaction-local writers."""
+    if (
+        isinstance(sequence, bool)
+        or not isinstance(sequence, int)
+        or sequence <= 0
+    ):
+        raise AuditIntegrityError("positive_audit_sequence_required")
+    if not isinstance(draft, AuditEventDraft):
+        raise AuditIntegrityError("audit_event_draft_required")
+    if not is_canonical_sha256_reference(previous_hash):
+        raise AuditIntegrityError("canonical_previous_hash_required")
+    _require_utc(recorded_at)
+    return AuditEvent(
+        sequence=sequence,
+        previous_hash=previous_hash,
+        event_type=draft.event_type,
+        entity_ref=draft.entity_ref,
+        redacted_payload_ref=draft.redacted_payload_ref,
+        source_hash=draft.source_hash,
+        causal_parent_refs=draft.causal_parent_refs,
+        evidence_refs=draft.evidence_refs,
+        occurred_at=draft.occurred_at,
+        recorded_at=recorded_at,
+        event_hash=_audit_event_hash(
+            sequence,
+            previous_hash,
+            draft,
+            recorded_at,
+        ),
+    )
 
 
 def _tombstone_hash(sequence: int, previous_hash: str, draft: TombstoneDraft) -> str:
