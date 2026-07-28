@@ -699,6 +699,7 @@ class FakeAtomicStore:
         self._set_reservation_state(claim.outbox_id, "SUBMITTED")
         self._record_order_state(message, OutboxState.ACKED)
         self.gate_results[gate_result.exchange_order_id] = gate_result
+        self.manual_audit_events.append("gate.result.reconciled")
 
     async def poison_unknown_in_flight(
         self,

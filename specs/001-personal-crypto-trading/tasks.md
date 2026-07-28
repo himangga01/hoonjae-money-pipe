@@ -54,7 +54,7 @@
 - [x] T025 [P] [US1] `tests/unit/execution/test_intent_state.py`, `tests/property/test_execution_state_machine.py`에 허용/금지 intent 전이와 fill dedupe 테스트를 먼저 작성한다. [FR-018, FR-025]
 - [x] T026 [P] [US1] `tests/unit/execution/test_targets_and_stop.py`에 실제 fill 균등 target, residue, cancel/fill race, late fill, 비반전 reduce/stop과 venue 무응답 latched-critical·반복 잔량 보고 테스트를 먼저 작성한다. [FR-014, FR-015, SR-007, RR-003, RR-005, SC-009]
 - [x] T027 [P] [US1] `tests/contract/gate/test_rest_signing.py`, `tests/contract/gate/test_market_contract.py`, `tests/contract/gate/test_trigger_recovery.py`에 exact body 서명, testnet host, market/leverage/isolated readback, rounding·reduce-only, trigger parent/child timeout fingerprint와 모호 replacement 금지 테스트를 먼저 작성한다. [FR-008, FR-026..FR-030, SR-007, SR-011]
-- [ ] T028 [US1] `tests/integration/test_manual_signal_journey.py`, `tests/security/test_order_authority_boundary.py`에 parse→preview→confirm→persist→fake Gate→reconcile→report 여정과 AI/parser/임의 producer의 dispatcher·outbox 직접 호출 거부 테스트를 먼저 작성한다. [US1, SR-002]
+- [x] T028 [US1] `tests/integration/test_manual_signal_journey.py`, `tests/security/test_order_authority_boundary.py`에 parse→preview→confirm→persist→fake Gate→reconcile→report 여정과 AI/parser/임의 producer의 dispatcher·outbox 직접 호출 거부 테스트를 먼저 작성한다. [US1, SR-002]
 
 ### US1 구현
 
@@ -66,8 +66,8 @@
 - [x] T034 [US1] `src/money_pipe/execution/protection.py`, `src/money_pipe/execution/accounting.py`에 target allocation, base fee/rebate ledger, `min(ledger,authoritative free+locked)` 종료 상한, non-reversing protection generation과 exit sequence를 구현한다. [FR-014, FR-015, SR-007, SR-012]
 - [x] T035 [P] [US1] `src/money_pipe/exchange/gate/signing.py`, `src/money_pipe/exchange/gate/models.py`에 Gate REST 서명과 DTO 변환을 구현한다.
 - [x] T036 [US1] `src/money_pipe/exchange/gate/client.py`, `src/money_pipe/exchange/gate/market.py`에 testnet-only REST port, leverage/risk-tier·isolated/auto-add-margin readback, trigger parent/child 조회와 모호 결과 재조정을 구현한다. [FR-008, FR-026..FR-030, SR-011]
-- [ ] T037 [US1] `src/money_pipe/execution/manual_service.py`, `src/money_pipe/control/telegram/manual_router.py`에 최소 Telegram auth ingress, confirmation 소비, AI/임의 producer의 dispatcher 직접 접근 차단, intent+outbox atomic persistence와 fake/testnet dispatch를 조립한다. [FR-010..FR-019, SR-002]
-- [ ] T038 [US1] `src/money_pipe/reporting/preview.py`, `src/money_pipe/reporting/trade.py`에 환경·모드·market·live-lock·risk 잔여량을 포함한 secret-safe 보고를 구현한다. [FR-010, FR-017]
+- [x] T037 [US1] `src/money_pipe/execution/manual_service.py`, `src/money_pipe/control/telegram/manual_router.py`에 최소 Telegram auth ingress, confirmation 소비, AI/임의 producer의 dispatcher 직접 접근 차단, intent+outbox atomic persistence와 fake/testnet dispatch를 조립한다. [FR-010..FR-019, SR-002]
+- [x] T038 [US1] `src/money_pipe/reporting/preview.py`, `src/money_pipe/reporting/trade.py`에 환경·모드·market·live-lock·risk 잔여량을 포함한 secret-safe 보고를 구현한다. [FR-010, FR-017]
 
 **검문점**: US1 테스트와 Gate mock 계약이 통과하며 네트워크 timeout은 재전송이 아니라 재조정으로 전환된다.
 
