@@ -663,6 +663,15 @@ class SqlAlchemyNewExposurePausePort:
                     raise LiveAuthorityPersistenceError(
                         "exposure_pause_window_mismatch"
                     )
+                if (
+                    state.reason_code == reason
+                    and state.live_state is PromotionLiveState.LOCKED
+                    and control.state
+                    == ExecutionControlState.PAUSE_NEW_EXPOSURE.value
+                    and control.live_state == "LOCKED"
+                    and _state_and_control_match(state_row, control)
+                ):
+                    return
                 relock_promotion_state(state, reason)
                 _write_state_row(state_row, state, now=occurred)
                 control.state = (

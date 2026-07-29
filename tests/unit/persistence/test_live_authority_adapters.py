@@ -127,6 +127,18 @@ class _NoopPause:
         del reason, occurred_at, locked_until
 
 
+class _FailingPause:
+    def pause_new_exposure(
+        self,
+        *,
+        reason: str,
+        occurred_at: datetime,
+        locked_until: datetime,
+    ) -> None:
+        del reason, occurred_at, locked_until
+        raise RuntimeError("synthetic_pause_crash")
+
+
 @dataclass(slots=True)
 class _Database:
     engine: Engine
@@ -1112,9 +1124,61 @@ class _RejectingProvider:
         return TotpVerification(False, None)
 
 
-def test_pause_persistence_failure_keeps_step_up_and_live_fail_closed() -> None:
+def test_fifth_step_up_failure_atomically_pauses_send_fence_before_callback(
+    database: _Database,
+) -> None:
+    lock = LiveLock.from_state_store(database.state_store)
+    service = StepUpService(
+        _RejectingProvider(),
+        lock,
+        exposure_pause=_FailingPause(),
+    )
+
+    for second in range(4):
+        at = NOW + timedelta(seconds=second)
+        challenge = service.issue_challenge(
+            operation=StepUpOperation.LIVE_UNLOCK,
+            target_hash=_hash("f"),
+            now=at,
+        )
+        with pytest.raises(PermissionError, match="verification_failed"):
+            service.verify_and_consume(
+                challenge,
+                operation=StepUpOperation.LIVE_UNLOCK,
+                one_time_code="rejected",
+                now=at,
+            )
+
+    at = NOW + timedelta(seconds=4)
+    challenge = service.issue_challenge(
+        operation=StepUpOperation.LIVE_UNLOCK,
+        target_hash=_hash("f"),
+        now=at,
+    )
+    with pytest.raises(StepUpLockedError):
+        service.verify_and_consume(
+            challenge,
+            operation=StepUpOperation.LIVE_UNLOCK,
+            one_time_code="rejected",
+            now=at,
+        )
+
+    with database.sessions() as session:
+        control = session.scalar(select(ExecutionControlRow))
+        incidents = tuple(session.scalars(select(ExecutionIncidentRow)))
+        state = session.scalar(select(PromotionSecurityStateRow))
+    assert state is not None
+    assert state.live_state == PromotionLiveState.LOCKED.value
+    assert control is not None
+    assert control.state == ExecutionControlState.PAUSE_NEW_EXPOSURE.value
+    assert control.live_state == "LOCKED"
+    assert incidents and incidents[-1].reason == "step_up_locked"
+
+
+def test_followup_pause_failure_keeps_atomic_step_up_pause_committed() -> None:
     engine = create_engine("sqlite+pysqlite:///:memory:")
     ExecutionControlRow.__table__.create(engine)
+    ExecutionIncidentRow.__table__.create(engine)
     PromotionSecurityStateRow.__table__.create(engine)
     sessions = sessionmaker(engine, expire_on_commit=False)
     with sessions.begin() as session:
@@ -1147,11 +1211,7 @@ def test_pause_persistence_failure_keeps_step_up_and_live_fail_closed() -> None:
     service = StepUpService(
         _RejectingProvider(),
         lock,
-        exposure_pause=SqlAlchemyNewExposurePausePort(
-            sessions,
-            environment="LIVE",
-            hashed_account=ACCOUNT,
-        ),
+        exposure_pause=_FailingPause(),
     )
     try:
         for second in range(4):
@@ -1186,5 +1246,12 @@ def test_pause_persistence_failure_keeps_step_up_and_live_fail_closed() -> None:
             )
         assert lock.state is LiveState.LOCKED
         assert lock.live_epoch == 4
+        with sessions() as session:
+            control = session.scalar(select(ExecutionControlRow))
+            incidents = tuple(session.scalars(select(ExecutionIncidentRow)))
+        assert control is not None
+        assert control.state == ExecutionControlState.PAUSE_NEW_EXPOSURE.value
+        assert len(incidents) == 1
+        assert incidents[0].reason == "step_up_locked"
     finally:
         engine.dispose()

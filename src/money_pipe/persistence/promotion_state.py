@@ -18,6 +18,7 @@ from money_pipe.config import is_canonical_sha256_reference
 from money_pipe.domain.values import ensure_utc
 from money_pipe.persistence.models import (
     ExecutionControlRow,
+    ExecutionIncidentRow,
     PromotionSecurityStateRow,
 )
 from money_pipe.promotion.state import (
@@ -189,8 +190,6 @@ class SqlAlchemyPromotionStateStore:
                 yield state
                 state.validate()
                 updated_json = _serialize_state(state)
-                if updated_json == original_json:
-                    return
                 if state.execution_attestation_id is None:
                     raise PromotionStatePersistenceError(
                         "execution_attestation_required"
@@ -213,13 +212,42 @@ class SqlAlchemyPromotionStateStore:
                         "promotion_execution_authority_changed"
                     )
                 now = ensure_utc(self._clock())
-                row.state_json = updated_json
-                row.live_state = state.live_state.value
-                row.execution_attestation_id = state.execution_attestation_id
-                row.live_epoch = state.live_epoch
-                row.risk_policy_epoch = state.risk_policy_epoch
-                row.version += 1
-                row.updated_at = now
+                state_changed = updated_json != original_json
+                pause_required = (
+                    state.live_state is not PromotionLiveState.LATCHED
+                    and state.reason_code == "step_up_locked"
+                    and state.locked_until is not None
+                )
+                projection_changed = (
+                    control.execution_attestation_id
+                    != state.execution_attestation_id
+                    or control.live_epoch != state.live_epoch
+                    or control.risk_policy_epoch != state.risk_policy_epoch
+                    or control.live_state
+                    != (
+                        "UNLOCKED"
+                        if state.live_state is PromotionLiveState.UNLOCKED
+                        else "LOCKED"
+                    )
+                    or (
+                        state.live_state is PromotionLiveState.LATCHED
+                        and control.state != "LATCHED_CRITICAL"
+                    )
+                    or (
+                        pause_required
+                        and control.state != "PAUSE_NEW_EXPOSURE"
+                    )
+                )
+                if not state_changed and not projection_changed:
+                    return
+                if state_changed:
+                    row.state_json = updated_json
+                    row.live_state = state.live_state.value
+                    row.execution_attestation_id = state.execution_attestation_id
+                    row.live_epoch = state.live_epoch
+                    row.risk_policy_epoch = state.risk_policy_epoch
+                    row.version += 1
+                    row.updated_at = now
                 control.execution_attestation_id = state.execution_attestation_id
                 control.live_epoch = state.live_epoch
                 control.risk_policy_epoch = state.risk_policy_epoch
@@ -231,6 +259,24 @@ class SqlAlchemyPromotionStateStore:
                 if state.live_state is PromotionLiveState.LATCHED:
                     control.state = "LATCHED_CRITICAL"
                     control.incident_epoch += 1
+                elif pause_required:
+                    if control.state == "LATCHED_CRITICAL":
+                        raise PromotionStatePersistenceError(
+                            "promotion_execution_latch_mismatch"
+                        )
+                    if control.state != "PAUSE_NEW_EXPOSURE":
+                        control.state = "PAUSE_NEW_EXPOSURE"
+                        control.incident_epoch += 1
+                        _append_step_up_lockout_incident(
+                            session,
+                            control=control,
+                            state=state,
+                            occurred_at=(
+                                state.failure_times[-1]
+                                if state.failure_times
+                                else now
+                            ),
+                        )
                 control.reason = state.reason_code
                 control.version += 1
                 control.updated_at = now
@@ -290,6 +336,42 @@ def _lock_account(
         text("SELECT pg_advisory_xact_lock(:lock_key)"),
         {"lock_key": lock_key},
     )
+
+
+def _append_step_up_lockout_incident(
+    session: Session,
+    *,
+    control: ExecutionControlRow,
+    state: PromotionSecurityState,
+    occurred_at: datetime,
+) -> None:
+    if state.locked_until is None:
+        raise PromotionStatePersistenceError("step_up_lockout_window_required")
+    material = (
+        "STEP_UP_LOCKOUT_V1|"
+        f"{control.environment}|{control.hashed_account}|"
+        f"{state.live_epoch}|{control.incident_epoch}|"
+        f"{occurred_at.isoformat()}|{state.locked_until.isoformat()}"
+    ).encode("ascii")
+    correlation_ref = "sha256:" + hashlib.sha256(material).hexdigest()
+    incident_id = str(
+        uuid5(
+            NAMESPACE_URL,
+            f"money-pipe:execution-incident:{correlation_ref}",
+        )
+    )
+    if session.get(ExecutionIncidentRow, incident_id) is None:
+        session.add(
+            ExecutionIncidentRow(
+                incident_id=incident_id,
+                execution_control_id=control.execution_control_id,
+                correlation_ref=correlation_ref,
+                reason="step_up_locked",
+                state="OPEN",
+                opened_at=occurred_at,
+                resolved_at=None,
+            )
+        )
 
 
 def _serialize_state(state: PromotionSecurityState) -> str:

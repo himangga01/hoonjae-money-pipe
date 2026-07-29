@@ -11,6 +11,7 @@ from money_pipe.config import is_canonical_sha256_reference
 from money_pipe.promotion.evidence import content_hash
 from money_pipe.promotion.live_lock import LiveLock
 from money_pipe.promotion.state import (
+    PromotionLiveState,
     PromotionSecurityState,
     StoredStepUpChallenge,
     relock_promotion_state,
@@ -425,6 +426,9 @@ class StepUpService:
             cutoff = now - self.FAILURE_WINDOW
             while state.failure_times and state.failure_times[0] < cutoff:
                 state.failure_times.popleft()
+            already_locked = (
+                state.locked_until is not None and now < state.locked_until
+            )
             state.failure_times.append(now)
             locked = len(state.failure_times) >= self.FAILURE_THRESHOLD
             if locked:
@@ -432,6 +436,11 @@ class StepUpService:
                 if state.locked_until is None or proposed_until > state.locked_until:
                     state.locked_until = proposed_until
                 locked_until = state.locked_until
+                if (
+                    not already_locked
+                    and state.live_state is not PromotionLiveState.LATCHED
+                ):
+                    relock_promotion_state(state, "step_up_locked")
         if locked:
             assert locked_until is not None
             try:
@@ -441,10 +450,6 @@ class StepUpService:
                     locked_until=locked_until,
                 )
             except Exception:
-                try:
-                    self._live_lock.relock("step_up_pause_failed")
-                except Exception:
-                    pass
                 raise StepUpLockedError("new_exposure_pause_failed") from None
             raise StepUpLockedError("step_up_locked")
 
