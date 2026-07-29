@@ -5,9 +5,11 @@ from dataclasses import replace
 import pytest
 
 from money_pipe.persistence.resilience import (
+    AuditGapLatchStore,
     DatabaseBoundaryMonitor,
     DatabaseBoundaryObservation,
     DatabaseBoundaryState,
+    InMemoryAuditGapLatchStore,
     StorageFullError,
     guarded_commit,
 )
@@ -24,6 +26,14 @@ def _healthy() -> DatabaseBoundaryObservation:
         restore_in_progress=False,
         worm_anchor_matches=True,
         tombstone_catalog_matches=True,
+    )
+
+
+def _monitor(
+    latch_store: AuditGapLatchStore | None = None,
+) -> DatabaseBoundaryMonitor:
+    return DatabaseBoundaryMonitor(
+        latch_store=latch_store or InMemoryAuditGapLatchStore()
     )
 
 
@@ -44,7 +54,7 @@ def test_every_database_boundary_blocks_new_risk_and_never_unlocks_live(
     mutation: dict[str, object],
     state: DatabaseBoundaryState,
 ) -> None:
-    decision = DatabaseBoundaryMonitor().observe(replace(_healthy(), **mutation))
+    decision = _monitor().observe(replace(_healthy(), **mutation))
 
     assert decision.state is state
     assert decision.allow_new_risk is False
@@ -54,7 +64,7 @@ def test_every_database_boundary_blocks_new_risk_and_never_unlocks_live(
 
 @pytest.mark.chaos
 def test_audit_gap_latch_survives_later_healthy_database_observation() -> None:
-    monitor = DatabaseBoundaryMonitor()
+    monitor = _monitor()
 
     gap = monitor.observe(replace(_healthy(), worm_anchor_matches=False))
     later = monitor.observe(_healthy())
@@ -63,6 +73,26 @@ def test_audit_gap_latch_survives_later_healthy_database_observation() -> None:
     assert later.state is DatabaseBoundaryState.AUDIT_GAP
     assert later.incident_user_closure_required is True
     assert later.allow_new_risk is False
+
+
+@pytest.mark.chaos
+def test_audit_gap_latch_survives_monitor_recreation() -> None:
+    latch_store = InMemoryAuditGapLatchStore()
+
+    first = _monitor(latch_store)
+    first.observe(replace(_healthy(), worm_anchor_matches=False))
+    restarted = _monitor(latch_store)
+
+    later = restarted.observe(_healthy())
+
+    assert later.state is DatabaseBoundaryState.AUDIT_GAP
+    assert later.incident_user_closure_required is True
+    assert later.allow_new_risk is False
+
+
+def test_monitor_requires_an_explicit_latch_store() -> None:
+    with pytest.raises(TypeError, match="audit_gap_latch_store_required"):
+        DatabaseBoundaryMonitor(latch_store=None)
 
 
 class _DiskFullTransaction:
@@ -91,7 +121,7 @@ def test_disk_full_abstraction_rolls_back_without_external_side_effect() -> None
 
 @pytest.mark.chaos
 def test_healthy_observation_is_safe_for_testnet_work_but_not_live_authority() -> None:
-    decision = DatabaseBoundaryMonitor().observe(_healthy())
+    decision = _monitor().observe(_healthy())
 
     assert decision.state is DatabaseBoundaryState.HEALTHY
     assert decision.allow_new_risk is True

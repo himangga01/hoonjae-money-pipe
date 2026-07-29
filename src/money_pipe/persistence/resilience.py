@@ -1,7 +1,10 @@
 """Fail-closed database, replica, storage, and restore safety boundaries."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 from enum import StrEnum
+from threading import RLock
 from typing import Protocol
 
 from money_pipe.domain.errors import SafeDomainError
@@ -60,13 +63,49 @@ class CommitTransaction(Protocol):
     def rollback(self) -> None: ...
 
 
-class DatabaseBoundaryMonitor:
-    """Evaluate observations and permanently retain any audit-gap latch."""
+class AuditGapLatchStore(Protocol):
+    """Durable latch port shared by recovery and execution-control adapters.
 
-    __slots__ = ("_audit_gap_latched",)
+    A production adapter MUST persist the latch and atomically move every
+    affected execution control to ``LATCHED_CRITICAL``.  The monitor refuses
+    to create an implicit process-local latch because recreating that monitor
+    must never clear an audit incident.
+    """
+
+    def is_latched(self) -> bool: ...
+
+    def latch(self) -> None: ...
+
+
+class InMemoryAuditGapLatchStore:
+    """Explicit offline/test adapter whose state survives monitor recreation."""
+
+    __slots__ = ("_latched", "_lock")
 
     def __init__(self) -> None:
-        self._audit_gap_latched = False
+        self._latched = False
+        self._lock = RLock()
+
+    def is_latched(self) -> bool:
+        with self._lock:
+            return self._latched
+
+    def latch(self) -> None:
+        with self._lock:
+            self._latched = True
+
+
+class DatabaseBoundaryMonitor:
+    """Evaluate observations against an injected permanent audit-gap latch."""
+
+    __slots__ = ("_latch_store",)
+
+    def __init__(self, *, latch_store: AuditGapLatchStore) -> None:
+        if latch_store is None or not callable(getattr(latch_store, "is_latched", None)):
+            raise TypeError("audit_gap_latch_store_required")
+        if not callable(getattr(latch_store, "latch", None)):
+            raise TypeError("audit_gap_latch_store_required")
+        self._latch_store = latch_store
 
     def observe(
         self,
@@ -77,8 +116,8 @@ class DatabaseBoundaryMonitor:
             not observation.worm_anchor_matches
             or not observation.tombstone_catalog_matches
         ):
-            self._audit_gap_latched = True
-        if self._audit_gap_latched:
+            self._latch_store.latch()
+        if self._latch_store.is_latched():
             return _blocked(
                 DatabaseBoundaryState.AUDIT_GAP,
                 user_closure_required=True,
