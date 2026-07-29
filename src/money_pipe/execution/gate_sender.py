@@ -732,12 +732,29 @@ class ManualGateSender:
             OSError,
             TimeoutError,
         ):
-            raise TimeoutError("manual_gate_cancel_outcome_unknown") from None
-        if not _trigger_cancel_confirmed(result, mutation.gate_order_id):
+            try:
+                if mutation.market is MarketType.SPOT:
+                    if leg.spot_trigger_request is None:
+                        raise ManualGateSenderError(
+                            "spot_trigger_cancel_binding_required"
+                        )
+                    result = await self._client.resolve_spot_trigger(
+                        mutation.gate_order_id,
+                        leg.spot_trigger_request,
+                        identity=leg.identity,
+                    )
+                else:
+                    result = await self._client.resolve_trigger(
+                        mutation.gate_order_id
+                    )
+            except Exception:
+                raise TimeoutError("manual_gate_cancel_outcome_unknown") from None
+        if not _trigger_cancel_has_authoritative_outcome(
+            result,
+            mutation.gate_order_id,
+        ):
             raise TimeoutError("manual_gate_cancel_outcome_unknown")
-        return SendResult(
-            external_reference=_cancel_result_hash(message, mutation),
-        )
+        return _send_result(_gate_order_result(message, leg, result))
 
     async def reconcile(self, message: OutboxMessage) -> tuple[SendResult, ...]:
         """Resolve a restart only by reads; never issue a replacement POST."""
@@ -807,12 +824,13 @@ class ManualGateSender:
                     )
             except Exception:
                 return ()
-            if not _trigger_cancel_confirmed(result, mutation.gate_order_id):
+            if not _trigger_cancel_has_authoritative_outcome(
+                result,
+                mutation.gate_order_id,
+            ):
                 return ()
             return (
-                SendResult(
-                    external_reference=_cancel_result_hash(message, mutation),
-                ),
+                _send_result(_gate_order_result(message, leg, result)),
             )
         leg = await self._load_leg(message, payload_fingerprint=None)
         sent_at = _request_started_at(message)
@@ -1780,20 +1798,48 @@ def _trigger_cancel_confirmed(
     )
 
 
-def _cancel_result_hash(
-    message: OutboxMessage,
-    mutation: PersistedGateMutation,
-) -> str:
-    return _sha(
-        (
-            "GATE_CANCEL_RESULT_V1|"
-            + message.idempotency_key
-            + "|"
-            + mutation.exchange_order_id
-            + "|"
-            + (mutation.gate_order_id or "")
-        ).encode("ascii")
-    )
+def _trigger_cancel_has_authoritative_outcome(
+    result: SpotTriggerSubmission | TriggerSubmission,
+    parent_id: str,
+) -> bool:
+    if _trigger_cancel_confirmed(result, parent_id):
+        return True
+    if isinstance(result, SpotTriggerSubmission):
+        if result.parent_id != parent_id:
+            return False
+        if result.child is not None:
+            return result.state in {
+                SpotTriggerReconciliationState.CHILD_OPEN,
+                SpotTriggerReconciliationState.RECONCILED,
+                SpotTriggerReconciliationState.FAILED,
+            }
+        return (
+            result.state is SpotTriggerReconciliationState.FAILED
+            and result.child_order_id is None
+            and result.parent_status in {"cancelled", "failed", "expired"}
+        )
+    if not isinstance(result, TriggerSubmission) or result.parent_id != parent_id:
+        return False
+    if result.state in {
+        TriggerReconciliationState.CHILD_OPEN,
+        TriggerReconciliationState.RECONCILED,
+    }:
+        return result.child_trade_id is not None
+    if result.state is not TriggerReconciliationState.FAILED:
+        return False
+    if result.child_trade_id is None:
+        return result.parent_finish_as in {"cancelled", "failed", "expired"}
+    return result.child_finish_as in {
+        "filled",
+        "cancelled",
+        "liquidated",
+        "ioc",
+        "auto_deleveraged",
+        "reduce_only",
+        "position_closed",
+        "reduce_out",
+        "stp",
+    }
 
 
 def _sha(value: bytes) -> str:

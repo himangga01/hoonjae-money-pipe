@@ -71,6 +71,14 @@ class PreSendGuard(Protocol):
         authority: AuthorityEpochs,
     ) -> PreSendDecision: ...
 
+    async def check_protection(
+        self,
+        *,
+        payload_ref: str,
+        intent_id: str,
+        authority: AuthorityEpochs,
+    ) -> PreSendDecision: ...
+
 
 class Dispatcher:
     """Poll, fence, commit UNKNOWN_IN_FLIGHT, send once, then acknowledge."""
@@ -159,7 +167,12 @@ class Dispatcher:
         if prepared.kind is OutboxKind.GATE_ORDER:
             try:
                 send_authority = await self._authority.current()
-                decision: object = await self._pre_send_guard.check(
+                guard = (
+                    self._pre_send_guard.check
+                    if prepared.exposure_increasing
+                    else self._pre_send_guard.check_protection
+                )
+                decision: object = await guard(
                     payload_ref=prepared.payload_ref,
                     intent_id=prepared.intent_id,
                     authority=send_authority,
@@ -183,11 +196,14 @@ class Dispatcher:
                 return DispatchOutcome.UNKNOWN_IN_FLIGHT
             payload_fingerprint = decision.fingerprint
 
-            try:
-                expected_send_authority = await self._authority.current()
-            except Exception:
-                return DispatchOutcome.UNKNOWN_IN_FLIGHT
-            authority_matches_prepared = expected_send_authority == prepared.authority
+            if prepared.exposure_increasing:
+                try:
+                    expected_send_authority = await self._authority.current()
+                except Exception:
+                    return DispatchOutcome.UNKNOWN_IN_FLIGHT
+                authority_matches_prepared = (
+                    expected_send_authority == prepared.authority
+                )
 
         post_started = False
         submission_unknown = False
@@ -241,7 +257,10 @@ class Dispatcher:
         if result is None:
             return DispatchOutcome.UNKNOWN_IN_FLIGHT
 
-        rejected = _is_definitive_rejection(result)
+        rejected = (
+            prepared.kind is OutboxKind.GATE_ORDER
+            and _is_definitive_rejection(result)
+        )
         try:
             if rejected:
                 await self._repository.reject_definitively(
@@ -278,7 +297,10 @@ class Dispatcher:
         ):
             return DispatchOutcome.UNKNOWN_IN_FLIGHT
         result = matches[0]
-        rejected = _is_definitive_rejection(result)
+        rejected = (
+            message.kind is OutboxKind.GATE_ORDER
+            and _is_definitive_rejection(result)
+        )
         try:
             if rejected:
                 await self._repository.reject_definitively(

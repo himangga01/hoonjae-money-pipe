@@ -468,6 +468,32 @@ async def test_reconstructed_guard_allows_from_persisted_payload_ref_only() -> N
     assert reservation.calls[0][0:2] == (RESERVATION_ID, persisted.preview_id)
 
 
+async def test_protection_guard_ignores_expired_entry_preview_and_risk_drift() -> None:
+    envelope = _envelope()
+    reservation = ReservationValidator()
+    guard, _, _ = _guard(
+        envelope=envelope,
+        account=AccountSnapshot(
+            authority=replace(AUTHORITY, risk_policy_epoch=12),
+            risk_state_hash=_sha("risk-state-v2"),
+            account_state_hash=_sha("account-state-v2"),
+        ),
+        reservation=reservation,
+        clock=MutableClock(envelope.preview.expires_at + timedelta(seconds=1)),
+    )
+
+    decision = await guard.check_protection(
+        payload_ref=envelope.payload_ref,
+        intent_id=envelope.intent_id,
+        authority=replace(AUTHORITY, risk_policy_epoch=12),
+    )
+
+    assert decision.allowed
+    assert decision.reason is PreSendReason.ALLOWED
+    assert decision.fingerprint == envelope.fingerprint
+    assert reservation.calls == []
+
+
 async def test_quote_older_than_two_seconds_fails_closed() -> None:
     clock = MutableClock(NOW + timedelta(seconds=2, microseconds=1))
     guard, _, _ = _guard(clock=clock)

@@ -220,6 +220,102 @@ async def test_memory_pre_send_poison_also_poisons_later_gate_siblings() -> None
     assert blocked.poison_reason == "sibling_gate_blocked"
 
 
+@pytest.mark.unit
+async def test_memory_first_fill_protection_claims_before_remaining_entry() -> None:
+    filled_entry = replace(
+        ordered_submission(sequence=0),
+        state=OutboxState.ACKED,
+    )
+    remaining_entry = ordered_submission(sequence=1)
+    stop = replace(
+        ordered_submission(sequence=2),
+        exposure_increasing=False,
+    )
+    repository = InMemoryOutboxRepository((remaining_entry, stop, filled_entry))
+
+    claim = await repository.claim_next(
+        "protection-worker",
+        now=T0,
+        lease=timedelta(seconds=30),
+    )
+
+    assert claim is not None
+    assert claim.outbox_id == stop.outbox_id
+
+
+@pytest.mark.unit
+async def test_memory_safe_poisoned_protection_predecessor_does_not_block_replacement() -> None:
+    superseded_stop = replace(
+        ordered_submission(sequence=2),
+        exposure_increasing=False,
+        state=OutboxState.POISON,
+        poison_reason="superseded_before_send",
+    )
+    replacement_stop = replace(
+        ordered_submission(sequence=3),
+        exposure_increasing=False,
+    )
+    repository = InMemoryOutboxRepository((replacement_stop, superseded_stop))
+
+    claim = await repository.claim_next(
+        "protection-worker",
+        now=T0,
+        lease=timedelta(seconds=30),
+    )
+
+    assert claim is not None
+    assert claim.outbox_id == replacement_stop.outbox_id
+
+
+@pytest.mark.unit
+async def test_memory_entry_rejection_preserves_later_protection_order() -> None:
+    first = replace(
+        ordered_submission(sequence=0),
+        exchange_order_id="888ea1db-f709-51d8-9f56-c87b550519e3",
+    )
+    remaining_entry = ordered_submission(sequence=1)
+    stop = replace(
+        ordered_submission(sequence=2),
+        exposure_increasing=False,
+        next_retry_at=T0 + timedelta(seconds=2),
+    )
+    repository = InMemoryOutboxRepository((stop, remaining_entry, first))
+    claim = await repository.claim_next(
+        "entry-worker",
+        now=T0,
+        lease=timedelta(seconds=30),
+    )
+    assert claim is not None
+    assert await repository.prepare_unknown_in_flight(
+        claim,
+        current_authority=AUTHORITY,
+        now=T0,
+        fixed_request_expiry=T0 + timedelta(seconds=20),
+    ) is not None
+    result = GateOrderResult.build(
+        exchange_order_id=first.exchange_order_id or "",
+        client_text="t-h1" + "a" * 26,
+        logical_submission_hash="sha256:" + "b" * 64,
+        gate_order_id=None,
+        venue_state=GateVenueState.HTTP_REJECTED,
+        requested_quantity=Decimal("1"),
+        cumulative_fill=Decimal(0),
+        order_left=Decimal("1"),
+        fills=(),
+        finish_as=None,
+        disposition=GateOrderDisposition.REJECTED,
+    )
+
+    await repository.reject_definitively(
+        claim,
+        SendResult(result.result_hash, result),
+        now=T0 + timedelta(seconds=1),
+    )
+
+    assert (await repository.get(remaining_entry.outbox_id)).state is OutboxState.POISON
+    assert (await repository.get(stop.outbox_id)).state is OutboxState.PENDING
+
+
 def intent_record(*, source_type: str = "MANUAL") -> OrderIntentRecord:
     return OrderIntentRecord(
         intent_id=pending_message().intent_id,
@@ -270,6 +366,7 @@ class StaticPreSendGuard:
         self,
         decision: PreSendDecision | None = None,
         *,
+        protection_decision: PreSendDecision | None = None,
         fail: bool = False,
     ) -> None:
         self.decision = decision or PreSendDecision(
@@ -278,8 +375,10 @@ class StaticPreSendGuard:
             PAYLOAD_FINGERPRINT,
             T0,
         )
+        self.protection_decision = protection_decision or self.decision
         self.fail = fail
         self.calls: list[tuple[str, str, AuthorityEpochs]] = []
+        self.protection_calls: list[tuple[str, str, AuthorityEpochs]] = []
 
     async def check(
         self,
@@ -292,6 +391,18 @@ class StaticPreSendGuard:
         if self.fail:
             raise RuntimeError("synthetic_guard_failure")
         return self.decision
+
+    async def check_protection(
+        self,
+        *,
+        payload_ref: str,
+        intent_id: str,
+        authority: AuthorityEpochs,
+    ) -> PreSendDecision:
+        self.protection_calls.append((payload_ref, intent_id, authority))
+        if self.fail:
+            raise RuntimeError("synthetic_guard_failure")
+        return self.protection_decision
 
 
 class PoisonFailingRepository(InMemoryOutboxRepository):
@@ -780,6 +891,7 @@ async def test_paused_account_blocks_new_exposure_but_allows_protection() -> Non
         intent_id=exposure.intent_id,
         kind=OutboxKind.GATE_CANCEL,
         exposure_increasing=False,
+        next_retry_at=T0 + timedelta(seconds=1),
     )
     repository = InMemoryOutboxRepository((exposure, protective))
     exposure_claim = await repository.claim_next(
@@ -1243,31 +1355,39 @@ async def test_pre_send_poison_failure_leaves_unknown_and_never_sends() -> None:
 
 
 @pytest.mark.unit
-async def test_gate_order_cannot_bypass_guard_when_marked_non_exposure() -> None:
+async def test_protection_gate_order_uses_protection_guard_not_entry_preview_guard() -> None:
     gate_order = replace(pending_message(), exposure_increasing=False)
     repository = InMemoryOutboxRepository([gate_order])
     sender = RecordingSender(repository)
+    guard = StaticPreSendGuard(
+        PreSendDecision(
+            False,
+            PreSendReason.PREVIEW_EXPIRED,
+            PAYLOAD_FINGERPRINT,
+            T0,
+        ),
+        protection_decision=PreSendDecision(
+            True,
+            PreSendReason.ALLOWED,
+            PAYLOAD_FINGERPRINT,
+            T0,
+        ),
+    )
     dispatcher = Dispatcher(
         repository=repository,
         authority=StaticAuthority(AUTHORITY),
-        pre_send_guard=StaticPreSendGuard(
-            PreSendDecision(
-                False,
-                PreSendReason.PAYLOAD_NOT_FOUND,
-                None,
-                T0,
-            )
-        ),
+        pre_send_guard=guard,
         sender=sender,
         owner_id="dispatcher-a",
         clock=lambda: T0,
     )
 
-    assert await dispatcher.dispatch_once(capability=ORDER_CAPABILITY) is DispatchOutcome.BLOCKED
-    assert sender.calls == 0
-    assert (await repository.get(gate_order.outbox_id)).poison_reason == (
-        "pre_send_payload_not_found"
-    )
+    assert await dispatcher.dispatch_once(capability=ORDER_CAPABILITY) is DispatchOutcome.ACKED
+    assert sender.calls == 1
+    assert guard.calls == []
+    assert guard.protection_calls == [
+        (gate_order.payload_ref, gate_order.intent_id, AUTHORITY)
+    ]
 
 
 @pytest.mark.unit

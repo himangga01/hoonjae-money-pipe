@@ -78,6 +78,7 @@ from money_pipe.execution.dispatcher import Dispatcher, DispatchOutcome
 from money_pipe.execution.outbox import InMemoryOutboxRepository
 from money_pipe.execution.gate_result import (
     GateAuthoritativeOrderSnapshot,
+    GateOrderDisposition,
     GateSubmissionOutcome,
     NormalizedGateFill,
     VenueOrderState,
@@ -823,7 +824,7 @@ async def test_sqlalchemy_payload_store_restores_exact_protection_identity() -> 
     assert mutation.gate_order_id == "8001"
 
 
-async def test_gate_cancel_is_bound_to_persisted_trigger_parent() -> None:
+async def test_gate_cancel_merges_fired_futures_stop_partial_fill() -> None:
     terms = FuturesExecutionTerms(
         symbol="SYN_USDT",
         metadata_hash=METADATA_HASH,
@@ -874,6 +875,30 @@ async def test_gate_cancel_is_bound_to_persisted_trigger_parent() -> None:
         def __init__(self) -> None:
             super().__init__()
             self.cancelled: list[tuple[str, object, int]] = []
+            self.result = TriggerSubmission(
+                TriggerReconciliationState.CHILD_OPEN,
+                "9001",
+                "7001",
+                fill_ids=("6001",),
+                parent_finish_as="succeeded",
+                fills=(
+                    FuturesFill(
+                        fill_id="6001",
+                        order_id="7001",
+                        contract=envelope.symbol,
+                        size=Decimal("-1"),
+                        price=Decimal("89"),
+                        fee=Decimal("0.01"),
+                        create_time=Decimal(
+                            str(envelope.preview.created_at.timestamp())
+                        ),
+                        close_size=Decimal("1"),
+                    ),
+                ),
+                order_size=Decimal("-2"),
+                order_left=Decimal("-1"),
+                position_size=Decimal("1"),
+            )
 
         async def cancel_futures_trigger(
             self,
@@ -887,20 +912,11 @@ async def test_gate_cancel_is_bound_to_persisted_trigger_parent() -> None:
                     cast(int, kwargs["request_expiry_ms"]),
                 )
             )
-            return TriggerSubmission(
-                TriggerReconciliationState.FAILED,
-                parent_id,
-                None,
-                parent_finish_as="cancelled",
-            )
+            return self.result
 
         async def resolve_trigger(self, parent_id: str) -> TriggerSubmission:
-            return TriggerSubmission(
-                TriggerReconciliationState.FAILED,
-                parent_id,
-                None,
-                parent_finish_as="cancelled",
-            )
+            assert parent_id == "9001"
+            return self.result
 
     client = Client()
     sender = gate_sender.ManualGateSender(
@@ -922,14 +938,37 @@ async def test_gate_cancel_is_bound_to_persisted_trigger_parent() -> None:
     )
     recovered = await sender.reconcile(message)
 
-    assert receipt.gate_order_result is None
+    assert receipt.gate_order_result is not None
+    assert (
+        receipt.gate_order_result.venue_state
+        is VenueOrderState.PARTIALLY_FILLED
+    )
+    assert receipt.gate_order_result.cumulative_fill == Decimal("1")
     assert receipt.external_reference.startswith("sha256:")
     assert [call[0] for call in client.cancelled] == ["9001"]
     assert client.created == []
     assert recovered == (receipt,)
+    client.result = TriggerSubmission(
+        TriggerReconciliationState.FAILED,
+        "9001",
+        None,
+        parent_finish_as="failed",
+    )
+    terminal = await sender.reconcile(message)
+    assert len(terminal) == 1
+    assert terminal[0].gate_order_result is not None
+    assert (
+        terminal[0].gate_order_result.venue_state
+        is VenueOrderState.FAILED
+    )
+    assert (
+        terminal[0].gate_order_result.disposition
+        is GateOrderDisposition.REJECTED
+    )
+    assert terminal[0].gate_order_result.cumulative_fill == Decimal(0)
 
 
-async def test_gate_cancel_supports_exact_persisted_spot_stop_parent() -> None:
+async def test_gate_cancel_merges_fired_spot_stop_fill() -> None:
     envelope = _envelope()
     identity = _identity(
         leg_type=OrderLegType.STOP,
@@ -974,10 +1013,37 @@ async def test_gate_cancel_supports_exact_persisted_spot_stop_parent() -> None:
             assert kwargs["identity"] is mutation.identity
             self.cancelled.append((parent_id, request))
             return SpotTriggerSubmission(
-                state=SpotTriggerReconciliationState.FAILED,
+                state=SpotTriggerReconciliationState.RECONCILED,
                 parent_id=parent_id,
-                child_order_id=None,
-                parent_status="cancelled",
+                child_order_id="7001",
+                parent_status="finish",
+                child=SpotOrderSubmission(
+                    state=SpotOrderReconciliationState.RECONCILED,
+                    order_id="7001",
+                    fill_ids=("6001",),
+                    status="closed",
+                    finish_as="filled",
+                    fills=(
+                        SpotFill(
+                            fill_id="6001",
+                            order_id="7001",
+                            symbol=envelope.symbol,
+                            side=OrderSide.SELL,
+                            amount=Decimal("2"),
+                            price=Decimal("89"),
+                            fee=Decimal("0.01"),
+                            fee_currency="USDT",
+                            create_time=Decimal(
+                                str(envelope.preview.created_at.timestamp())
+                            ),
+                            deal=Decimal("178"),
+                        ),
+                    ),
+                    order_amount=Decimal("2"),
+                    order_left=Decimal(0),
+                    filled_base=Decimal("2"),
+                    filled_quote=Decimal("178"),
+                ),
             )
 
         async def resolve_spot_trigger(
@@ -990,10 +1056,37 @@ async def test_gate_cancel_supports_exact_persisted_spot_stop_parent() -> None:
             assert request.amount == Decimal("2")
             assert identity is mutation.identity
             return SpotTriggerSubmission(
-                state=SpotTriggerReconciliationState.FAILED,
+                state=SpotTriggerReconciliationState.RECONCILED,
                 parent_id=parent_id,
-                child_order_id=None,
-                parent_status="cancelled",
+                child_order_id="7001",
+                parent_status="finish",
+                child=SpotOrderSubmission(
+                    state=SpotOrderReconciliationState.RECONCILED,
+                    order_id="7001",
+                    fill_ids=("6001",),
+                    status="closed",
+                    finish_as="filled",
+                    fills=(
+                        SpotFill(
+                            fill_id="6001",
+                            order_id="7001",
+                            symbol=envelope.symbol,
+                            side=OrderSide.SELL,
+                            amount=Decimal("2"),
+                            price=Decimal("89"),
+                            fee=Decimal("0.01"),
+                            fee_currency="USDT",
+                            create_time=Decimal(
+                                str(envelope.preview.created_at.timestamp())
+                            ),
+                            deal=Decimal("178"),
+                        ),
+                    ),
+                    order_amount=Decimal("2"),
+                    order_left=Decimal(0),
+                    filled_base=Decimal("2"),
+                    filled_quote=Decimal("178"),
+                ),
             )
 
     client = Client()
@@ -1017,6 +1110,9 @@ async def test_gate_cancel_supports_exact_persisted_spot_stop_parent() -> None:
     recovered = await sender.reconcile(message)
 
     assert [item[0] for item in client.cancelled] == ["9001"]
+    assert receipt.gate_order_result is not None
+    assert receipt.gate_order_result.venue_state is VenueOrderState.FILLED
+    assert receipt.gate_order_result.cumulative_fill == Decimal("2")
     assert recovered == (receipt,)
     assert client.created == []
 

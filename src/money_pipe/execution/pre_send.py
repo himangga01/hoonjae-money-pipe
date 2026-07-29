@@ -663,6 +663,70 @@ class ManualPreSendGuard:
             final_now,
         )
 
+    async def check_protection(
+        self,
+        *,
+        payload_ref: str,
+        intent_id: str,
+        authority: AuthorityEpochs,
+    ) -> PreSendDecision:
+        """Validate durable ownership binding without reusing entry-preview gates."""
+        if (
+            not _is_payload_ref(payload_ref)
+            or not _is_uuid(intent_id)
+            or not isinstance(authority, AuthorityEpochs)
+        ):
+            return _denied(PreSendReason.INVALID_REQUEST)
+        now = self._read_clock()
+        if now is None:
+            return _denied(PreSendReason.CLOCK_INVALID)
+        try:
+            stored: object = await self._payload_store.get(payload_ref)
+        except Exception:
+            return _denied(PreSendReason.PAYLOAD_UNAVAILABLE, checked_at=now)
+        if stored is None:
+            return _denied(PreSendReason.PAYLOAD_NOT_FOUND, checked_at=now)
+        if not isinstance(stored, ManualPreSendEnvelope):
+            return _denied(PreSendReason.ENVELOPE_INVALID, checked_at=now)
+        envelope = stored
+        try:
+            envelope.verify()
+        except Exception:
+            return _denied(PreSendReason.ENVELOPE_INVALID, checked_at=now)
+        if envelope.payload_ref != payload_ref or envelope.intent_id != intent_id:
+            return _denied(
+                PreSendReason.ENVELOPE_MISMATCH,
+                envelope=envelope,
+                checked_at=now,
+            )
+        try:
+            account = await self._account_reader.load(
+                symbol=envelope.symbol,
+                market=envelope.market,
+            )
+            account_matches = (
+                account.environment is envelope.environment
+                and account.hashed_account == envelope.hashed_account
+            )
+        except Exception:
+            return _denied(
+                PreSendReason.ACCOUNT_UNAVAILABLE,
+                envelope=envelope,
+                checked_at=now,
+            )
+        if not account_matches:
+            return _denied(
+                PreSendReason.ACCOUNT_STATE_CHANGED,
+                envelope=envelope,
+                checked_at=now,
+            )
+        return PreSendDecision(
+            True,
+            PreSendReason.ALLOWED,
+            envelope.fingerprint,
+            now,
+        )
+
     def _read_clock(self) -> datetime | None:
         try:
             value = self._clock()

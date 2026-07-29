@@ -18,7 +18,13 @@ from money_pipe.execution.gate_result import (
     NormalizedGateFill,
 )
 from money_pipe.execution.gate_sender import build_manual_gate_plan
-from money_pipe.execution.outbox import AuthorityEpochs, OutboxClaim, OutboxKind, OutboxMessage
+from money_pipe.execution.outbox import (
+    AuthorityEpochs,
+    OutboxClaim,
+    OutboxKind,
+    OutboxMessage,
+    OutboxState,
+)
 from money_pipe.execution.pre_send import ManualPreSendEnvelope
 from money_pipe.persistence.models import (
     AuditEventRow,
@@ -44,7 +50,9 @@ from money_pipe.persistence.repository import (
     SqlAlchemyPreSendPayloadStore,
     SqlAlchemyReservationValidator,
     UnitOfWork,
+    _intent_row,
     _persist_gate_result,
+    _poison_pending_account_exposure,
     validate_intent_outbox_envelope,
 )
 
@@ -1268,6 +1276,35 @@ async def test_sql_send_fence_row_lock_accepts_only_exact_live_fence() -> None:
     assert session.get_calls[-1] == (OutboxMessageRow, outbox_row.outbox_id, True)
 
 
+async def test_sql_send_fence_ignores_stale_entry_authority_for_protection() -> None:
+    (
+        envelope,
+        _,
+        factory,
+        _,
+        outbox,
+        _,
+        claim,
+    ) = await _unknown_send_fence_rows()
+    outbox.exposure_increasing = False
+    changed = AuthorityEpochs(
+        envelope.authority.execution_attestation_id,
+        envelope.authority.live_epoch + 1,
+        envelope.authority.risk_policy_epoch,
+    )
+
+    verified = await SqlAlchemyOutboxRepository(
+        cast(Any, factory)
+    ).verify_send_fence(
+        claim,
+        expected_authority=changed,
+        now=envelope.preview.created_at + timedelta(seconds=1),
+    )
+
+    assert verified is True
+    assert outbox.state == OutboxState.UNKNOWN_IN_FLIGHT.value
+
+
 async def test_sql_send_fence_holds_account_transaction_through_submission() -> None:
     (
         envelope,
@@ -1335,6 +1372,90 @@ async def test_sql_send_fence_authority_mismatch_atomically_poison_fails_and_rel
     assert outbox_row.poison_reason == "authority_epoch_mismatch"
     assert intent_row.state == "FAILED"
     assert reservation_row.state == "RELEASED"
+
+
+async def test_outbox_mutation_acquires_account_lock_before_outbox_row_lock() -> None:
+    class LockOrderingSession(FakeSession):
+        def __init__(self) -> None:
+            super().__init__()
+            self.lock_events: list[str] = []
+
+        async def execute(self, statement: object) -> None:
+            if "pg_advisory_xact_lock" in str(statement):
+                self.lock_events.append("account")
+            await super().execute(statement)
+
+        async def get(
+            self,
+            model: type[object],
+            key: str,
+            *,
+            with_for_update: bool = False,
+        ) -> object | None:
+            if model is OutboxMessageRow and with_for_update:
+                self.lock_events.append("outbox")
+            return await super().get(
+                model,
+                key,
+                with_for_update=with_for_update,
+            )
+
+    envelope = _envelope()
+    session = LockOrderingSession()
+    factory = FakeSessionFactory(session)
+    await UnitOfWork(cast(Any, factory)).save_intent_with_outbox(
+        _intent(envelope),
+        _plan_messages(envelope),
+        envelope,
+        capability=_mint_order_authority(),
+    )
+    outbox = cast(OutboxMessageRow, session._added(OutboxMessageRow))
+    outbox.state = OutboxState.UNKNOWN_IN_FLIGHT.value
+    outbox.claim_owner = "lock-order-worker"
+    outbox.fencing_token = 1
+    outbox.claim_until = envelope.preview.created_at + timedelta(seconds=30)
+    claim = OutboxClaim(
+        outbox.outbox_id,
+        outbox.claim_owner,
+        outbox.fencing_token,
+        outbox.claim_until,
+    )
+    session.lock_events.clear()
+
+    await SqlAlchemyOutboxRepository(
+        cast(Any, factory)
+    ).poison_unknown_in_flight(
+        claim,
+        reason="pre_send_quote_stale",
+        now=envelope.preview.created_at + timedelta(seconds=1),
+    )
+
+    assert session.lock_events[:2] == ["account", "outbox"]
+
+
+async def test_account_exposure_poison_query_filters_account_before_row_lock() -> None:
+    envelope = _envelope()
+    intent = _intent_row(_intent(envelope))
+    session = FakeSession(intent=intent)
+    session.add(intent)
+
+    await _poison_pending_account_exposure(
+        cast(Any, session),
+        intent=intent,
+        reason="critical_execution_latch",
+        now=envelope.preview.created_at,
+    )
+
+    statement = next(
+        item
+        for item in session.scalar_statements
+        if "FROM outbox_message" in str(item)
+    )
+    rendered = str(statement)
+    assert "order_intent.environment" in rendered
+    assert "order_intent.hashed_account" in rendered
+    assert "outbox_message.intent_id IN" in rendered
+    assert "FOR UPDATE" in rendered
 
 
 @pytest.mark.parametrize(

@@ -434,12 +434,14 @@ class InMemoryOutboxRepository:
                 return
             account = _execution_account(message)
             control = self._control_for_message_locked(message)
-            if message.authority != expected_authority:
-                if message.exposure_increasing:
-                    self._poison_current_and_later(
-                        message,
-                        reason="authority_epoch_mismatch",
-                    )
+            if (
+                message.exposure_increasing
+                and message.authority != expected_authority
+            ):
+                self._poison_current_and_later(
+                    message,
+                    reason="authority_epoch_mismatch",
+                )
                 yield None
                 return
             if message.exposure_increasing and (
@@ -616,7 +618,16 @@ class InMemoryOutboxRepository:
             ]
             if not candidates:
                 return None
-            selected = min(candidates, key=lambda item: (item.created_at, item.outbox_id))
+            selected = min(
+                candidates,
+                key=lambda item: (
+                    _claim_priority(item),
+                    item.created_at,
+                    item.intent_id,
+                    item.submission_sequence,
+                    item.outbox_id,
+                ),
+            )
             claim_until = now + lease
             claimed = replace(
                 selected,
@@ -747,7 +758,10 @@ class InMemoryOutboxRepository:
                 or message.fixed_request_expiry <= now
             ):
                 return False
-            if message.authority != expected_authority:
+            if (
+                message.exposure_increasing
+                and message.authority != expected_authority
+            ):
                 self._poison_current_and_later(
                     message,
                     reason="authority_epoch_mismatch",
@@ -820,6 +834,8 @@ class InMemoryOutboxRepository:
                 sibling
                 for sibling in self._messages.values()
                 if sibling.kind is OutboxKind.GATE_ORDER
+                and message.exposure_increasing
+                and sibling.exposure_increasing
                 and sibling.intent_id == message.intent_id
                 and sibling.submission_sequence > message.submission_sequence
             )
@@ -873,11 +889,17 @@ class InMemoryOutboxRepository:
     def _predecessors_acked(self, candidate: OutboxMessage) -> bool:
         if candidate.kind is not OutboxKind.GATE_ORDER:
             return True
+        terminal_predecessors = (
+            (OutboxState.ACKED,)
+            if candidate.exposure_increasing
+            else (OutboxState.ACKED, OutboxState.POISON)
+        )
         return not any(
             item.kind is OutboxKind.GATE_ORDER
             and item.intent_id == candidate.intent_id
             and item.submission_sequence < candidate.submission_sequence
-            and item.state is not OutboxState.ACKED
+            and item.exposure_increasing is candidate.exposure_increasing
+            and item.state not in terminal_predecessors
             for item in self._messages.values()
         )
 
@@ -891,6 +913,8 @@ class InMemoryOutboxRepository:
             sibling
             for sibling in self._messages.values()
             if sibling.kind is OutboxKind.GATE_ORDER
+            and message.exposure_increasing
+            and sibling.exposure_increasing
             and sibling.intent_id == message.intent_id
             and sibling.submission_sequence > message.submission_sequence
         )
@@ -914,6 +938,17 @@ class InMemoryOutboxRepository:
                 claim_owner=None,
                 claim_until=None,
             )
+
+
+def _claim_priority(message: OutboxMessage) -> int:
+    if message.kind is OutboxKind.GATE_CANCEL:
+        return 0
+    if (
+        message.kind is OutboxKind.GATE_ORDER
+        and not message.exposure_increasing
+    ):
+        return 0
+    return 1
 
 
 def _require_current_claim(message: OutboxMessage, claim: OutboxClaim, now: datetime) -> None:

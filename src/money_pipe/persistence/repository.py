@@ -11,7 +11,7 @@ from decimal import Decimal
 from enum import StrEnum
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import and_, case, exists, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
@@ -49,6 +49,7 @@ from money_pipe.execution.execution_control import (
     ExecutionAccount,
     ExecutionControl,
     ExecutionControlState,
+    latch_critical,
     pause_new_exposure,
 )
 from money_pipe.execution.gate_sender import (
@@ -127,6 +128,7 @@ _TARGET_REBUILD_BLOCKED_INTENT_STATES = frozenset(
         "EXITING",
         "FAILED",
         "LATCHED_CRITICAL",
+        "PAUSED",
     }
 )
 
@@ -451,16 +453,40 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
             async with self._sessions() as session, session.begin():
                 await _resume_one_target_replacement(session, now=now)
                 predecessor = aliased(OutboxMessageRow)
-                predecessors_acked = or_(
+                entry_predecessors_acked = ~exists(
+                    select(1).where(
+                        predecessor.intent_id == OutboxMessageRow.intent_id,
+                        predecessor.kind == OutboxKind.GATE_ORDER.value,
+                        predecessor.exposure_increasing.is_(True),
+                        predecessor.submission_sequence
+                        < OutboxMessageRow.submission_sequence,
+                        predecessor.state != OutboxState.ACKED.value,
+                    )
+                )
+                protection_predecessors_terminal = ~exists(
+                    select(1).where(
+                        predecessor.intent_id == OutboxMessageRow.intent_id,
+                        predecessor.kind == OutboxKind.GATE_ORDER.value,
+                        predecessor.exposure_increasing.is_(False),
+                        predecessor.submission_sequence
+                        < OutboxMessageRow.submission_sequence,
+                        predecessor.state.notin_(
+                            (
+                                OutboxState.ACKED.value,
+                                OutboxState.POISON.value,
+                            )
+                        ),
+                    )
+                )
+                predecessors_clear = or_(
                     OutboxMessageRow.kind != OutboxKind.GATE_ORDER.value,
-                    ~exists(
-                        select(1).where(
-                            predecessor.intent_id == OutboxMessageRow.intent_id,
-                            predecessor.kind == OutboxKind.GATE_ORDER.value,
-                            predecessor.submission_sequence
-                            < OutboxMessageRow.submission_sequence,
-                            predecessor.state != OutboxState.ACKED.value,
-                        )
+                    and_(
+                        OutboxMessageRow.exposure_increasing.is_(True),
+                        entry_predecessors_acked,
+                    ),
+                    and_(
+                        OutboxMessageRow.exposure_increasing.is_(False),
+                        protection_predecessors_terminal,
                     ),
                 )
                 statement = (
@@ -477,9 +503,26 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                                 OutboxMessageRow.claim_until <= now,
                             ),
                         ),
-                        predecessors_acked,
+                        predecessors_clear,
                     )
                     .order_by(
+                        case(
+                            (
+                                or_(
+                                    OutboxMessageRow.kind
+                                    == OutboxKind.GATE_CANCEL.value,
+                                    and_(
+                                        OutboxMessageRow.kind
+                                        == OutboxKind.GATE_ORDER.value,
+                                        OutboxMessageRow.exposure_increasing.is_(
+                                            False
+                                        ),
+                                    ),
+                                ),
+                                0,
+                            ),
+                            else_=1,
+                        ),
                         OutboxMessageRow.created_at,
                         OutboxMessageRow.intent_id,
                         OutboxMessageRow.submission_sequence,
@@ -565,6 +608,10 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
             raise PersistenceContractError("future_request_expiry_required")
         try:
             async with self._sessions() as session, session.begin():
+                seed = await session.get(OutboxMessageRow, claim.outbox_id)
+                if seed is None:
+                    raise OutboxNotFoundError("outbox_not_found")
+                await _lock_account_for_intent(session, seed.intent_id)
                 row = await session.get(
                     OutboxMessageRow,
                     claim.outbox_id,
@@ -604,6 +651,10 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
         _require_utc(now)
         try:
             async with self._sessions() as session, session.begin():
+                seed = await session.get(OutboxMessageRow, claim.outbox_id)
+                if seed is None:
+                    raise OutboxNotFoundError("outbox_not_found")
+                await _lock_account_for_intent(session, seed.intent_id)
                 row = await session.get(
                     OutboxMessageRow,
                     claim.outbox_id,
@@ -621,7 +672,10 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                     or row.fixed_request_expiry <= now
                 ):
                     return False
-                if _row_authority(row) != expected_authority:
+                if (
+                    row.exposure_increasing
+                    and _row_authority(row) != expected_authority
+                ):
                     await _poison_exposure_attempt(
                         session,
                         row,
@@ -705,7 +759,10 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                         await session.flush()
                     yield None
                     return
-                if not await _target_send_fence_allows(session, row):
+                if (
+                    not row.exposure_increasing
+                    and not await _target_send_fence_allows(session, row)
+                ):
                     row.state = OutboxState.POISON.value
                     row.poison_reason = "stale_target_revision"
                     row.claim_owner = None
@@ -731,6 +788,27 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                             )
                             if leg is not None:
                                 leg.state = "CANCELLED"
+                    await session.flush()
+                    yield None
+                    return
+                if not await _protection_send_fence_allows(session, row):
+                    row.state = OutboxState.POISON.value
+                    row.poison_reason = "unsafe_protection_order"
+                    row.claim_owner = None
+                    row.claim_until = None
+                    await _latch_intent_critical(
+                        session,
+                        intent=intent,
+                        correlation_material=f"outbox:{row.outbox_id}",
+                        reason="unsafe_protection_order",
+                        now=now,
+                    )
+                    await _poison_pending_account_exposure(
+                        session,
+                        intent=intent,
+                        reason="critical_execution_latch",
+                        now=now,
+                    )
                     await session.flush()
                     yield None
                     return
@@ -816,6 +894,10 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
         _require_utc(now)
         try:
             async with self._sessions() as session, session.begin():
+                seed = await session.get(OutboxMessageRow, claim.outbox_id)
+                if seed is None:
+                    raise OutboxNotFoundError("outbox_not_found")
+                await _lock_account_for_intent(session, seed.intent_id)
                 row = await session.get(
                     OutboxMessageRow,
                     claim.outbox_id,
@@ -893,8 +975,9 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                             siblings,
                             now=now,
                         )
-                        _set_intent_state(intent, "PAUSED", now=now)
-                    else:
+                        if intent.state != "LATCHED_CRITICAL":
+                            _set_intent_state(intent, "PAUSED", now=now)
+                    elif row.exposure_increasing:
                         await _advance_intent_after_gate_accept(
                             session,
                             intent,
@@ -905,7 +988,7 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                         )
                     _preserve_submitted_reservation(reservation)
                 else:
-                    target_cancel_handled = False
+                    protection_cancel_handled = False
                     if (
                         row.kind == OutboxKind.GATE_CANCEL.value
                         and row.exchange_order_id is not None
@@ -934,12 +1017,16 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                             intent is not None
                             and order is not None
                             and leg is not None
-                            and leg.leg_type == OrderLegType.TARGET.value
+                            and leg.leg_type
+                            in {
+                                OrderLegType.STOP.value,
+                                OrderLegType.TARGET.value,
+                            }
                         ):
                             gate_result = _require_bound_gate_result(
                                 row,
                                 result,
-                                disposition=GateOrderDisposition.ACCEPTED,
+                                disposition=None,
                             )
                             await _persist_gate_result(
                                 session,
@@ -959,13 +1046,14 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                                 order.exchange_order_id,
                                 next_poll_at=now,
                             )
-                            await _resume_target_replacement(
-                                session,
-                                intent=intent,
-                                now=now,
-                            )
-                            target_cancel_handled = True
-                    if not target_cancel_handled:
+                            if leg.leg_type == OrderLegType.TARGET.value:
+                                await _resume_target_replacement(
+                                    session,
+                                    intent=intent,
+                                    now=now,
+                                )
+                            protection_cancel_handled = True
+                    if not protection_cancel_handled:
                         _mark_outbox_acked(row, result.external_reference, now=now)
                         await _lock_account_for_intent(session, row.intent_id)
                         generic_reservation = await session.scalar(
@@ -995,6 +1083,10 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
         _require_utc(now)
         try:
             async with self._sessions() as session, session.begin():
+                seed = await session.get(OutboxMessageRow, claim.outbox_id)
+                if seed is None:
+                    raise OutboxNotFoundError("outbox_not_found")
+                await _lock_account_for_intent(session, seed.intent_id)
                 row = await session.get(
                     OutboxMessageRow,
                     claim.outbox_id,
@@ -1020,6 +1112,10 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                     session,
                     row,
                 )
+                target_rejection = leg.leg_type == OrderLegType.TARGET.value
+                stop_rejection = leg.leg_type == OrderLegType.STOP.value
+                if target_rejection:
+                    _set_intent_state(intent, "PAUSED", now=now)
                 prior_exposure = await _has_prior_accepted_exposure(
                     session,
                     row,
@@ -1034,6 +1130,7 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                     leg=leg,
                     result=gate_result,
                     now=now,
+                    defer_stop_residual_latch=stop_rejection,
                 )
                 _mark_outbox_acked(row, result.external_reference, now=now)
                 await _terminate_later_gate_siblings(
@@ -1042,7 +1139,6 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                     siblings,
                     now=now,
                 )
-                target_rejection = leg.leg_type == OrderLegType.TARGET.value
                 if target_rejection:
                     if order.gate_order_id is not None:
                         await _schedule_order_reconciliation(
@@ -1061,19 +1157,27 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                         .with_for_update()
                     )
                     if protection is not None:
-                        await _mark_target_revision_active_if_ready(
+                        await _begin_target_drain(
                             session,
                             intent=intent,
                             protection=protection,
                             now=now,
                         )
-                        if protection.target_state == "DRAINING":
-                            await _resume_target_replacement(
-                                session,
-                                intent=intent,
-                                now=now,
-                            )
-                    _set_intent_state(intent, "PAUSED", now=now)
+                    _preserve_submitted_reservation(reservation)
+                elif stop_rejection:
+                    await _latch_intent_critical(
+                        session,
+                        intent=intent,
+                        correlation_material=f"outbox:{row.outbox_id}",
+                        reason="stop_order_rejected",
+                        now=now,
+                    )
+                    await _poison_pending_account_exposure(
+                        session,
+                        intent=intent,
+                        reason="critical_execution_latch",
+                        now=now,
+                    )
                     _preserve_submitted_reservation(reservation)
                 elif prior_exposure:
                     _set_intent_state(intent, "PAUSED", now=now)
@@ -1099,6 +1203,10 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
             raise PersistenceContractError("safe_poison_reason_required")
         try:
             async with self._sessions() as session, session.begin():
+                seed = await session.get(OutboxMessageRow, claim.outbox_id)
+                if seed is None:
+                    raise OutboxNotFoundError("outbox_not_found")
+                await _lock_account_for_intent(session, seed.intent_id)
                 row = await session.get(
                     OutboxMessageRow,
                     claim.outbox_id,
@@ -1595,6 +1703,58 @@ async def _target_send_fence_allows(
     )
 
 
+async def _protection_send_fence_allows(
+    session: AsyncSession,
+    row: OutboxMessageRow,
+) -> bool:
+    if (
+        row.kind != OutboxKind.GATE_ORDER.value
+        or row.exposure_increasing
+    ):
+        return True
+    if row.exchange_order_id is None:
+        return False
+    order = await session.get(
+        ExchangeOrderRow,
+        row.exchange_order_id,
+        with_for_update=True,
+    )
+    if order is None or order.leg_id is None or order.intent_id != row.intent_id:
+        return False
+    leg = await session.get(OrderLegRow, order.leg_id, with_for_update=True)
+    intent = await session.get(
+        OrderIntentRow,
+        row.intent_id,
+        with_for_update=True,
+    )
+    if (
+        leg is None
+        or intent is None
+        or leg.intent_id != row.intent_id
+        or leg.leg_type
+        not in {OrderLegType.STOP.value, OrderLegType.TARGET.value}
+        or order.action != SubmissionAction.CLOSE.value
+        or order.side
+        != (
+            OrderSide.SELL.value
+            if intent.direction == PositionDirection.LONG.value
+            else OrderSide.BUY.value
+        )
+        or _db_decimal(order.requested_venue_quantity)
+        != _db_decimal(leg.requested_quantity)
+    ):
+        return False
+    owned = await _authoritative_owned_quantity(
+        session,
+        intent_id=row.intent_id,
+    )
+    requested = _db_decimal(order.requested_venue_quantity)
+    # Each perpetual CLOSE is serialized by the sender as reduce-only. STOP and
+    # TARGET orders may therefore each cover the owned quantity concurrently
+    # without either order being able to create reverse exposure.
+    return owned >= requested > 0
+
+
 def _control_authority(row: ExecutionControlRow) -> AuthorityEpochs:
     return AuthorityEpochs(
         execution_attestation_id=row.execution_attestation_id,
@@ -1672,6 +1832,144 @@ async def _record_submission_unknown_in_session(
             resolved_at=None,
         )
     )
+
+
+async def _record_critical_incident_in_session(
+    session: AsyncSession,
+    *,
+    control: ExecutionControlRow,
+    correlation_ref: str,
+    reason: str,
+    occurred_at: datetime,
+) -> None:
+    if (
+        not isinstance(reason, str)
+        or _SAFE_REASON.fullmatch(reason) is None
+        or not isinstance(correlation_ref, str)
+        or not correlation_ref.startswith("sha256:")
+    ):
+        raise PersistenceContractError("safe_incident_reason_required")
+    occurred = ensure_utc(occurred_at)
+    existing = await session.scalar(
+        select(ExecutionIncidentRow)
+        .where(
+            ExecutionIncidentRow.execution_control_id
+            == control.execution_control_id,
+            ExecutionIncidentRow.correlation_ref == correlation_ref,
+            ExecutionIncidentRow.reason == reason,
+        )
+        .with_for_update()
+    )
+    latched = latch_critical(
+        _control_from_row(control),
+        reason=reason,
+        occurred_at=occurred,
+    )
+    control.state = latched.state.value
+    control.incident_epoch = latched.incident_epoch
+    control.reason = latched.reason
+    control.version = latched.version
+    control.updated_at = latched.updated_at
+    if existing is not None:
+        return
+    session.add(
+        ExecutionIncidentRow(
+            incident_id=str(
+                uuid5(
+                    NAMESPACE_URL,
+                    "money-pipe:execution-incident:"
+                    f"{control.execution_control_id}:{correlation_ref}:{reason}",
+                )
+            ),
+            execution_control_id=control.execution_control_id,
+            correlation_ref=correlation_ref,
+            reason=reason,
+            state="OPEN",
+            opened_at=occurred,
+            resolved_at=None,
+        )
+    )
+
+
+async def _latch_intent_critical(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    correlation_material: str,
+    reason: str,
+    now: datetime,
+) -> None:
+    control = await session.scalar(
+        select(ExecutionControlRow)
+        .where(
+            ExecutionControlRow.environment == intent.environment,
+            ExecutionControlRow.hashed_account == intent.hashed_account,
+        )
+        .with_for_update()
+    )
+    if control is None:
+        raise PersistenceContractError("execution_control_not_found")
+    correlation_ref = "sha256:" + hashlib.sha256(
+        correlation_material.encode("ascii")
+    ).hexdigest()
+    await _record_critical_incident_in_session(
+        session,
+        control=control,
+        correlation_ref=correlation_ref,
+        reason=reason,
+        occurred_at=now,
+    )
+    _set_intent_state(intent, "LATCHED_CRITICAL", now=now)
+
+
+async def _poison_pending_account_exposure(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    reason: str,
+    now: datetime,
+) -> None:
+    account_intent_ids = select(OrderIntentRow.intent_id).where(
+        OrderIntentRow.environment == intent.environment,
+        OrderIntentRow.hashed_account == intent.hashed_account,
+    )
+    rows = tuple(
+        await session.scalars(
+            select(OutboxMessageRow)
+            .where(
+                OutboxMessageRow.intent_id.in_(account_intent_ids),
+                OutboxMessageRow.exposure_increasing.is_(True),
+                OutboxMessageRow.state.in_(
+                    (OutboxState.PENDING.value, OutboxState.CLAIMED.value)
+                ),
+            )
+            .with_for_update()
+        )
+    )
+    for row in rows:
+        if (
+            not row.exposure_increasing
+            or row.state
+            not in {OutboxState.PENDING.value, OutboxState.CLAIMED.value}
+        ):
+            continue
+        candidate_intent = await session.get(
+            OrderIntentRow,
+            row.intent_id,
+            with_for_update=True,
+        )
+        if (
+            candidate_intent is None
+            or candidate_intent.environment != intent.environment
+            or candidate_intent.hashed_account != intent.hashed_account
+        ):
+            continue
+        row.state = OutboxState.POISON.value
+        row.poison_reason = reason
+        row.claim_owner = None
+        row.claim_until = None
+        if candidate_intent.intent_id != intent.intent_id:
+            _set_intent_state(candidate_intent, "PAUSED", now=now)
 
 
 async def _lock_account_for_intent(
@@ -1832,12 +2130,12 @@ def _require_bound_gate_result(
     row: OutboxMessageRow,
     receipt: SendReceipt,
     *,
-    disposition: GateOrderDisposition,
+    disposition: GateOrderDisposition | None,
 ) -> GateOrderResult:
     result = getattr(receipt, "gate_order_result", None)
     if not isinstance(result, GateOrderResult):
         raise PersistenceContractError("gate_order_result_required")
-    if result.disposition is not disposition:
+    if disposition is not None and result.disposition is not disposition:
         code = (
             "accepted_gate_result_required"
             if disposition is GateOrderDisposition.ACCEPTED
@@ -1965,6 +2263,7 @@ async def _persist_gate_result(
     now: datetime,
     evidence_source: OrderEvidenceSource = OrderEvidenceSource.POST_RESPONSE,
     audit_writer: SqlAlchemyAuditWriter = _AUDIT_WRITER,
+    defer_stop_residual_latch: bool = False,
 ) -> OrderMergeResult:
     if not isinstance(evidence_source, OrderEvidenceSource):
         raise PersistenceContractError("order_evidence_source_required")
@@ -2105,11 +2404,79 @@ async def _persist_gate_result(
         session,
         intent_id=intent.intent_id,
     )
-    if new_fills and leg.leg_type == OrderLegType.ENTRY.value:
+    terminal = _normalized_order_state(result).value in _TARGET_TERMINAL_STATES
+    if leg.leg_type == OrderLegType.STOP.value:
+        await _activate_pending_stop_if_working(
+            session,
+            order=order,
+            venue_state=_normalized_order_state(result),
+            now=now,
+        )
+        protection_generation = await _current_protection_generation(
+            session,
+            intent_id=intent.intent_id,
+        )
+    if authoritative_owned < 0:
+        await _latch_intent_critical(
+            session,
+            intent=intent,
+            correlation_material=f"order:{order.exchange_order_id}",
+            reason="negative_owned_quantity",
+            now=now,
+        )
+        await _poison_pending_account_exposure(
+            session,
+            intent=intent,
+            reason="critical_execution_latch",
+            now=now,
+        )
+    elif new_fills and leg.leg_type == OrderLegType.ENTRY.value:
         protection_generation = await _persist_protection_plan(
             session,
             intent=intent,
             authoritative_owned=authoritative_owned,
+            now=now,
+        )
+    elif (
+        leg.leg_type in {OrderLegType.STOP.value, OrderLegType.TARGET.value}
+        and (new_fills or terminal)
+    ):
+        if authoritative_owned == 0:
+            protection_generation = await _drain_protection_after_zero(
+                session,
+                intent=intent,
+                completed_order=order,
+                now=now,
+            )
+        else:
+            protection_generation = await _persist_protection_plan(
+                session,
+                intent=intent,
+                authoritative_owned=authoritative_owned,
+                now=now,
+            )
+    stop_residual_is_critical = (
+        not defer_stop_residual_latch
+        and leg.leg_type == OrderLegType.STOP.value
+        and terminal
+        and authoritative_owned > 0
+        and (
+            normalized_state is not VenueOrderState.CANCELLED
+            or result.finish_as != "cancelled"
+        )
+    )
+    if stop_residual_is_critical:
+        await _latch_intent_critical(
+            session,
+            intent=intent,
+            correlation_material=f"order:{order.exchange_order_id}",
+            reason="stop_residual_not_closed",
+            now=now,
+        )
+        await _poison_pending_account_exposure(
+            session,
+            intent=intent,
+            reason="critical_execution_latch",
             now=now,
         )
 
@@ -2328,7 +2695,7 @@ async def _authoritative_owned_quantity(
         )
     )
     total = sum((_db_decimal(row.signed_quantity) for row in rows), Decimal(0))
-    return max(Decimal(0), total)
+    return total
 
 
 async def _current_protection_generation(
@@ -2354,7 +2721,11 @@ async def _persist_protection_plan(
     authoritative_owned: Decimal,
     now: datetime,
 ) -> int | None:
-    if authoritative_owned <= 0:
+    if authoritative_owned < 0:
+        raise PersistenceContractError(
+            "negative_owned_quantity_reconciliation_required"
+        )
+    if authoritative_owned == 0:
         return await _current_protection_generation(
             session,
             intent_id=intent.intent_id,
@@ -2399,6 +2770,10 @@ async def _persist_protection_plan(
     if (
         current_row is not None
         and current_row.protected_quantity == plan.desired_quantity
+        and (
+            current_row.active_stop_exchange_order_id is not None
+            or current_row.pending_stop_exchange_order_id is not None
+        )
     ):
         await _resume_target_replacement(
             session,
@@ -2470,6 +2845,223 @@ async def _persist_protection_plan(
                 now=now,
             )
     return plan.generation
+
+
+async def _enqueue_exact_protection_cancel(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    exchange_order_id: str,
+    replacement_exchange_order_id: str | None,
+    now: datetime,
+) -> None:
+    payload = await session.scalar(
+        select(ManualOrderPayloadRow)
+        .where(ManualOrderPayloadRow.intent_id == intent.intent_id)
+        .with_for_update()
+    )
+    if payload is None:
+        raise PersistenceContractError("protection_cancel_context_required")
+    outboxes = tuple(
+        await session.scalars(
+            select(OutboxMessageRow)
+            .where(OutboxMessageRow.intent_id == intent.intent_id)
+            .with_for_update()
+        )
+    )
+    if any(
+        row.kind == OutboxKind.GATE_CANCEL.value
+        and row.exchange_order_id == exchange_order_id
+        for row in outboxes
+    ):
+        return
+    identity = hashlib.sha256(
+        (
+            "PROTECTION_CANCEL_V2|"
+            + intent.intent_id
+            + "|"
+            + exchange_order_id
+            + "|"
+            + (replacement_exchange_order_id or "DRAIN_TO_ZERO")
+        ).encode("utf-8")
+    ).hexdigest()
+    next_sequence = 1 + max(
+        (row.submission_sequence for row in outboxes),
+        default=-1,
+    )
+    session.add(
+        _outbox_row(
+            OutboxMessage.pending(
+                outbox_id=str(
+                    uuid5(
+                        NAMESPACE_URL,
+                        "money-pipe:protection-cancel:" + identity,
+                    )
+                ),
+                intent_id=intent.intent_id,
+                idempotency_key="protect-cancel-" + identity,
+                kind=OutboxKind.GATE_CANCEL,
+                payload_ref=payload.payload_ref,
+                exposure_increasing=False,
+                authority=AuthorityEpochs(
+                    intent.execution_attestation_id,
+                    intent.live_epoch,
+                    intent.risk_policy_epoch,
+                ),
+                created_at=now,
+                next_retry_at=now,
+                exchange_order_id=exchange_order_id,
+                submission_sequence=next_sequence,
+            )
+        )
+    )
+
+
+async def _drain_protection_after_zero(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    completed_order: ExchangeOrderRow,
+    now: datetime,
+) -> int | None:
+    protection = await session.scalar(
+        select(ProtectionGenerationRow)
+        .where(
+            ProtectionGenerationRow.intent_id == intent.intent_id,
+            ProtectionGenerationRow.state.notin_(("CLOSED", "SUPERSEDED")),
+        )
+        .with_for_update()
+    )
+    if protection is None:
+        if intent.state != "LATCHED_CRITICAL":
+            _set_intent_state(intent, "COMPLETED", now=now)
+        return None
+    protection.protected_quantity = Decimal(0)
+    protection.state = "DRAINING"
+    protection.updated_at = now
+    if intent.state != "LATCHED_CRITICAL":
+        _set_intent_state(intent, "COMPLETED", now=now)
+    await _begin_target_drain(
+        session,
+        intent=intent,
+        protection=protection,
+        now=now,
+    )
+    stop_legs = tuple(
+        row
+        for row in await session.scalars(
+            select(OrderLegRow)
+            .where(
+                OrderLegRow.intent_id == intent.intent_id,
+                OrderLegRow.leg_type == OrderLegType.STOP.value,
+            )
+            .with_for_update()
+        )
+        if row.intent_id == intent.intent_id
+        and row.leg_type == OrderLegType.STOP.value
+    )
+    stop_leg_ids = tuple(row.leg_id for row in stop_legs)
+    stop_orders = (
+        ()
+        if not stop_leg_ids
+        else tuple(
+            row
+            for row in await session.scalars(
+                select(ExchangeOrderRow)
+                .where(ExchangeOrderRow.leg_id.in_(stop_leg_ids))
+                .with_for_update()
+            )
+            if row.leg_id in stop_leg_ids
+        )
+    )
+    outboxes = tuple(
+        await session.scalars(
+            select(OutboxMessageRow)
+            .where(OutboxMessageRow.intent_id == intent.intent_id)
+            .with_for_update()
+        )
+    )
+    leg_by_id = {row.leg_id: row for row in stop_legs}
+    tracked = {
+        protection.active_stop_exchange_order_id,
+        protection.pending_stop_exchange_order_id,
+    }
+    tracked.discard(None)
+    for order in stop_orders:
+        if order.exchange_order_id not in tracked:
+            continue
+        if (
+            order.exchange_order_id == completed_order.exchange_order_id
+            or order.state in _TARGET_TERMINAL_STATES
+        ):
+            if (
+                protection.active_stop_exchange_order_id
+                == order.exchange_order_id
+            ):
+                protection.active_stop_exchange_order_id = None
+            if (
+                protection.pending_stop_exchange_order_id
+                == order.exchange_order_id
+            ):
+                protection.pending_stop_exchange_order_id = None
+            continue
+        gate_outbox = next(
+            (
+                row
+                for row in outboxes
+                if row.kind == OutboxKind.GATE_ORDER.value
+                and row.exchange_order_id == order.exchange_order_id
+            ),
+            None,
+        )
+        if (
+            gate_outbox is not None
+            and gate_outbox.state
+            in {OutboxState.PENDING.value, OutboxState.CLAIMED.value}
+            and order.gate_order_id is None
+        ):
+            gate_outbox.state = OutboxState.POISON.value
+            gate_outbox.poison_reason = "position_closed_before_send"
+            gate_outbox.claim_owner = None
+            gate_outbox.claim_until = None
+            order.state = VenueOrderState.CANCELLED.value
+            order.finish_as = "position_closed_before_send"
+            order.terminal_at = now
+            leg = leg_by_id.get(order.leg_id or "")
+            if leg is not None:
+                leg.state = VenueOrderState.CANCELLED.value
+            if (
+                protection.active_stop_exchange_order_id
+                == order.exchange_order_id
+            ):
+                protection.active_stop_exchange_order_id = None
+            if (
+                protection.pending_stop_exchange_order_id
+                == order.exchange_order_id
+            ):
+                protection.pending_stop_exchange_order_id = None
+            continue
+        if order.gate_order_id is not None:
+            await _enqueue_exact_protection_cancel(
+                session,
+                intent=intent,
+                exchange_order_id=order.exchange_order_id,
+                replacement_exchange_order_id=None,
+                now=now,
+            )
+        else:
+            await _schedule_order_reconciliation(
+                session,
+                order.exchange_order_id,
+                next_poll_at=now,
+            )
+    if (
+        protection.active_stop_exchange_order_id is None
+        and protection.pending_stop_exchange_order_id is None
+        and protection.target_state in {"NONE", "CLOSED"}
+    ):
+        protection.state = "CLOSED"
+    return protection.generation
 
 
 async def _persist_protection_order_plan(
@@ -3030,34 +3622,30 @@ async def _advance_target_replacement_if_safe(
         session,
         intent_id=intent.intent_id,
     )
-    if owned <= 0:
+    if owned < 0:
+        await _latch_intent_critical(
+            session,
+            intent=intent,
+            correlation_material=f"target-drain:{protection.protection_generation_id}",
+            reason="negative_owned_quantity",
+            now=now,
+        )
+        await _poison_pending_account_exposure(
+            session,
+            intent=intent,
+            reason="critical_execution_latch",
+            now=now,
+        )
+        return False
+    if owned == 0:
         protection.target_state = "CLOSED"
         protection.target_sized_quantity = Decimal(0)
         protection.updated_at = now
         return True
-    allocation = ProtectionCoordinator(intent.intent_id).plan_owned_quantity(
-        None,
-        intent_id=intent.intent_id,
-        authoritative_owned=owned,
-        target_count=len(envelope.preview.targets),
-        quantity_quantum=envelope.preview.venue_quantity_quantum,
-        quantity_unit=VenueQuantityUnit.CONTRACT,
-    )
-    next_revision = protection.target_revision + 1
-    await _persist_target_revision(
-        session,
-        intent=intent,
-        envelope=envelope,
-        protection_generation=protection.generation,
-        target_revision=next_revision,
-        target_quantities=allocation.target_quantities,
-        now=now,
-    )
-    protection.target_revision = next_revision
-    protection.target_state = "CREATING"
-    protection.target_sized_quantity = owned
-    protection.updated_at = now
-    return True
+    # An order/fill reconciliation does not prove current venue position size.
+    # Keep the revision drained until an explicit position reconciliation lane
+    # supplies that evidence.
+    return False
 
 
 async def _mark_target_revision_active_if_ready(
@@ -3250,17 +3838,50 @@ async def _activate_pending_stop_if_working(
     venue_state: VenueOrderState,
     now: datetime,
 ) -> None:
-    if venue_state is not VenueOrderState.WORKING:
-        return
     protection = await session.scalar(
         select(ProtectionGenerationRow)
         .where(
-            ProtectionGenerationRow.pending_stop_exchange_order_id
-            == order.exchange_order_id
+            or_(
+                ProtectionGenerationRow.pending_stop_exchange_order_id
+                == order.exchange_order_id,
+                ProtectionGenerationRow.active_stop_exchange_order_id
+                == order.exchange_order_id,
+            )
         )
         .with_for_update()
     )
-    if protection is None:
+    if protection is None or order.exchange_order_id not in {
+        protection.active_stop_exchange_order_id,
+        protection.pending_stop_exchange_order_id,
+    }:
+        return
+    if venue_state.value in _TARGET_TERMINAL_STATES:
+        if (
+            protection.pending_stop_exchange_order_id
+            == order.exchange_order_id
+        ):
+            protection.pending_stop_exchange_order_id = None
+        if protection.active_stop_exchange_order_id == order.exchange_order_id:
+            protection.active_stop_exchange_order_id = None
+        protection.state = (
+            "CLOSED"
+            if (
+                protection.protected_quantity == 0
+                and protection.target_state in {"NONE", "CLOSED"}
+            )
+            else "PENDING_STOP"
+        )
+        protection.updated_at = now
+        return
+    if venue_state not in {
+        VenueOrderState.WORKING,
+        VenueOrderState.PARTIALLY_FILLED,
+    }:
+        return
+    if (
+        protection.pending_stop_exchange_order_id
+        != order.exchange_order_id
+    ):
         return
     prior_active = protection.active_stop_exchange_order_id
     protection.active_stop_exchange_order_id = order.exchange_order_id
@@ -3277,40 +3898,12 @@ async def _activate_pending_stop_if_working(
     intent = await session.get(OrderIntentRow, order.intent_id)
     if payload is None or intent is None:
         raise PersistenceContractError("protection_cancel_context_required")
-    cancel_identity = hashlib.sha256(
-        (
-            "PROTECTION_CANCEL_V1|"
-            + order.intent_id
-            + "|"
-            + prior_active
-            + "|"
-            + order.exchange_order_id
-        ).encode("utf-8")
-    ).hexdigest()
-    session.add(
-        _outbox_row(
-            OutboxMessage.pending(
-                outbox_id=str(
-                    uuid5(
-                        NAMESPACE_URL,
-                        "money-pipe:protection-cancel:" + cancel_identity,
-                    )
-                ),
-                intent_id=order.intent_id,
-                idempotency_key="protect-cancel-" + cancel_identity,
-                kind=OutboxKind.GATE_CANCEL,
-                payload_ref=payload.payload_ref,
-                exposure_increasing=False,
-                authority=AuthorityEpochs(
-                    intent.execution_attestation_id,
-                    intent.live_epoch,
-                    intent.risk_policy_epoch,
-                ),
-                created_at=now,
-                next_retry_at=now,
-                exchange_order_id=prior_active,
-            )
-        )
+    await _enqueue_exact_protection_cancel(
+        session,
+        intent=intent,
+        exchange_order_id=prior_active,
+        replacement_exchange_order_id=order.exchange_order_id,
+        now=now,
     )
 
 
@@ -3432,6 +4025,8 @@ async def _advance_intent_after_gate_accept(
     now: datetime,
 ) -> None:
     del current, result
+    if intent.state == "LATCHED_CRITICAL":
+        return
     total_requested = Decimal(0)
     total_filled = Decimal(0)
     for sibling in siblings:
@@ -3551,8 +4146,12 @@ async def _terminate_later_gate_siblings(
     now: datetime,
     poison_reason: str = "sibling_gate_rejected",
 ) -> None:
+    if not current.exposure_increasing:
+        return
     for sibling in siblings:
         if sibling.submission_sequence <= current.submission_sequence:
+            continue
+        if not sibling.exposure_increasing:
             continue
         if sibling.state in (
             OutboxState.UNKNOWN_IN_FLIGHT.value,

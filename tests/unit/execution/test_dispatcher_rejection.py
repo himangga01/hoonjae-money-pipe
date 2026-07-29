@@ -17,6 +17,7 @@ from money_pipe.execution.gate_result import (
     GateOrderDisposition,
     GateOrderResult,
     GateVenueState,
+    VenueOrderState,
 )
 from money_pipe.execution.outbox import (
     AuthorityEpochs,
@@ -331,3 +332,84 @@ async def test_reconciled_rejection_uses_the_same_atomic_terminal_path() -> None
     assert repository.acknowledgements == 0
     assert len(repository.rejections) == 1
     assert repository.reservation_state == "RELEASED"
+
+
+@pytest.mark.parametrize("recovery", (False, True))
+async def test_cancel_terminal_failure_is_merged_not_routed_as_submission_rejection(
+    recovery: bool,
+) -> None:
+    result = GateOrderResult.build(
+        exchange_order_id=str(uuid5(NAMESPACE_URL, "definitive-rejection-order")),
+        client_text="t-h1aaaaaaaaaaaaaaaaaaaaaaaaaa",
+        logical_submission_hash="sha256:" + "e" * 64,
+        gate_order_id="9001",
+        venue_state=VenueOrderState.FAILED,
+        requested_quantity=Decimal("1"),
+        cumulative_fill=Decimal(0),
+        order_left=Decimal("1"),
+        fills=(),
+        finish_as="failed",
+        disposition=GateOrderDisposition.REJECTED,
+    )
+    receipt = SendResult(result.result_hash, result)
+
+    class CancelRepository(_Repository):
+        async def acknowledge(
+            self,
+            claim: OutboxClaim,
+            received: SendResult,
+            *,
+            now: datetime,
+        ) -> None:
+            del claim, now
+            assert received is receipt
+            self.acknowledgements += 1
+
+        async def reject_definitively(
+            self,
+            claim: OutboxClaim,
+            received: SendResult,
+            *,
+            now: datetime,
+        ) -> None:
+            del claim, received, now
+            raise AssertionError("cancel_result_must_not_use_submission_rejection")
+
+    class CancelSender(_Sender):
+        async def send(
+            self,
+            message: OutboxMessage,
+            *,
+            payload_fingerprint: str | None,
+            capability: OrderAuthorityCapability,
+        ) -> SendResult:
+            del message, capability
+            assert payload_fingerprint is None
+            self.send_calls += 1
+            return self.result
+
+    repository = CancelRepository(
+        recovery=recovery,
+        prior_exposure=True,
+    )
+    repository.message = replace(
+        repository.message,
+        kind=OutboxKind.GATE_CANCEL,
+        exposure_increasing=False,
+    )
+    sender = CancelSender(receipt)
+    dispatcher = Dispatcher(
+        repository=repository,
+        authority=_Authority(),
+        pre_send_guard=_Guard(),
+        sender=sender,
+        owner_id="cancel-worker",
+        clock=lambda: NOW + timedelta(seconds=1),
+    )
+
+    outcome = await dispatcher.dispatch_once(capability=CAPABILITY)
+
+    assert outcome is DispatchOutcome.ACKED
+    assert repository.acknowledgements == 1
+    assert sender.send_calls == (0 if recovery else 1)
+    assert sender.reconcile_calls == (1 if recovery else 0)

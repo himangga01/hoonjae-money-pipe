@@ -25,6 +25,7 @@ from money_pipe.execution.gate_result import (
 )
 from money_pipe.execution.authority import _mint_order_authority
 from money_pipe.execution.dispatcher import SendResult
+from money_pipe.execution.execution_control import ExecutionControlState
 from money_pipe.execution.outbox import (
     OutboxClaim,
     OutboxKind,
@@ -35,6 +36,8 @@ from money_pipe.execution.protection import ProtectionPlan
 from money_pipe.persistence import repository as persistence
 from money_pipe.persistence.models import (
     ExchangeOrderRow,
+    ExecutionControlRow,
+    ExecutionIncidentRow,
     OrderLegRow,
     OrderReconciliationRow,
     OutboxMessageRow,
@@ -114,6 +117,9 @@ async def _installed_perpetual_target(
     intent = _intent_row(_intent(envelope))
     session.intent = intent
     session.add(intent)
+    control = _execution_control_row(envelope, live_state="LOCKED")
+    session.control = control
+    session.add(control)
     plan = ProtectionPlan(
         generation=1,
         desired_quantity=quantity,
@@ -351,7 +357,7 @@ async def test_cancel_unknown_keeps_new_target_revision_at_zero() -> None:
     )
 
 
-async def test_terminal_stable_old_target_rebuilds_from_current_owned_ledger() -> None:
+async def test_terminal_stable_old_target_waits_for_position_reconciliation() -> None:
     (
         envelope,
         session,
@@ -406,16 +412,68 @@ async def test_terminal_stable_old_target_rebuilds_from_current_owned_ledger() -
         now=now,
     )
 
-    revision_two = [
+    assert advanced is False
+    assert protection.target_revision == 1
+    assert protection.target_state == "DRAINING"
+    assert protection.target_sized_quantity == Decimal("3")
+    assert not any(
+        isinstance(row, OrderLegRow) and row.target_revision == 2
+        for row in session.added
+    )
+
+
+async def test_negative_owned_target_drain_latches_without_rolling_back() -> None:
+    (
+        envelope,
+        session,
+        intent,
+        protection,
+        target_leg,
+        target_order,
+        _,
+    ) = await _installed_perpetual_target()
+    now = envelope.preview.created_at + timedelta(seconds=1)
+    await persistence._begin_target_drain(
+        cast(Any, session),
+        intent=intent,
+        protection=protection,
+        now=now,
+    )
+    cancel = next(
         row
         for row in session.added
-        if isinstance(row, OrderLegRow) and row.target_revision == 2
-    ]
-    assert advanced is True
-    assert protection.target_revision == 2
-    assert protection.target_state == "CREATING"
-    assert protection.target_sized_quantity == Decimal("2")
-    assert [row.requested_quantity for row in revision_two] == [Decimal("2")]
+        if isinstance(row, OutboxMessageRow)
+        and row.kind == OutboxKind.GATE_CANCEL.value
+    )
+    cancel.state = OutboxState.ACKED.value
+    target_leg.state = VenueOrderState.CANCELLED.value
+    target_order.state = VenueOrderState.CANCELLED.value
+    target_order.terminal_at = now
+    session.add(_complete_reconciliation(target_order, now=now))
+    session.add(
+        _owned(
+            intent_id=intent.intent_id,
+            source_kind="EXIT",
+            source_id="920003",
+            quantity=Decimal("-1"),
+            now=now,
+        )
+    )
+
+    advanced = await persistence._advance_target_replacement_if_safe(
+        cast(Any, session),
+        intent=intent,
+        protection=protection,
+        envelope=envelope,
+        now=now,
+    )
+
+    assert advanced is False
+    assert protection.target_state == "DRAINING"
+    control = cast(ExecutionControlRow, session.control)
+    assert control.state == ExecutionControlState.LATCHED_CRITICAL.value
+    assert control.reason == "negative_owned_quantity"
+    assert intent.state == "LATCHED_CRITICAL"
 
 
 def test_cancelled_partial_target_remains_terminal_in_order_state() -> None:
@@ -630,7 +688,7 @@ async def test_cancelled_or_failed_target_cannot_activate_creating_revision() ->
         assert protection.target_state == "DRAINING"
 
 
-async def test_cancelled_target_create_ack_waits_for_stability_then_rebuilds() -> None:
+async def test_cancelled_target_create_ack_waits_for_position_reconciliation() -> None:
     (
         envelope,
         session,
@@ -700,9 +758,9 @@ async def test_cancelled_target_create_ack_waits_for_stability_then_rebuilds() -
         now=now + timedelta(seconds=1),
     )
 
-    assert advanced is True
-    assert protection.target_revision == 2
-    assert protection.target_state == "CREATING"
+    assert advanced is False
+    assert protection.target_revision == 1
+    assert protection.target_state == "DRAINING"
     assert protection.target_sized_quantity == Decimal("3")
 
 
@@ -727,6 +785,30 @@ async def test_filled_target_create_ack_closes_after_stable_owned_zero() -> None
         target_outbox=target_outbox,
         now=now,
     )
+    stop_leg = next(
+        row
+        for row in session.added
+        if isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+    )
+    stop_order = next(
+        row
+        for row in session.added
+        if isinstance(row, ExchangeOrderRow)
+        and row.leg_id == stop_leg.leg_id
+    )
+    stop_outbox = next(
+        row
+        for row in session.added
+        if isinstance(row, OutboxMessageRow)
+        and row.exchange_order_id == stop_order.exchange_order_id
+    )
+    stop_leg.state = VenueOrderState.WORKING.value
+    stop_order.state = VenueOrderState.WORKING.value
+    stop_order.gate_order_id = "812349"
+    stop_outbox.state = OutboxState.ACKED.value
+    protection.active_stop_exchange_order_id = stop_order.exchange_order_id
+    protection.pending_stop_exchange_order_id = None
     session.add(
         _owned(
             intent_id=intent.intent_id,
@@ -770,6 +852,13 @@ async def test_filled_target_create_ack_closes_after_stable_owned_zero() -> None
         now=now,
     )
 
+    assert any(
+        isinstance(row, OutboxMessageRow)
+        and row.kind == OutboxKind.GATE_CANCEL.value
+        and row.exchange_order_id == stop_order.exchange_order_id
+        for row in session.added
+    )
+    assert intent.state == "COMPLETED"
     reconciliation = next(
         row
         for row in session.added
@@ -790,7 +879,450 @@ async def test_filled_target_create_ack_closes_after_stable_owned_zero() -> None
     assert protection.target_sized_quantity == Decimal(0)
 
 
-async def test_definitive_target_rejection_rebuilds_without_reconciliation() -> None:
+async def test_partial_target_fill_resizes_stop_to_owned_residue() -> None:
+    (
+        envelope,
+        session,
+        intent,
+        protection,
+        target_leg,
+        target_order,
+        target_outbox,
+    ) = await _installed_perpetual_target()
+    now = envelope.preview.created_at + timedelta(seconds=1)
+    claim = _claim_target_create(
+        envelope=envelope,
+        session=session,
+        intent=intent,
+        protection=protection,
+        target_leg=target_leg,
+        target_order=target_order,
+        target_outbox=target_outbox,
+        now=now,
+    )
+    session.add(
+        _owned(
+            intent_id=intent.intent_id,
+            source_kind="FILL",
+            source_id="941001",
+            quantity=Decimal("3"),
+            now=now,
+        )
+    )
+    original_stop_leg = next(
+        row
+        for row in session.added
+        if isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+    )
+    original_stop_order = next(
+        row
+        for row in session.added
+        if isinstance(row, ExchangeOrderRow)
+        and row.leg_id == original_stop_leg.leg_id
+    )
+    original_stop_outbox = next(
+        row
+        for row in session.added
+        if isinstance(row, OutboxMessageRow)
+        and row.exchange_order_id == original_stop_order.exchange_order_id
+    )
+    original_stop_leg.state = VenueOrderState.WORKING.value
+    original_stop_order.state = VenueOrderState.WORKING.value
+    original_stop_order.gate_order_id = "812350"
+    original_stop_outbox.state = OutboxState.ACKED.value
+    protection.active_stop_exchange_order_id = original_stop_order.exchange_order_id
+    protection.pending_stop_exchange_order_id = None
+    fill = NormalizedGateFill(
+        gate_trade_id="941002",
+        quantity=Decimal("1"),
+        price=Decimal("110"),
+        fee_amount=Decimal("0.01"),
+        fee_currency="USDT",
+        event_time=Decimal("1784246400.125"),
+        close_quantity=Decimal("1"),
+        settle_currency="USDT",
+    )
+    result = GateOrderResult.build(
+        exchange_order_id=target_order.exchange_order_id,
+        client_text=target_order.client_text,
+        logical_submission_hash=target_order.logical_submission_hash,
+        gate_order_id="812351",
+        venue_state=VenueOrderState.PARTIALLY_FILLED,
+        requested_quantity=Decimal("3"),
+        cumulative_fill=Decimal("1"),
+        order_left=Decimal("2"),
+        quantity_unit=VenueQuantityUnit.CONTRACT,
+        quanto_multiplier=Decimal("0.001"),
+        fills=(fill,),
+        finish_as=None,
+        disposition=GateOrderDisposition.ACCEPTED,
+    )
+
+    await SqlAlchemyOutboxRepository(
+        cast(Any, FakeSessionFactory(session))
+    ).acknowledge(
+        claim,
+        SendResult(result.result_hash, result),
+        now=now,
+    )
+
+    replacement_stops = [
+        row
+        for row in session.added
+        if isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+        and row.leg_id != original_stop_leg.leg_id
+    ]
+    assert len(replacement_stops) == 1
+    assert replacement_stops[0].requested_quantity == Decimal("2")
+    assert protection.protected_quantity == Decimal("2")
+    assert protection.pending_stop_exchange_order_id is not None
+
+
+async def test_stop_cancel_partial_fill_is_merged_and_reprotected() -> None:
+    (
+        envelope,
+        session,
+        intent,
+        protection,
+        _,
+        _,
+        _,
+    ) = await _installed_perpetual_target()
+    now = envelope.preview.created_at + timedelta(seconds=1)
+    stop_leg = next(
+        row
+        for row in session.added
+        if isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+    )
+    stop_order = next(
+        row
+        for row in session.added
+        if isinstance(row, ExchangeOrderRow)
+        and row.leg_id == stop_leg.leg_id
+    )
+    stop_gate_outbox = next(
+        row
+        for row in session.added
+        if isinstance(row, OutboxMessageRow)
+        and row.exchange_order_id == stop_order.exchange_order_id
+    )
+    stop_leg.state = VenueOrderState.WORKING.value
+    stop_order.state = VenueOrderState.WORKING.value
+    stop_order.gate_order_id = "812353"
+    stop_gate_outbox.state = OutboxState.ACKED.value
+    protection.active_stop_exchange_order_id = stop_order.exchange_order_id
+    protection.pending_stop_exchange_order_id = None
+    session.add(
+        _owned(
+            intent_id=intent.intent_id,
+            source_kind="FILL",
+            source_id="942001",
+            quantity=Decimal("3"),
+            now=now,
+        )
+    )
+    await persistence._enqueue_exact_protection_cancel(
+        cast(Any, session),
+        intent=intent,
+        exchange_order_id=stop_order.exchange_order_id,
+        replacement_exchange_order_id=None,
+        now=now,
+    )
+    cancel = next(
+        row
+        for row in session.added
+        if isinstance(row, OutboxMessageRow)
+        and row.kind == OutboxKind.GATE_CANCEL.value
+        and row.exchange_order_id == stop_order.exchange_order_id
+    )
+    cancel.state = OutboxState.UNKNOWN_IN_FLIGHT.value
+    cancel.claim_owner = "stop-cancel-worker"
+    cancel.fencing_token = 1
+    cancel.claim_until = now + timedelta(seconds=30)
+    claim = OutboxClaim(
+        cancel.outbox_id,
+        cancel.claim_owner,
+        cancel.fencing_token,
+        cancel.claim_until,
+    )
+    fill = NormalizedGateFill(
+        gate_trade_id="942002",
+        quantity=Decimal("1"),
+        price=Decimal("89"),
+        fee_amount=Decimal("0.01"),
+        fee_currency="USDT",
+        event_time=Decimal("1784246400.125"),
+        close_quantity=Decimal("1"),
+        settle_currency="USDT",
+    )
+    result = GateOrderResult.build(
+        exchange_order_id=stop_order.exchange_order_id,
+        client_text=stop_order.client_text,
+        logical_submission_hash=stop_order.logical_submission_hash,
+        gate_order_id=stop_order.gate_order_id,
+        venue_state=VenueOrderState.PARTIALLY_FILLED,
+        requested_quantity=Decimal("3"),
+        cumulative_fill=Decimal("1"),
+        order_left=Decimal("2"),
+        quantity_unit=VenueQuantityUnit.CONTRACT,
+        quanto_multiplier=Decimal("0.001"),
+        fills=(fill,),
+        finish_as=None,
+        disposition=GateOrderDisposition.ACCEPTED,
+    )
+
+    await SqlAlchemyOutboxRepository(
+        cast(Any, FakeSessionFactory(session))
+    ).acknowledge(
+        claim,
+        SendResult(result.result_hash, result),
+        now=now,
+    )
+
+    assert cancel.state == OutboxState.ACKED.value
+    assert stop_leg.filled_quantity == Decimal("1")
+    assert await persistence._authoritative_owned_quantity(
+        cast(Any, session),
+        intent_id=intent.intent_id,
+    ) == Decimal("2")
+    assert any(
+        isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+        and row.leg_id != stop_leg.leg_id
+        and row.requested_quantity == Decimal("2")
+        for row in session.added
+    )
+
+
+async def test_stop_cancel_terminal_failure_is_merged_and_rearmed() -> None:
+    (
+        envelope,
+        session,
+        intent,
+        protection,
+        _,
+        _,
+        _,
+    ) = await _installed_perpetual_target()
+    now = envelope.preview.created_at + timedelta(seconds=1)
+    stop_leg = next(
+        row
+        for row in session.added
+        if isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+    )
+    stop_order = next(
+        row
+        for row in session.added
+        if isinstance(row, ExchangeOrderRow)
+        and row.leg_id == stop_leg.leg_id
+    )
+    stop_gate_outbox = next(
+        row
+        for row in session.added
+        if isinstance(row, OutboxMessageRow)
+        and row.exchange_order_id == stop_order.exchange_order_id
+    )
+    stop_leg.state = VenueOrderState.WORKING.value
+    stop_order.state = VenueOrderState.WORKING.value
+    stop_order.gate_order_id = "812354"
+    stop_gate_outbox.state = OutboxState.ACKED.value
+    protection.active_stop_exchange_order_id = stop_order.exchange_order_id
+    protection.pending_stop_exchange_order_id = None
+    session.add(
+        _owned(
+            intent_id=intent.intent_id,
+            source_kind="FILL",
+            source_id="942003",
+            quantity=Decimal("3"),
+            now=now,
+        )
+    )
+    await persistence._enqueue_exact_protection_cancel(
+        cast(Any, session),
+        intent=intent,
+        exchange_order_id=stop_order.exchange_order_id,
+        replacement_exchange_order_id=None,
+        now=now,
+    )
+    cancel = next(
+        row
+        for row in session.added
+        if isinstance(row, OutboxMessageRow)
+        and row.kind == OutboxKind.GATE_CANCEL.value
+        and row.exchange_order_id == stop_order.exchange_order_id
+    )
+    cancel.state = OutboxState.UNKNOWN_IN_FLIGHT.value
+    cancel.claim_owner = "stop-cancel-worker"
+    cancel.fencing_token = 1
+    cancel.claim_until = now + timedelta(seconds=30)
+    claim = OutboxClaim(
+        cancel.outbox_id,
+        cancel.claim_owner,
+        cancel.fencing_token,
+        cancel.claim_until,
+    )
+    result = GateOrderResult.build(
+        exchange_order_id=stop_order.exchange_order_id,
+        client_text=stop_order.client_text,
+        logical_submission_hash=stop_order.logical_submission_hash,
+        gate_order_id=stop_order.gate_order_id,
+        venue_state=VenueOrderState.FAILED,
+        requested_quantity=Decimal("3"),
+        cumulative_fill=Decimal(0),
+        order_left=Decimal("3"),
+        quantity_unit=VenueQuantityUnit.CONTRACT,
+        quanto_multiplier=Decimal("0.001"),
+        fills=(),
+        finish_as="failed",
+        disposition=GateOrderDisposition.REJECTED,
+    )
+
+    await SqlAlchemyOutboxRepository(
+        cast(Any, FakeSessionFactory(session))
+    ).acknowledge(
+        claim,
+        SendResult(result.result_hash, result),
+        now=now,
+    )
+
+    assert cancel.state == OutboxState.ACKED.value
+    assert stop_order.state == VenueOrderState.FAILED.value
+    assert any(
+        isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+        and row.leg_id != stop_leg.leg_id
+        and row.requested_quantity == Decimal("3")
+        for row in session.added
+    )
+    assert protection.pending_stop_exchange_order_id is not None
+    control = cast(ExecutionControlRow, session.control)
+    assert control.state == ExecutionControlState.LATCHED_CRITICAL.value
+    assert control.reason == "stop_residual_not_closed"
+    assert intent.state == "LATCHED_CRITICAL"
+
+
+async def test_stop_terminal_partial_failure_rearms_and_latches_critical() -> None:
+    (
+        envelope,
+        session,
+        intent,
+        protection,
+        _,
+        _,
+        _,
+    ) = await _installed_perpetual_target()
+    now = envelope.preview.created_at + timedelta(seconds=1)
+    stop_leg = next(
+        row
+        for row in session.added
+        if isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+    )
+    stop_order = next(
+        row
+        for row in session.added
+        if isinstance(row, ExchangeOrderRow)
+        and row.leg_id == stop_leg.leg_id
+    )
+    stop_order.gate_order_id = "812355"
+    protection.pending_stop_exchange_order_id = stop_order.exchange_order_id
+    session.add(
+        _owned(
+            intent_id=intent.intent_id,
+            source_kind="FILL",
+            source_id="942004",
+            quantity=Decimal("3"),
+            now=now,
+        )
+    )
+    fill = NormalizedGateFill(
+        gate_trade_id="942005",
+        quantity=Decimal("1"),
+        price=Decimal("89"),
+        fee_amount=Decimal("0.01"),
+        fee_currency="USDT",
+        event_time=Decimal("1784246400.125"),
+        close_quantity=Decimal("1"),
+        settle_currency="USDT",
+    )
+    result = GateOrderResult.build(
+        exchange_order_id=stop_order.exchange_order_id,
+        client_text=stop_order.client_text,
+        logical_submission_hash=stop_order.logical_submission_hash,
+        gate_order_id=stop_order.gate_order_id,
+        venue_state=VenueOrderState.FAILED,
+        requested_quantity=Decimal("3"),
+        cumulative_fill=Decimal("1"),
+        order_left=Decimal("2"),
+        quantity_unit=VenueQuantityUnit.CONTRACT,
+        quanto_multiplier=Decimal("0.001"),
+        fills=(fill,),
+        finish_as="ioc",
+        disposition=GateOrderDisposition.ACCEPTED,
+    )
+
+    await persistence._persist_gate_result(
+        cast(Any, session),
+        intent=intent,
+        order=stop_order,
+        leg=stop_leg,
+        result=result,
+        now=now,
+    )
+
+    control = cast(ExecutionControlRow, session.control)
+    assert control.state == ExecutionControlState.LATCHED_CRITICAL.value
+    assert control.reason == "stop_residual_not_closed"
+    assert intent.state == "LATCHED_CRITICAL"
+    assert protection.protected_quantity == Decimal("2")
+    assert any(
+        isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+        and row.leg_id != stop_leg.leg_id
+        and row.requested_quantity == Decimal("2")
+        for row in session.added
+    )
+
+
+async def test_terminal_pending_stop_clears_pointer() -> None:
+    (
+        envelope,
+        session,
+        _,
+        protection,
+        _,
+        _,
+        _,
+    ) = await _installed_perpetual_target()
+    stop_leg = next(
+        row
+        for row in session.added
+        if isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+    )
+    stop_order = next(
+        row
+        for row in session.added
+        if isinstance(row, ExchangeOrderRow)
+        and row.leg_id == stop_leg.leg_id
+    )
+    protection.pending_stop_exchange_order_id = stop_order.exchange_order_id
+
+    await persistence._activate_pending_stop_if_working(
+        cast(Any, session),
+        order=stop_order,
+        venue_state=VenueOrderState.CANCELLED,
+        now=envelope.preview.created_at,
+    )
+
+    assert protection.pending_stop_exchange_order_id is None
+
+
+async def test_definitive_target_rejection_pauses_without_revision_churn() -> None:
     (
         envelope,
         session,
@@ -851,9 +1383,14 @@ async def test_definitive_target_rejection_rebuilds_without_reconciliation() -> 
         and row.exchange_order_id == target_order.exchange_order_id
         for row in session.added
     )
-    assert protection.target_revision == 2
-    assert protection.target_state == "CREATING"
+    assert intent.state == "PAUSED"
+    assert protection.target_revision == 1
+    assert protection.target_state == "DRAINING"
     assert protection.target_sized_quantity == Decimal("3")
+    assert not any(
+        isinstance(row, OrderLegRow) and row.target_revision == 2
+        for row in session.added
+    )
 
 
 async def test_legacy_spot_drain_closes_without_recreating_target() -> None:
@@ -951,4 +1488,294 @@ async def test_dispatcher_poll_resumes_legacy_spot_drain_after_restart() -> None
     assert not any(
         isinstance(row, OrderLegRow) and row.target_revision == 2
         for row in session.added
+    )
+
+
+async def test_stop_rejection_latches_account_and_preserves_protection_lane() -> None:
+    (
+        envelope,
+        session,
+        intent,
+        protection,
+        _,
+        _,
+        target_outbox,
+    ) = await _installed_perpetual_target()
+    now = envelope.preview.created_at + timedelta(seconds=1)
+    stop_leg = next(
+        row
+        for row in session.added
+        if isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+    )
+    stop_order = next(
+        row
+        for row in session.added
+        if isinstance(row, ExchangeOrderRow)
+        and row.leg_id == stop_leg.leg_id
+    )
+    stop_outbox = next(
+        row
+        for row in session.added
+        if isinstance(row, OutboxMessageRow)
+        and row.exchange_order_id == stop_order.exchange_order_id
+    )
+    reservation = _active_reservation(envelope, state="SUBMITTED")
+    reservation.intent_id = intent.intent_id
+    session.reservation = reservation
+    session.add(reservation)
+    intent.state = "WORKING"
+    protection.pending_stop_exchange_order_id = stop_order.exchange_order_id
+    protection.state = "PENDING_STOP"
+    stop_leg.state = "SUBMITTING"
+    stop_order.state = "UNKNOWN_IN_FLIGHT"
+    stop_outbox.state = OutboxState.UNKNOWN_IN_FLIGHT.value
+    stop_outbox.claim_owner = "stop-worker"
+    stop_outbox.fencing_token = 1
+    stop_outbox.claim_until = now + timedelta(seconds=30)
+    session.add(
+        _owned(
+            intent_id=intent.intent_id,
+            source_kind="FILL",
+            source_id="943001",
+            quantity=Decimal("3"),
+            now=now,
+        )
+    )
+    exposure = persistence._outbox_row(
+        OutboxMessage.pending(
+            outbox_id=str(uuid5(NAMESPACE_URL, "money-pipe:test:blocked-entry")),
+            intent_id=intent.intent_id,
+            idempotency_key="blocked-entry-after-stop-rejection",
+            kind=OutboxKind.GATE_ORDER,
+            payload_ref=envelope.payload_ref,
+            exposure_increasing=True,
+            authority=envelope.authority,
+            created_at=now,
+            next_retry_at=now,
+            submission_sequence=99,
+        )
+    )
+    session.add(exposure)
+    claim = OutboxClaim(
+        stop_outbox.outbox_id,
+        stop_outbox.claim_owner,
+        stop_outbox.fencing_token,
+        stop_outbox.claim_until,
+    )
+    result = GateOrderResult.build(
+        exchange_order_id=stop_order.exchange_order_id,
+        client_text=stop_order.client_text,
+        logical_submission_hash=stop_order.logical_submission_hash,
+        gate_order_id=None,
+        venue_state=GateVenueState.FAILED,
+        requested_quantity=stop_order.requested_venue_quantity,
+        cumulative_fill=Decimal(0),
+        order_left=stop_order.requested_venue_quantity,
+        quantity_unit=VenueQuantityUnit.CONTRACT,
+        quanto_multiplier=Decimal("0.001"),
+        fills=(),
+        finish_as=None,
+        disposition=GateOrderDisposition.REJECTED,
+    )
+
+    await SqlAlchemyOutboxRepository(
+        cast(Any, FakeSessionFactory(session))
+    ).reject_definitively(
+        claim,
+        SendResult(result.result_hash, result),
+        now=now,
+    )
+
+    control = cast(ExecutionControlRow, session.control)
+    assert control.state == ExecutionControlState.LATCHED_CRITICAL.value
+    assert control.reason == "stop_order_rejected"
+    assert intent.state == "LATCHED_CRITICAL"
+    assert exposure.state == OutboxState.POISON.value
+    assert target_outbox.state == OutboxState.ACKED.value
+    incidents = [
+        row for row in session.added if isinstance(row, ExecutionIncidentRow)
+    ]
+    assert [row.reason for row in incidents] == ["stop_order_rejected"]
+    assert control.incident_epoch == 1
+
+
+async def test_negative_owned_ledger_latches_critical_without_clamping() -> None:
+    (
+        envelope,
+        session,
+        intent,
+        protection,
+        target_leg,
+        target_order,
+        target_outbox,
+    ) = await _installed_perpetual_target()
+    now = envelope.preview.created_at + timedelta(seconds=1)
+    claim = _claim_target_create(
+        envelope=envelope,
+        session=session,
+        intent=intent,
+        protection=protection,
+        target_leg=target_leg,
+        target_order=target_order,
+        target_outbox=target_outbox,
+        now=now,
+    )
+    session.add(
+        _owned(
+            intent_id=intent.intent_id,
+            source_kind="FILL",
+            source_id="950001",
+            quantity=Decimal("1"),
+            now=now,
+        )
+    )
+    fill = NormalizedGateFill(
+        gate_trade_id="950002",
+        quantity=Decimal("2"),
+        price=Decimal("110"),
+        fee_amount=Decimal("0.01"),
+        fee_currency="USDT",
+        event_time=Decimal("1784246400.125"),
+        close_quantity=Decimal("2"),
+        settle_currency="USDT",
+    )
+    result = GateOrderResult.build(
+        exchange_order_id=target_order.exchange_order_id,
+        client_text=target_order.client_text,
+        logical_submission_hash=target_order.logical_submission_hash,
+        gate_order_id="812352",
+        venue_state=VenueOrderState.PARTIALLY_FILLED,
+        requested_quantity=Decimal("3"),
+        cumulative_fill=Decimal("2"),
+        order_left=Decimal("1"),
+        quantity_unit=VenueQuantityUnit.CONTRACT,
+        quanto_multiplier=Decimal("0.001"),
+        fills=(fill,),
+        finish_as=None,
+        disposition=GateOrderDisposition.ACCEPTED,
+    )
+
+    await SqlAlchemyOutboxRepository(
+        cast(Any, FakeSessionFactory(session))
+    ).acknowledge(
+        claim,
+        SendResult(result.result_hash, result),
+        now=now,
+    )
+
+    assert await persistence._authoritative_owned_quantity(
+        cast(Any, session),
+        intent_id=intent.intent_id,
+    ) == Decimal("-1")
+    control = cast(ExecutionControlRow, session.control)
+    assert control.state == ExecutionControlState.LATCHED_CRITICAL.value
+    assert control.reason == "negative_owned_quantity"
+    assert intent.state == "LATCHED_CRITICAL"
+
+
+async def test_protection_send_fence_caps_close_to_current_owned_quantity() -> None:
+    (
+        envelope,
+        session,
+        intent,
+        _,
+        _,
+        _,
+        _,
+    ) = await _installed_perpetual_target()
+    stop_leg = next(
+        row
+        for row in session.added
+        if isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+    )
+    stop_order = next(
+        row
+        for row in session.added
+        if isinstance(row, ExchangeOrderRow)
+        and row.leg_id == stop_leg.leg_id
+    )
+    stop_outbox = next(
+        row
+        for row in session.added
+        if isinstance(row, OutboxMessageRow)
+        and row.exchange_order_id == stop_order.exchange_order_id
+    )
+    session.add(
+        _owned(
+            intent_id=intent.intent_id,
+            source_kind="FILL",
+            source_id="960001",
+            quantity=Decimal("2"),
+            now=envelope.preview.created_at,
+        )
+    )
+
+    assert not await persistence._protection_send_fence_allows(
+        cast(Any, session),
+        stop_outbox,
+    )
+    stop_order.requested_venue_quantity = Decimal("2")
+    stop_leg.requested_quantity = Decimal("2")
+    assert await persistence._protection_send_fence_allows(
+        cast(Any, session),
+        stop_outbox,
+    )
+    stop_order.action = "OPEN"
+    assert not await persistence._protection_send_fence_allows(
+        cast(Any, session),
+        stop_outbox,
+    )
+
+
+async def test_perpetual_stop_and_targets_share_reduce_only_owned_cap() -> None:
+    (
+        envelope,
+        session,
+        intent,
+        _,
+        target_leg,
+        target_order,
+        target_outbox,
+    ) = await _installed_perpetual_target()
+    stop_leg = next(
+        row
+        for row in session.added
+        if isinstance(row, OrderLegRow)
+        and row.leg_type == OrderLegType.STOP.value
+    )
+    stop_order = next(
+        row
+        for row in session.added
+        if isinstance(row, ExchangeOrderRow)
+        and row.leg_id == stop_leg.leg_id
+    )
+    stop_outbox = next(
+        row
+        for row in session.added
+        if isinstance(row, OutboxMessageRow)
+        and row.exchange_order_id == stop_order.exchange_order_id
+    )
+    session.add(
+        _owned(
+            intent_id=intent.intent_id,
+            source_kind="FILL",
+            source_id="960002",
+            quantity=Decimal("3"),
+            now=envelope.preview.created_at,
+        )
+    )
+
+    assert stop_order.action == "CLOSE"
+    assert target_order.action == "CLOSE"
+    assert stop_leg.requested_quantity == Decimal("3")
+    assert target_leg.requested_quantity == Decimal("3")
+    assert await persistence._protection_send_fence_allows(
+        cast(Any, session),
+        stop_outbox,
+    )
+    assert await persistence._protection_send_fence_allows(
+        cast(Any, session),
+        target_outbox,
     )
