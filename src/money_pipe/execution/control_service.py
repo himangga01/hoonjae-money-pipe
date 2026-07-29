@@ -150,7 +150,9 @@ class DurableControlActionWriter(Protocol):
         quantity: Decimal,
         *,
         incident_epoch: int,
-    ) -> None: ...
+        idempotency_key: str,
+        action_ref: str,
+    ) -> str: ...
 
 
 class ControlService:
@@ -338,15 +340,19 @@ class ControlService:
                 raise ControlServiceError("control_snapshot_changed")
             if snapshot.orphaned or not snapshot.reconciled:
                 raise ControlServiceError("authoritative_reconciliation_required")
-            if preview.action in {
-                ControlAction.RESUME,
-                ControlAction.EMERGENCY_FLATTEN,
-            }:
+            verified_flatten_step_up: ControlStepUpEvidence | None = None
+            if preview.action is ControlAction.RESUME:
                 await self._require_step_up(
                     preview,
                     step_up,
                     now=now,
                     callback_ref=callback_ref,
+                )
+            elif preview.action is ControlAction.EMERGENCY_FLATTEN:
+                verified_flatten_step_up = self._verify_step_up_binding(
+                    preview,
+                    step_up,
+                    now=now,
                 )
 
             cancelled: tuple[str, ...] = ()
@@ -370,11 +376,24 @@ class ControlService:
             }:
                 if preview.quantity > snapshot.owned_quantity:
                     raise ControlServiceError("close_exceeds_authoritative_owned")
-                await self._action_writer.fenced_close(
+                idempotency_key, action_ref = _control_action_identity(preview)
+                persisted_action_ref = await self._action_writer.fenced_close(
                     preview.target_ref,
                     preview.quantity,
                     incident_epoch=self._control.incident_epoch,
+                    idempotency_key=idempotency_key,
+                    action_ref=action_ref,
                 )
+                if persisted_action_ref != action_ref:
+                    raise ControlServiceError("durable_control_action_receipt_required")
+                if preview.action is ControlAction.EMERGENCY_FLATTEN:
+                    if verified_flatten_step_up is None:
+                        raise ControlServiceError("control_step_up_required")
+                    await self._consume_verified_step_up(
+                        preview,
+                        verified_flatten_step_up,
+                        callback_ref=callback_ref,
+                    )
                 close_quantity = preview.quantity
             elif preview.action is ControlAction.RESUME:
                 if self._control.state is not ExecutionControlState.PAUSE_NEW_EXPOSURE:
@@ -434,6 +453,63 @@ class ControlService:
             )
         except CommandError as error:
             raise ControlServiceError(str(error)) from None
+
+    def _verify_step_up_binding(
+        self,
+        preview: ControlPreview,
+        step_up: ControlStepUpEvidence | None,
+        *,
+        now: datetime,
+    ) -> ControlStepUpEvidence:
+        if step_up is None:
+            raise ControlServiceError("control_step_up_required")
+        authority = self._step_up_authority
+        if authority is None:
+            raise ControlServiceError("durable_control_step_up_required")
+        try:
+            return authority.verify_binding(
+                step_up,
+                challenge_ref=preview.preview_ref,
+                incident_epoch=preview.incident_epoch,
+                audit_head=preview.audit_head,
+                event_watermark=preview.event_watermark,
+                issued_at=preview.issued_at,
+                expires_at=preview.expires_at,
+                now=now,
+            )
+        except CommandError as error:
+            raise ControlServiceError(str(error)) from None
+
+    async def _consume_verified_step_up(
+        self,
+        preview: ControlPreview,
+        step_up: ControlStepUpEvidence,
+        *,
+        callback_ref: str,
+    ) -> None:
+        authority = self._step_up_authority
+        if authority is None:
+            raise ControlServiceError("durable_control_step_up_required")
+        try:
+            await authority.consume_verified(
+                step_up,
+                callback_ref=callback_ref,
+                operation=preview.action.value,
+            )
+        except CommandError as error:
+            raise ControlServiceError(str(error)) from None
+
+
+def _control_action_identity(preview: ControlPreview) -> tuple[str, str]:
+    digest = hashlib.sha256(
+        (
+            "CONTROL_ACTION_V1|"
+            + preview.action.value
+            + "|"
+            + preview.preview_ref
+        ).encode("ascii")
+    ).hexdigest()
+    return "control-action-" + digest, "sha256:" + digest
 
 
 def _nonnegative_decimal(value: Decimal) -> None:

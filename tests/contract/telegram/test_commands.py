@@ -11,6 +11,8 @@ from money_pipe.control.telegram.commands import (
     CommandChallengeBook,
     CommandClass,
     CommandError,
+    ControlStepUpEvidence,
+    DurableControlStepUpAuthority,
     TelegramCommandName,
     create_control_step_up_evidence_pair,
     parse_command,
@@ -19,6 +21,21 @@ from money_pipe.control.telegram.commands import (
 pytestmark = pytest.mark.contract
 
 NOW = datetime(2026, 7, 29, 2, 0, tzinfo=UTC)
+
+
+class _RecordingStepUpConsumer:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, str]] = []
+
+    async def consume_once(
+        self,
+        evidence: ControlStepUpEvidence,
+        *,
+        callback_ref: str,
+        operation: str,
+    ) -> bool:
+        self.calls.append((evidence.challenge_ref, callback_ref, operation))
+        return True
 
 
 @pytest.mark.parametrize(
@@ -183,3 +200,45 @@ def test_resume_requires_fresh_totp_bound_to_audit_head_watermark_and_incident_e
         ),
     )
     assert consumed.command.name is TelegramCommandName.RESUME
+
+
+async def test_durable_step_up_binding_can_be_verified_before_consumption() -> None:
+    evidence_pair = create_control_step_up_evidence_pair()
+    consumer = _RecordingStepUpConsumer()
+    authority = DurableControlStepUpAuthority(
+        verifier=evidence_pair.verifier,
+        consumer=consumer,
+    )
+    challenge_ref = "sha256:" + "d" * 64
+    evidence = evidence_pair.issuer.issue(
+        challenge_ref=challenge_ref,
+        incident_epoch=11,
+        audit_head="sha256:" + "e" * 64,
+        event_watermark="sha256:" + "f" * 64,
+        verified_at=NOW,
+    )
+
+    verified = authority.verify_binding(
+        evidence,
+        challenge_ref=challenge_ref,
+        incident_epoch=11,
+        audit_head="sha256:" + "e" * 64,
+        event_watermark="sha256:" + "f" * 64,
+        issued_at=NOW,
+        expires_at=NOW + timedelta(seconds=60),
+        now=NOW,
+    )
+
+    assert verified is evidence
+    assert consumer.calls == []
+
+    consumed = await authority.consume_verified(
+        verified,
+        callback_ref="callback-split-step-up",
+        operation="EMERGENCY_FLATTEN",
+    )
+
+    assert consumed is evidence
+    assert consumer.calls == [
+        (challenge_ref, "callback-split-step-up", "EMERGENCY_FLATTEN")
+    ]

@@ -69,6 +69,8 @@ class RecordingActionWriter:
     def __init__(self) -> None:
         self.cancelled: list[tuple[str, ...]] = []
         self.closes: list[tuple[str, Decimal, int]] = []
+        self.close_identities: list[tuple[str, str]] = []
+        self._close_by_action_ref: dict[str, tuple[str, Decimal, int, str]] = {}
 
     async def cancel_orders(
         self,
@@ -84,8 +86,19 @@ class RecordingActionWriter:
         quantity: Decimal,
         *,
         incident_epoch: int,
-    ) -> None:
+        idempotency_key: str,
+        action_ref: str,
+    ) -> str:
+        payload = (target_ref, quantity, incident_epoch, idempotency_key)
+        existing = self._close_by_action_ref.get(action_ref)
+        if existing is not None:
+            if existing != payload:
+                raise AssertionError("control action identity conflict")
+            return action_ref
+        self._close_by_action_ref[action_ref] = payload
         self.closes.append((target_ref, quantity, incident_epoch))
+        self.close_identities.append((idempotency_key, action_ref))
+        return action_ref
 
 
 class MutableClock:
@@ -117,6 +130,28 @@ class _DurableStepUpConsumer:
         self.consumed_challenges.add(evidence.challenge_ref)
         self.consumed_callbacks.add(callback_ref)
         return True
+
+
+class _FailOnceDurableStepUpConsumer(_DurableStepUpConsumer):
+    def __init__(self) -> None:
+        super().__init__()
+        self.attempts = 0
+
+    async def consume_once(
+        self,
+        evidence: ControlStepUpEvidence,
+        *,
+        callback_ref: str,
+        operation: str,
+    ) -> bool:
+        self.attempts += 1
+        if self.attempts == 1:
+            raise OSError("simulated durable consume outage")
+        return await super().consume_once(
+            evidence,
+            callback_ref=callback_ref,
+            operation=operation,
+        )
 
 
 def _control() -> ExecutionControl:
@@ -446,3 +481,81 @@ async def test_resume_fails_closed_without_durable_step_up_consumer() -> None:
             callback_ref="callback-without-durable-step-up",
             step_up=evidence,
         )
+
+
+async def test_emergency_flatten_is_durable_before_step_up_consume_and_retry_idempotent() -> None:
+    reader = MutableSnapshotReader(
+        AuthoritativeControlSnapshot(
+            snapshot_ref=_sha("flatten-retry-snapshot"),
+            environment="TESTNET",
+            hashed_account=HASHED_ACCOUNT,
+            owned_quantity=D("0.75"),
+            orders=(),
+            orphaned=False,
+            reconciled=True,
+            audit_head=_sha("flatten-retry-audit"),
+            event_watermark=_sha("flatten-retry-watermark"),
+            captured_at=NOW,
+        )
+    )
+    writer = RecordingActionWriter()
+    consumer = _FailOnceDurableStepUpConsumer()
+    evidence_pair = create_control_step_up_evidence_pair()
+    service = ControlService(
+        control=_control(),
+        snapshot_reader=reader,
+        action_writer=writer,
+        clock=lambda: NOW,
+        step_up_authority=DurableControlStepUpAuthority(
+            verifier=evidence_pair.verifier,
+            consumer=consumer,
+        ),
+    )
+    preview = await service.prepare(
+        action=ControlAction.EMERGENCY_FLATTEN,
+        target_ref="account-position",
+        quantity=D("0.75"),
+        impact="emergency_flatten_owned_exposure",
+    )
+    evidence = evidence_pair.issuer.issue(
+        challenge_ref=preview.preview_ref,
+        incident_epoch=preview.incident_epoch,
+        audit_head=preview.audit_head,
+        event_watermark=preview.event_watermark,
+        verified_at=NOW,
+    )
+
+    with pytest.raises(
+        ControlServiceError,
+        match="durable_control_step_up_unavailable",
+    ):
+        await service.confirm(
+            preview.preview_ref,
+            callback_ref="callback-flatten-retry",
+            step_up=evidence,
+        )
+
+    assert writer.closes == [("account-position", D("0.75"), 0)]
+    assert consumer.consumed_challenges == set()
+    assert consumer.consumed_callbacks == set()
+
+    result = await service.confirm(
+        preview.preview_ref,
+        callback_ref="callback-flatten-retry",
+        step_up=evidence,
+    )
+
+    digest = hashlib.sha256(
+        (
+            "CONTROL_ACTION_V1|EMERGENCY_FLATTEN|"
+            + preview.preview_ref
+        ).encode("ascii")
+    ).hexdigest()
+    assert result.close_quantity == D("0.75")
+    assert writer.closes == [("account-position", D("0.75"), 0)]
+    assert writer.close_identities == [
+        ("control-action-" + digest, "sha256:" + digest)
+    ]
+    assert consumer.consumed_challenges == {preview.preview_ref}
+    assert consumer.consumed_callbacks == {"callback-flatten-retry"}
+    assert consumer.attempts == 2

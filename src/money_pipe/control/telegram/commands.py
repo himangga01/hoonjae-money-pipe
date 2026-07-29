@@ -228,7 +228,7 @@ class DurableControlStepUpConsumer(Protocol):
 
 
 class DurableControlStepUpAuthority:
-    """Verify trusted evidence and consume it before any control mutation."""
+    """Verify trusted evidence and durably consume it at the caller's safety boundary."""
 
     __slots__ = ("_consumer", "_verifier")
 
@@ -245,7 +245,7 @@ class DurableControlStepUpAuthority:
         self._verifier = verifier
         self._consumer = consumer
 
-    async def verify_and_consume(
+    def verify_binding(
         self,
         evidence: object,
         *,
@@ -256,8 +256,6 @@ class DurableControlStepUpAuthority:
         issued_at: datetime,
         expires_at: datetime,
         now: datetime,
-        callback_ref: str,
-        operation: str,
     ) -> ControlStepUpEvidence:
         verified = self._verifier.verify(evidence)
         current = ensure_utc(now)
@@ -271,6 +269,16 @@ class DurableControlStepUpAuthority:
             or verified.verified_at > current
         ):
             raise CommandError("control_step_up_binding_mismatch")
+        return verified
+
+    async def consume_verified(
+        self,
+        evidence: object,
+        *,
+        callback_ref: str,
+        operation: str,
+    ) -> ControlStepUpEvidence:
+        verified = self._verifier.verify(evidence)
         if (
             not isinstance(callback_ref, str)
             or not callback_ref
@@ -289,6 +297,36 @@ class DurableControlStepUpAuthority:
         if consumed is not True:
             raise CommandError("control_step_up_replayed")
         return verified
+
+    async def verify_and_consume(
+        self,
+        evidence: object,
+        *,
+        challenge_ref: str,
+        incident_epoch: int,
+        audit_head: str,
+        event_watermark: str,
+        issued_at: datetime,
+        expires_at: datetime,
+        now: datetime,
+        callback_ref: str,
+        operation: str,
+    ) -> ControlStepUpEvidence:
+        verified = self.verify_binding(
+            evidence,
+            challenge_ref=challenge_ref,
+            incident_epoch=incident_epoch,
+            audit_head=audit_head,
+            event_watermark=event_watermark,
+            issued_at=issued_at,
+            expires_at=expires_at,
+            now=now,
+        )
+        return await self.consume_verified(
+            verified,
+            callback_ref=callback_ref,
+            operation=operation,
+        )
 
 
 @dataclass(frozen=True, slots=True)
