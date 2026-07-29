@@ -62,6 +62,7 @@ def test_0004_persists_promotion_evidence_and_scheduler_desired_state() -> None:
     assert 'revision = "0004_durable_promotion_authority"' in migration
     assert 'down_revision = "0003_target_replacement"' in migration
     expected = {
+        "holdout_consumption",
         "promotion_security_state",
         "promotion_evidence_snapshot",
         "durable_promotion_decision",

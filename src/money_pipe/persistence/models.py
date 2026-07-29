@@ -1013,6 +1013,33 @@ class PromotionSecurityStateRow(Base):
     )
 
 
+class HoldoutConsumptionRow(Base):
+    """Append-only one-time holdout reveal bound to all promotion identities."""
+
+    __tablename__ = "holdout_consumption"
+
+    evaluation_id: Mapped[str] = mapped_column(HASH, primary_key=True)
+    holdout_start: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    holdout_end: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    candidate_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    risk_policy_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    completed_trades: Mapped[int] = mapped_column(Integer, nullable=False)
+    minimum_trades: Mapped[int] = mapped_column(Integer, nullable=False)
+    receipt_hash: Mapped[str] = mapped_column(HASH, nullable=False, unique=True)
+    consumed_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "holdout_end > holdout_start",
+            name="positive_holdout_range",
+        ),
+        CheckConstraint(
+            "minimum_trades > 0 AND completed_trades >= minimum_trades",
+            name="completed_trade_minimum",
+        ),
+    )
+
+
 class DurablePromotionDecisionRow(Base):
     """Full content-addressed decision bound to its evidence snapshot."""
 
@@ -1289,6 +1316,7 @@ CORE_TABLE_NAMES = frozenset(
         "exchange_order_update",
         "exit_attempt",
         "fill",
+        "holdout_consumption",
         "manual_confirmation",
         "order_intent",
         "order_leg",

@@ -9,6 +9,27 @@ depends_on = None
 
 UPGRADE_SQL = (
     """
+    CREATE TABLE holdout_consumption (
+        evaluation_id VARCHAR(71) NOT NULL,
+        holdout_start TIMESTAMP WITH TIME ZONE NOT NULL,
+        holdout_end TIMESTAMP WITH TIME ZONE NOT NULL,
+        candidate_hash VARCHAR(71) NOT NULL,
+        risk_policy_hash VARCHAR(71) NOT NULL,
+        completed_trades INTEGER NOT NULL,
+        minimum_trades INTEGER NOT NULL,
+        receipt_hash VARCHAR(71) NOT NULL,
+        consumed_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        CONSTRAINT pk_holdout_consumption PRIMARY KEY (evaluation_id),
+        CONSTRAINT uq_holdout_consumption_receipt UNIQUE (receipt_hash),
+        CONSTRAINT ck_holdout_consumption_positive_range
+            CHECK (holdout_end > holdout_start),
+        CONSTRAINT ck_holdout_consumption_trade_minimum
+            CHECK (
+                minimum_trades > 0 AND completed_trades >= minimum_trades
+            )
+    )
+    """,
+    """
     CREATE TABLE promotion_security_state (
         promotion_security_state_id UUID NOT NULL,
         environment VARCHAR(16) NOT NULL,
@@ -165,6 +186,7 @@ DOWNGRADE_TABLES = (
     "durable_promotion_decision",
     "promotion_evidence_snapshot",
     "promotion_security_state",
+    "holdout_consumption",
 )
 
 
