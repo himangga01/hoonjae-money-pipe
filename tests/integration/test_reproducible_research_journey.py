@@ -18,7 +18,9 @@ from money_pipe.research.manifest import (
 from money_pipe.research.score import HardGateMetrics, ScoreInputs
 from money_pipe.research.service import ResearchRunRequest, ReproducibleResearchService
 from money_pipe.research.splits import (
+    HoldoutState,
     OfflineInMemoryHoldoutConsumptionStore,
+    bind_holdout_receipt,
     build_research_plan,
 )
 from money_pipe.research.trials import TrialDefinition, TrialRegistry
@@ -243,6 +245,46 @@ def test_scorecard_rejects_a_tampered_holdout_receipt_hash() -> None:
 
     with pytest.raises(ManifestError, match="canonical_holdout_receipt_required"):
         replace(result.scorecard, holdout_receipt=tampered_receipt)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    (
+        {"completed_trades": 29, "minimum_trades": 30},
+        {"state": HoldoutState.CONSUMED},
+    ),
+)
+def test_scorecard_rejects_rehashed_holdout_receipt_with_invalid_invariants(
+    mutation: dict[str, object],
+) -> None:
+    result = ReproducibleResearchService().run(_request())
+    receipt = replace(result.scorecard.holdout_receipt, **mutation)
+    forged = bind_holdout_receipt(
+        receipt,
+        evaluation_id=receipt.evaluation_id or "",
+        dataset_id=receipt.dataset_id or "",
+        risk_policy_hash=receipt.risk_policy_hash or "",
+        minimum_trades=receipt.minimum_trades or 0,
+    )
+
+    with pytest.raises(ManifestError, match="canonical_holdout_receipt_required"):
+        replace(result.scorecard, holdout_receipt=forged)
+
+
+def test_scorecard_rejects_holdout_trade_count_that_disagrees_with_hard_gates() -> None:
+    result = ReproducibleResearchService().run(_request())
+    receipt = result.scorecard.holdout_receipt
+    changed = replace(receipt, completed_trades=31)
+    rebound = bind_holdout_receipt(
+        changed,
+        evaluation_id=changed.evaluation_id or "",
+        dataset_id=changed.dataset_id or "",
+        risk_policy_hash=changed.risk_policy_hash or "",
+        minimum_trades=changed.minimum_trades or 0,
+    )
+
+    with pytest.raises(ManifestError, match="holdout_hard_gate_binding_mismatch"):
+        replace(result.scorecard, holdout_receipt=rebound)
 
 
 def test_holdout_reuse_and_incomplete_registry_fail_closed() -> None:

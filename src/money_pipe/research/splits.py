@@ -275,10 +275,17 @@ def verify_holdout_receipt(receipt: HoldoutReceipt) -> None:
     """Recompute every receipt binding before it can enter promotion evidence."""
     if (
         not isinstance(receipt, HoldoutReceipt)
+        or receipt.state is not HoldoutState.REVEALED
+        or isinstance(receipt.completed_trades, bool)
+        or not isinstance(receipt.completed_trades, int)
         or receipt.dataset_id is None
         or receipt.evaluation_id is None
         or receipt.risk_policy_hash is None
         or receipt.minimum_trades is None
+        or isinstance(receipt.minimum_trades, bool)
+        or not isinstance(receipt.minimum_trades, int)
+        or receipt.minimum_trades <= 0
+        or receipt.completed_trades < receipt.minimum_trades
         or receipt.receipt_hash is None
         or receipt.source_type != "HOLDOUT_CONSUMPTION_V2"
     ):

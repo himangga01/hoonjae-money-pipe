@@ -81,6 +81,11 @@ class ResearchScorecard:
             )
         ):
             raise ManifestError("canonical_holdout_receipt_required")
+        if (
+            self.holdout_receipt.completed_trades
+            != self.hard_gate_metrics.holdout_completed_trades
+        ):
+            raise ManifestError("holdout_hard_gate_binding_mismatch")
         if not isinstance(self.promotion_eligible, bool):
             raise ManifestError("promotion_eligibility_required")
         if self.promotion_eligible != (not self.failures):
