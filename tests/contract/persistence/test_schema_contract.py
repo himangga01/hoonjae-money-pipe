@@ -55,6 +55,25 @@ def test_manual_execution_safety_tables_are_durable_model_contracts() -> None:
     } <= set(Base.metadata.tables)
 
 
+def test_0004_persists_promotion_evidence_and_scheduler_desired_state() -> None:
+    revision = MIGRATIONS / "0004_durable_promotion_authority.py"
+    assert revision.exists()
+    migration = revision.read_text(encoding="utf-8")
+    assert 'revision = "0004_durable_promotion_authority"' in migration
+    assert 'down_revision = "0003_target_replacement"' in migration
+    expected = {
+        "promotion_evidence_snapshot",
+        "durable_promotion_decision",
+        "automation_activation",
+        "automation_transition",
+        "automation_lifecycle",
+        "automation_desired_state",
+    }
+    assert expected <= set(Base.metadata.tables)
+    for table_name in expected:
+        assert f"CREATE TABLE {table_name}" in migration
+
+
 def test_manual_confirmation_persists_hashes_and_references_only() -> None:
     table = Base.metadata.tables["manual_confirmation"]
     assert {"preview_id", "nonce_hash", "telegram_receipt_ref"} <= set(table.columns.keys())

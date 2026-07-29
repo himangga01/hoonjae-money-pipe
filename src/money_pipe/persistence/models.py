@@ -961,6 +961,156 @@ class ExecutionIncidentRow(Base):
     )
 
 
+class PromotionEvidenceSnapshotRow(Base):
+    """Canonical authoritative evidence retained before a decision is accepted."""
+
+    __tablename__ = "promotion_evidence_snapshot"
+
+    evidence_hash: Mapped[str] = mapped_column(HASH, primary_key=True)
+    evidence_type: Mapped[str] = mapped_column(String(32), nullable=False)
+    canonical_json: Mapped[str] = mapped_column(Text, nullable=False)
+    dataset_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    strategy_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    risk_policy_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    scorecard_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+
+class DurablePromotionDecisionRow(Base):
+    """Full content-addressed decision bound to its evidence snapshot."""
+
+    __tablename__ = "durable_promotion_decision"
+
+    decision_hash: Mapped[str] = mapped_column(HASH, primary_key=True)
+    evidence_hash: Mapped[str] = mapped_column(
+        HASH,
+        ForeignKey(
+            "promotion_evidence_snapshot.evidence_hash",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    canonical_json: Mapped[str] = mapped_column(Text, nullable=False)
+    stage: Mapped[str] = mapped_column(String(32), nullable=False)
+    eligible: Mapped[bool] = mapped_column(Boolean, nullable=False)
+    execution_attestation_id: Mapped[str | None] = mapped_column(HASH, nullable=True)
+    live_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    risk_policy_epoch: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    decided_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+
+class AutomationActivationRow(Base):
+    """Immutable testnet activation and the artifact required for replay."""
+
+    __tablename__ = "automation_activation"
+
+    activation_hash: Mapped[str] = mapped_column(HASH, primary_key=True)
+    artifact_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    artifact_json: Mapped[str] = mapped_column(Text, nullable=False)
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    promotion_decision_hash: Mapped[str] = mapped_column(
+        HASH,
+        ForeignKey(
+            "durable_promotion_decision.decision_hash",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    execution_attestation_id: Mapped[str] = mapped_column(HASH, nullable=False)
+    live_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    risk_policy_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    activated_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    rollback: Mapped[bool] = mapped_column(Boolean, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "environment = 'TESTNET'",
+            name="testnet_only",
+        ),
+        CheckConstraint(
+            "live_epoch >= 0 AND risk_policy_epoch >= 0",
+            name="nonnegative_epochs",
+        ),
+    )
+
+
+class AutomationTransitionRow(Base):
+    """Durable desired-state command, safe to replay after a crash."""
+
+    __tablename__ = "automation_transition"
+
+    transition_ref: Mapped[str] = mapped_column(HASH, primary_key=True)
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    activation_hash: Mapped[str | None] = mapped_column(
+        HASH,
+        ForeignKey("automation_activation.activation_hash", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    requested_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    applied_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
+    reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+    __table_args__ = (
+        CheckConstraint(
+            "environment = 'TESTNET'",
+            name="testnet_only",
+        ),
+        CheckConstraint(
+            "state IN ('REQUESTED', 'APPLIED')",
+            name="state",
+        ),
+        CheckConstraint(
+            "(state = 'REQUESTED' AND applied_at IS NULL) "
+            "OR (state = 'APPLIED' AND applied_at IS NOT NULL)",
+            name="application_state",
+        ),
+    )
+
+
+class AutomationLifecycleRow(Base):
+    """Append-only applied transition used for audit and restart diagnostics."""
+
+    __tablename__ = "automation_lifecycle"
+
+    lifecycle_ref: Mapped[str] = mapped_column(HASH, primary_key=True)
+    transition_ref: Mapped[str] = mapped_column(
+        HASH,
+        ForeignKey("automation_transition.transition_ref", ondelete="RESTRICT"),
+        nullable=False,
+        unique=True,
+    )
+    action: Mapped[str] = mapped_column(String(32), nullable=False)
+    activation_hash: Mapped[str | None] = mapped_column(HASH, nullable=True)
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    recorded_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    reason: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+class AutomationDesiredStateRow(Base):
+    """One durable projection consumed by every scheduler recreation."""
+
+    __tablename__ = "automation_desired_state"
+
+    environment: Mapped[str] = mapped_column(String(16), primary_key=True)
+    activation_hash: Mapped[str | None] = mapped_column(
+        HASH,
+        ForeignKey("automation_activation.activation_hash", ondelete="RESTRICT"),
+        nullable=True,
+    )
+    version: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+    __table_args__ = (
+        CheckConstraint(
+            "environment = 'TESTNET'",
+            name="testnet_only",
+        ),
+        CheckConstraint("version >= 0", name="nonnegative_version"),
+    )
+
+
 class OrderReconciliationRow(Base):
     __tablename__ = "order_reconciliation"
 
@@ -1090,7 +1240,12 @@ CORE_TABLE_NAMES = frozenset(
     {
         "audit_anchor",
         "audit_event",
+        "automation_activation",
+        "automation_desired_state",
+        "automation_lifecycle",
+        "automation_transition",
         "dataset_snapshot",
+        "durable_promotion_decision",
         "execution_control",
         "execution_incident",
         "exchange_order",
@@ -1107,6 +1262,7 @@ CORE_TABLE_NAMES = frozenset(
         "risk_reservation",
         "owned_quantity_ledger",
         "promotion_decision",
+        "promotion_evidence_snapshot",
         "protection_generation",
         "redacted_payload",
         "risk_policy_version",

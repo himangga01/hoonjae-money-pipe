@@ -19,6 +19,7 @@ from money_pipe.promotion.demotion import DemotionAction, DemotionDecision
 from money_pipe.promotion.evidence import (
     AutomatedPromotionEvidence,
     EvidenceHashes,
+    ManualPromotionEvidence,
     content_hash,
 )
 from money_pipe.promotion.gates import (
@@ -39,6 +40,9 @@ class PersistedPromotionDecision:
 
     decision: GateDecision
     decided_at: datetime
+    authoritative_evidence: (
+        AutomatedPromotionEvidence | ManualPromotionEvidence | None
+    ) = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -309,7 +313,13 @@ class PromotionService:
     ) -> GateDecision:
         ensure_utc(now)
         decision = self._gate.evaluate(evidence, target=target)
-        self._repository.append_decision(PersistedPromotionDecision(decision, now))
+        self._repository.append_decision(
+            PersistedPromotionDecision(
+                decision,
+                now,
+                authoritative_evidence=evidence,
+            )
+        )
         return decision
 
     def activate_testnet(
