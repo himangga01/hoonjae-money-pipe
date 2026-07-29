@@ -9,6 +9,34 @@ depends_on = None
 
 UPGRADE_SQL = (
     """
+    CREATE TABLE promotion_security_state (
+        promotion_security_state_id UUID NOT NULL,
+        environment VARCHAR(16) NOT NULL,
+        hashed_account VARCHAR(71) NOT NULL,
+        state_json TEXT NOT NULL,
+        live_state VARCHAR(16) NOT NULL,
+        execution_attestation_id VARCHAR(71) NOT NULL,
+        live_epoch BIGINT NOT NULL,
+        risk_policy_epoch BIGINT NOT NULL,
+        version BIGINT NOT NULL,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        CONSTRAINT pk_promotion_security_state
+            PRIMARY KEY (promotion_security_state_id),
+        CONSTRAINT uq_promotion_security_state_account
+            UNIQUE (environment, hashed_account),
+        CONSTRAINT ck_promotion_security_state_environment
+            CHECK (environment IN ('TESTNET', 'LIVE')),
+        CONSTRAINT ck_promotion_security_state_live_state
+            CHECK (
+                live_state IN ('locked', 'candidate', 'unlocked', 'latched')
+            ),
+        CONSTRAINT ck_promotion_security_state_nonnegative_epochs
+            CHECK (
+                live_epoch >= 0 AND risk_policy_epoch >= 0 AND version >= 0
+            )
+    )
+    """,
+    """
     CREATE TABLE promotion_evidence_snapshot (
         evidence_hash VARCHAR(71) NOT NULL,
         evidence_type VARCHAR(32) NOT NULL,
@@ -136,6 +164,7 @@ DOWNGRADE_TABLES = (
     "automation_activation",
     "durable_promotion_decision",
     "promotion_evidence_snapshot",
+    "promotion_security_state",
 )
 
 

@@ -976,6 +976,43 @@ class PromotionEvidenceSnapshotRow(Base):
     created_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
 
 
+class PromotionSecurityStateRow(Base):
+    """Account-scoped promotion/step-up state synchronized with send fencing."""
+
+    __tablename__ = "promotion_security_state"
+
+    promotion_security_state_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    hashed_account: Mapped[str] = mapped_column(HASH, nullable=False)
+    state_json: Mapped[str] = mapped_column(Text, nullable=False)
+    live_state: Mapped[str] = mapped_column(String(16), nullable=False)
+    execution_attestation_id: Mapped[str] = mapped_column(HASH, nullable=False)
+    live_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    risk_policy_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    version: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "environment",
+            "hashed_account",
+            name="uq_promotion_security_state_account",
+        ),
+        CheckConstraint(
+            "environment IN ('TESTNET', 'LIVE')",
+            name="environment",
+        ),
+        CheckConstraint(
+            "live_state IN ('locked', 'candidate', 'unlocked', 'latched')",
+            name="live_state",
+        ),
+        CheckConstraint(
+            "live_epoch >= 0 AND risk_policy_epoch >= 0 AND version >= 0",
+            name="nonnegative_epochs",
+        ),
+    )
+
+
 class DurablePromotionDecisionRow(Base):
     """Full content-addressed decision bound to its evidence snapshot."""
 
@@ -1263,6 +1300,7 @@ CORE_TABLE_NAMES = frozenset(
         "owned_quantity_ledger",
         "promotion_decision",
         "promotion_evidence_snapshot",
+        "promotion_security_state",
         "protection_generation",
         "redacted_payload",
         "risk_policy_version",
