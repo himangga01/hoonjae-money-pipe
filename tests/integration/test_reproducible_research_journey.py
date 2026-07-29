@@ -287,6 +287,28 @@ def test_scorecard_rejects_holdout_trade_count_that_disagrees_with_hard_gates() 
         replace(result.scorecard, holdout_receipt=rebound)
 
 
+def test_scorecard_rejects_hidden_or_invented_failure_reasons() -> None:
+    passing = ReproducibleResearchService().run(_request()).scorecard
+    failing_request = _request()
+    failing_request = replace(
+        failing_request,
+        hard_gates=replace(
+            failing_request.hard_gates,
+            sharpe=Decimal("0.50"),
+        ),
+    )
+    failing = ReproducibleResearchService().run(failing_request).scorecard
+
+    with pytest.raises(ManifestError, match="scorecard_failure_binding_mismatch"):
+        replace(failing, failures=(), promotion_eligible=True)
+    with pytest.raises(ManifestError, match="scorecard_failure_binding_mismatch"):
+        replace(
+            passing,
+            failures=("invented_failure",),
+            promotion_eligible=False,
+        )
+
+
 def test_holdout_reuse_and_incomplete_registry_fail_closed() -> None:
     request = _request()
     ReproducibleResearchService().run(request)

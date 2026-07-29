@@ -86,9 +86,16 @@ class ResearchScorecard:
             != self.hard_gate_metrics.holdout_completed_trades
         ):
             raise ManifestError("holdout_hard_gate_binding_mismatch")
+        expected_failures = derive_research_scorecard_failures(
+            self.score_inputs,
+            self.score,
+            self.hard_gates,
+        )
+        if self.failures != expected_failures:
+            raise ManifestError("scorecard_failure_binding_mismatch")
         if not isinstance(self.promotion_eligible, bool):
             raise ManifestError("promotion_eligibility_required")
-        if self.promotion_eligible != (not self.failures):
+        if self.promotion_eligible != (not expected_failures):
             raise ManifestError("scorecard_eligibility_failure_mismatch")
         if self.version != "RESEARCH_SCORECARD_V1":
             raise ManifestError("research_scorecard_version_required")
@@ -173,6 +180,22 @@ def render_research_scorecard(scorecard: ResearchScorecard) -> str:
             "실거래 잠금: 유지",
         )
     )
+
+
+def derive_research_scorecard_failures(
+    score_inputs: ScoreInputs,
+    score: ScoreResult,
+    hard_gates: HardGateDecision,
+) -> tuple[str, ...]:
+    """Derive the only permitted failure set from the content-bound inputs."""
+    failures = list(hard_gates.failures)
+    if score_inputs.positive_walk_forward_ratio is None:
+        failures.append("positive_walk_forward_ratio_undefined")
+    elif score_inputs.positive_walk_forward_ratio < Decimal("0.70"):
+        failures.append("positive_walk_forward_ratio_below_minimum")
+    if score.total < Decimal("70"):
+        failures.append("score_v1_below_testnet_minimum")
+    return tuple(dict.fromkeys(failures))
 
 
 def _decimal(value: Decimal) -> str:

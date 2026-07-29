@@ -19,7 +19,10 @@ from money_pipe.research.score import (
 from money_pipe.research.splits import HoldoutConsumptionStore, ResearchPlan
 from money_pipe.research.statistics import dsr_v1, pbo_cscv_v1
 from money_pipe.research.trials import TrialRegistry
-from money_pipe.reporting.scorecard import ResearchScorecard
+from money_pipe.reporting.scorecard import (
+    ResearchScorecard,
+    derive_research_scorecard_failures,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -105,13 +108,11 @@ class ReproducibleResearchService:
         )
         gates = evaluate_hard_gates(authoritative_gates)
         score = score_v1(request.score_inputs)
-        failures = list(gates.failures)
-        if request.score_inputs.positive_walk_forward_ratio is None:
-            failures.append("positive_walk_forward_ratio_undefined")
-        elif request.score_inputs.positive_walk_forward_ratio < 0.70:
-            failures.append("positive_walk_forward_ratio_below_minimum")
-        if score.total < 70:
-            failures.append("score_v1_below_testnet_minimum")
+        failures = derive_research_scorecard_failures(
+            request.score_inputs,
+            score,
+            gates,
+        )
         event_hash = canonical_hash(list(request.event_records))
         trade_hash = canonical_hash(list(request.trade_records))
         daily_return_hash = canonical_hash(list(request.daily_return_records))
@@ -131,7 +132,7 @@ class ReproducibleResearchService:
             hard_gates=gates,
             holdout_receipt=receipt,
             promotion_eligible=not failures,
-            failures=tuple(dict.fromkeys(failures)),
+            failures=failures,
         )
         run_hash = canonical_hash(
             {
