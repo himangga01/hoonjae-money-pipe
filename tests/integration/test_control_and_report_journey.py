@@ -8,7 +8,11 @@ from decimal import Decimal
 
 import pytest
 
-from money_pipe.control.telegram.commands import ControlStepUpEvidence
+from money_pipe.control.telegram.commands import (
+    ControlStepUpEvidence,
+    DurableControlStepUpAuthority,
+    create_control_step_up_evidence_pair,
+)
 from money_pipe.domain.enums import MarketType, OrderSide
 from money_pipe.exchange.gate.events import (
     GateAccountSnapshot,
@@ -20,6 +24,7 @@ from money_pipe.execution.control_service import (
     ControlAction,
     ControlOrder,
     ControlService,
+    ControlServiceError,
 )
 from money_pipe.execution.execution_control import (
     ExecutionAccount,
@@ -89,6 +94,29 @@ class MutableClock:
 
     def __call__(self) -> datetime:
         return self.now
+
+
+class _DurableStepUpConsumer:
+    def __init__(self) -> None:
+        self.consumed_challenges: set[str] = set()
+        self.consumed_callbacks: set[str] = set()
+
+    async def consume_once(
+        self,
+        evidence: ControlStepUpEvidence,
+        *,
+        callback_ref: str,
+        operation: str,
+    ) -> bool:
+        del operation
+        if (
+            evidence.challenge_ref in self.consumed_challenges
+            or callback_ref in self.consumed_callbacks
+        ):
+            return False
+        self.consumed_challenges.add(evidence.challenge_ref)
+        self.consumed_callbacks.add(callback_ref)
+        return True
 
 
 def _control() -> ExecutionControl:
@@ -337,6 +365,56 @@ async def test_resume_requires_reconciled_snapshot_and_fresh_bound_step_up() -> 
             captured_at=NOW,
         )
     )
+    evidence_pair = create_control_step_up_evidence_pair()
+    service = ControlService(
+        control=_control(),
+        snapshot_reader=reader,
+        action_writer=RecordingActionWriter(),
+        clock=lambda: NOW,
+        step_up_authority=DurableControlStepUpAuthority(
+            verifier=evidence_pair.verifier,
+            consumer=_DurableStepUpConsumer(),
+        ),
+    )
+    await service.stop_new_exposure()
+    preview = await service.prepare(
+        action=ControlAction.RESUME,
+        target_ref="account-control",
+        quantity=D("0"),
+        impact="resume_new_exposure",
+    )
+
+    resumed = await service.confirm(
+        preview.preview_ref,
+        callback_ref="callback-resume",
+        step_up=evidence_pair.issuer.issue(
+            challenge_ref=preview.preview_ref,
+            incident_epoch=1,
+            audit_head=_sha("audit-resume"),
+            event_watermark=_sha("watermark-resume"),
+            verified_at=NOW,
+        ),
+    )
+
+    assert resumed.control.state is ExecutionControlState.RUNNING
+    assert resumed.control.incident_epoch == 1
+
+
+async def test_resume_fails_closed_without_durable_step_up_consumer() -> None:
+    reader = MutableSnapshotReader(
+        AuthoritativeControlSnapshot(
+            snapshot_ref=_sha("resume-without-durable-consumer"),
+            environment="TESTNET",
+            hashed_account=HASHED_ACCOUNT,
+            owned_quantity=D("0"),
+            orders=(),
+            orphaned=False,
+            reconciled=True,
+            audit_head=_sha("audit-resume"),
+            event_watermark=_sha("watermark-resume"),
+            captured_at=NOW,
+        )
+    )
     service = ControlService(
         control=_control(),
         snapshot_reader=reader,
@@ -350,18 +428,21 @@ async def test_resume_requires_reconciled_snapshot_and_fresh_bound_step_up() -> 
         quantity=D("0"),
         impact="resume_new_exposure",
     )
-
-    resumed = await service.confirm(
-        preview.preview_ref,
-        callback_ref="callback-resume",
-        step_up=ControlStepUpEvidence(
-            challenge_ref=preview.preview_ref,
-            incident_epoch=1,
-            audit_head=_sha("audit-resume"),
-            event_watermark=_sha("watermark-resume"),
-            verified_at=NOW,
-        ),
+    evidence_pair = create_control_step_up_evidence_pair()
+    evidence = evidence_pair.issuer.issue(
+        challenge_ref=preview.preview_ref,
+        incident_epoch=preview.incident_epoch,
+        audit_head=preview.audit_head,
+        event_watermark=preview.event_watermark,
+        verified_at=NOW,
     )
 
-    assert resumed.control.state is ExecutionControlState.RUNNING
-    assert resumed.control.incident_epoch == 1
+    with pytest.raises(
+        ControlServiceError,
+        match="durable_control_step_up_required",
+    ):
+        await service.confirm(
+            preview.preview_ref,
+            callback_ref="callback-without-durable-step-up",
+            step_up=evidence,
+        )

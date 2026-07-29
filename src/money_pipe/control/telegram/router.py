@@ -18,11 +18,17 @@ from money_pipe.control.telegram.commands import (
     CommandChallengeBook,
     CommandError,
     ControlStepUpEvidence,
+    DurableControlStepUpAuthority,
     ParsedTelegramCommand,
     TelegramCommandName,
     parse_command,
 )
-from money_pipe.control.telegram.models import AuthorizedTelegramUpdate, TelegramUpdateKind
+from money_pipe.control.telegram.models import (
+    AuthorizedTelegramUpdate,
+    TelegramModelError,
+    TelegramUpdateKind,
+    require_authorized_telegram_update,
+)
 from money_pipe.domain.errors import SafeDomainError
 from money_pipe.domain.values import ensure_utc
 from money_pipe.promotion.live_activation import (
@@ -168,6 +174,7 @@ class TelegramLiveUnlockWorkflow:
         "_lock",
         "_pending",
         "_snapshots",
+        "_step_up_authority",
     )
 
     def __init__(
@@ -177,11 +184,13 @@ class TelegramLiveUnlockWorkflow:
         evidence_provider: LiveUnlockEvidenceProvider,
         activation_service: LiveActivationService,
         clock: Callable[[], datetime],
+        step_up_authority: DurableControlStepUpAuthority | None = None,
     ) -> None:
         self._snapshots = snapshot_reader
         self._evidence = evidence_provider
         self._activation = activation_service
         self._clock = clock
+        self._step_up_authority = step_up_authority
         self._book = CommandChallengeBook(clock=clock)
         self._pending: dict[str, _PendingLiveUnlock] = {}
         self._completed_challenges: set[str] = set()
@@ -285,6 +294,30 @@ class TelegramLiveUnlockWorkflow:
                     missing_evidence=("live_unlock_snapshot_binding_mismatch",),
                 )
 
+            authority = self._step_up_authority
+            if authority is None:
+                current_candidate = self._activation.current_candidate
+                return LiveActivationDecision(
+                    status=(
+                        LiveActivationStatus.CANDIDATE
+                        if current_candidate is not None
+                        else LiveActivationStatus.LOCKED
+                    ),
+                    candidate=current_candidate,
+                    missing_evidence=("durable_control_step_up_required",),
+                )
+            await authority.verify_and_consume(
+                evidence.control_step_up,
+                challenge_ref=challenge.challenge_ref,
+                incident_epoch=challenge.incident_epoch,
+                audit_head=challenge.audit_head,
+                event_watermark=challenge.event_watermark,
+                issued_at=challenge.issued_at,
+                expires_at=challenge.expires_at,
+                now=now,
+                callback_ref=callback_ref,
+                operation="LIVE_UNLOCK",
+            )
             self._book.consume(
                 challenge.challenge_ref,
                 callback_ref=callback_ref,
@@ -318,7 +351,9 @@ class TelegramCommandRouter:
         self._live_unlock = live_unlock
 
     async def route(self, update: AuthorizedTelegramUpdate) -> object:
-        if not isinstance(update, AuthorizedTelegramUpdate):
+        try:
+            update = require_authorized_telegram_update(update)
+        except TelegramModelError:
             raise TelegramCommandRouterError("authorized_telegram_update_required")
         if update.kind is TelegramUpdateKind.CALLBACK_QUERY:
             if update.callback_data is None:

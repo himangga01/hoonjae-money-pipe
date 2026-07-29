@@ -129,8 +129,8 @@ class AutomationScheduler:
 
     def _require_service_capability(self, capability: object | None) -> None:
         if (
-            self._service_capability is not None
-            and capability is not self._service_capability
+            self._service_capability is None
+            or capability is not self._service_capability
         ):
             raise AutomationError("automation_service_capability_required")
 

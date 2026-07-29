@@ -7,9 +7,16 @@ from decimal import Decimal
 import pytest
 
 from money_pipe.app import assemble_testnet_application
-from money_pipe.control.telegram.commands import CommandError, ControlStepUpEvidence
+from money_pipe.control.telegram.auth import TelegramAuthenticator
+from money_pipe.control.telegram.commands import (
+    CommandError,
+    ControlStepUpEvidence,
+    DurableControlStepUpAuthority,
+    create_control_step_up_evidence_pair,
+)
 from money_pipe.control.telegram.models import (
     AuthorizedTelegramUpdate,
+    TelegramUpdate,
     TelegramUpdateKind,
 )
 from money_pipe.control.telegram.router import (
@@ -103,6 +110,29 @@ class _RecordingControlPort:
         return "CONFIRMED"
 
 
+class _DurableStepUpConsumer:
+    def __init__(self) -> None:
+        self.consumed_challenges: set[str] = set()
+        self.consumed_callbacks: set[str] = set()
+
+    async def consume_once(
+        self,
+        evidence: ControlStepUpEvidence,
+        *,
+        callback_ref: str,
+        operation: str,
+    ) -> bool:
+        del operation
+        if (
+            evidence.challenge_ref in self.consumed_challenges
+            or callback_ref in self.consumed_callbacks
+        ):
+            return False
+        self.consumed_challenges.add(evidence.challenge_ref)
+        self.consumed_callbacks.add(callback_ref)
+        return True
+
+
 class _SequencedAuthority:
     def __init__(self, values: tuple[AuthorityEpochs, ...]) -> None:
         self.values = values
@@ -149,14 +179,21 @@ def _message(
     principal_ref: str | None = None,
     chat_ref: str | None = None,
 ) -> AuthorizedTelegramUpdate:
-    return AuthorizedTelegramUpdate(
+    user_id = 303 if principal_ref is not None else 101
+    chat_id = 404 if chat_ref is not None else 202
+    raw = TelegramUpdate(
         update_id=update_id,
         kind=TelegramUpdateKind.MESSAGE,
-        principal_ref=principal_ref or _hash("1"),
-        chat_ref=chat_ref or _hash("2"),
+        user_id=user_id,
+        chat_id=chat_id,
+        chat_type="private",
         received_at=NOW,
         text=text,
     )
+    return TelegramAuthenticator(
+        authorized_user_id=user_id,
+        authorized_chat_id=chat_id,
+    ).authorize(raw)
 
 
 def _callback(
@@ -168,15 +205,22 @@ def _callback(
     principal_ref: str | None = None,
     chat_ref: str | None = None,
 ) -> AuthorizedTelegramUpdate:
-    return AuthorizedTelegramUpdate(
+    user_id = 303 if principal_ref is not None else 101
+    chat_id = 404 if chat_ref is not None else 202
+    raw = TelegramUpdate(
         update_id=update_id,
         kind=TelegramUpdateKind.CALLBACK_QUERY,
-        principal_ref=principal_ref or _hash("1"),
-        chat_ref=chat_ref or _hash("2"),
+        user_id=user_id,
+        chat_id=chat_id,
+        chat_type="private",
         received_at=at,
         callback_query_id=callback_ref,
         callback_data=preview.callback_data,
     )
+    return TelegramAuthenticator(
+        authorized_user_id=user_id,
+        authorized_chat_id=chat_id,
+    ).authorize(raw)
 
 
 async def test_live_unlock_journey_binds_preview_totp_activation_and_final_epochs() -> None:
@@ -194,11 +238,16 @@ async def test_live_unlock_journey_binds_preview_totp_activation_and_final_epoch
     )
     snapshots = _SnapshotReader(snapshot)
     evidence = _EvidenceStore()
+    evidence_pair = create_control_step_up_evidence_pair()
     workflow = TelegramLiveUnlockWorkflow(
         snapshot_reader=snapshots,
         evidence_provider=evidence,
         activation_service=harness.service,
         clock=clock,
+        step_up_authority=DurableControlStepUpAuthority(
+            verifier=evidence_pair.verifier,
+            consumer=_DurableStepUpConsumer(),
+        ),
     )
     control = _RecordingControlPort()
     router = TelegramCommandRouter(
@@ -220,7 +269,7 @@ async def test_live_unlock_journey_binds_preview_totp_activation_and_final_epoch
     request = _request(harness, at=clock.now)
     assert request.step_up_authorization is not None
     evidence.values[preview.challenge_ref] = LiveUnlockEvidence(
-        control_step_up=ControlStepUpEvidence(
+        control_step_up=evidence_pair.issuer.issue(
             challenge_ref=preview.challenge_ref,
             incident_epoch=preview.incident_epoch,
             audit_head=preview.audit_head,
@@ -338,16 +387,23 @@ async def test_default_app_unlock_route_stays_locked_without_injected_evidence()
     router = app.create_telegram_router(control=control)
 
     locked = await router.route(_message("/unlock_live", update_id=10))
-    locked_callback = await router.route(
-        AuthorizedTelegramUpdate(
+    callback_update = TelegramAuthenticator(
+        authorized_user_id=101,
+        authorized_chat_id=202,
+    ).authorize(
+        TelegramUpdate(
             update_id=11,
             kind=TelegramUpdateKind.CALLBACK_QUERY,
-            principal_ref=_hash("1"),
-            chat_ref=_hash("2"),
+            user_id=101,
+            chat_id=202,
+            chat_type="private",
             received_at=NOW,
             callback_query_id="callback-without-evidence",
             callback_data="unlock_live:" + "a" * 32,
         )
+    )
+    locked_callback = await router.route(
+        callback_update
     )
     query = await router.route(_message("/status", update_id=12))
     control_result = await router.route(_message("/resume", update_id=13))

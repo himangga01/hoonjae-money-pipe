@@ -1,11 +1,11 @@
 """One-operation vault-backed TOTP step-up policy core."""
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
-from typing import Protocol
+from typing import Final, Protocol, Self
 
 from money_pipe.config import is_canonical_sha256_reference
 from money_pipe.promotion.evidence import content_hash
@@ -49,6 +49,9 @@ class StepUpTimeError(StepUpError):
     """The caller supplied a non-UTC or regressing security time."""
 
 
+_STEP_UP_AUTHORIZATION_SEAL: Final = object()
+
+
 class StepUpOperation(StrEnum):
     """Operations requiring an independent factor."""
 
@@ -76,6 +79,20 @@ class TotpProvider(Protocol):
 
     def verify(self, one_time_code: str, *, at: datetime) -> TotpVerification:
         """Verify in the provider without exposing its secret."""
+        ...
+
+
+class NewExposurePausePort(Protocol):
+    """Durably pause every new-exposure path after a step-up lockout."""
+
+    def pause_new_exposure(
+        self,
+        *,
+        reason: str,
+        occurred_at: datetime,
+        locked_until: datetime,
+    ) -> None:
+        """Persist the account-wide pause or raise when it cannot be persisted."""
         ...
 
 
@@ -168,7 +185,7 @@ class StepUpChallenge:
     expires_at: datetime
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class StepUpAuthorization:
     """Single-use authorization result bound to one operation."""
 
@@ -176,6 +193,34 @@ class StepUpAuthorization:
     operation: StepUpOperation
     target_hash: str
     verified_at: datetime
+    _state_store: object | None = field(default=None, repr=False, compare=False)
+    _seal: object | None = field(default=None, repr=False, compare=False)
+
+    def __new__(cls, *args: object, **kwargs: object) -> Self:
+        del args, kwargs
+        raise StepUpError("step_up_authorization_factory_required")
+
+    @classmethod
+    def _mint(
+        cls,
+        *,
+        state_store: object,
+        challenge_hash: str,
+        operation: StepUpOperation,
+        target_hash: str,
+        verified_at: datetime,
+    ) -> Self:
+        instance = object.__new__(cls)
+        for name, value in (
+            ("challenge_hash", challenge_hash),
+            ("operation", operation),
+            ("target_hash", target_hash),
+            ("verified_at", verified_at),
+            ("_state_store", state_store),
+            ("_seal", _STEP_UP_AUTHORIZATION_SEAL),
+        ):
+            object.__setattr__(instance, name, value)
+        return instance
 
 
 def _stored_challenge(challenge: StepUpChallenge) -> StoredStepUpChallenge:
@@ -196,11 +241,22 @@ class StepUpService:
     FAILURE_THRESHOLD = 5
     LOCKOUT_DURATION = timedelta(minutes=15)
 
-    __slots__ = ("_live_lock", "_provider")
+    __slots__ = ("_exposure_pause", "_live_lock", "_provider")
 
-    def __init__(self, provider: TotpProvider, live_lock: LiveLock) -> None:
+    def __init__(
+        self,
+        provider: TotpProvider,
+        live_lock: LiveLock,
+        *,
+        exposure_pause: NewExposurePausePort,
+    ) -> None:
+        if exposure_pause is None or not callable(
+            getattr(exposure_pause, "pause_new_exposure", None)
+        ):
+            raise StepUpError("new_exposure_pause_port_required")
         self._provider = provider
         self._live_lock = live_lock
+        self._exposure_pause = exposure_pause
 
     @property
     def locked_until(self) -> datetime | None:
@@ -288,7 +344,8 @@ class StepUpService:
         if time_step_replayed:
             raise StepUpReplayError("time_step_replayed")
 
-        return StepUpAuthorization(
+        return StepUpAuthorization._mint(
+            state_store=self._live_lock._state_store,
             challenge_hash=challenge.challenge_hash,
             operation=operation,
             target_hash=challenge.target_hash,
@@ -362,6 +419,7 @@ class StepUpService:
 
     def _record_failure(self, now: datetime) -> None:
         locked = False
+        locked_until: datetime | None = None
         with self._live_lock._transaction() as state:
             self._advance_time(state, now)
             cutoff = now - self.FAILURE_WINDOW
@@ -373,7 +431,21 @@ class StepUpService:
                 proposed_until = now + self.LOCKOUT_DURATION
                 if state.locked_until is None or proposed_until > state.locked_until:
                     state.locked_until = proposed_until
+                locked_until = state.locked_until
         if locked:
+            assert locked_until is not None
+            try:
+                self._exposure_pause.pause_new_exposure(
+                    reason="step_up_locked",
+                    occurred_at=now,
+                    locked_until=locked_until,
+                )
+            except Exception:
+                try:
+                    self._live_lock.relock("step_up_pause_failed")
+                except Exception:
+                    pass
+                raise StepUpLockedError("new_exposure_pause_failed") from None
             raise StepUpLockedError("step_up_locked")
 
     @classmethod
@@ -395,3 +467,29 @@ class StepUpService:
             raise StepUpOperationMismatchError("operation_mismatch")
         if now >= challenge.expires_at:
             raise StepUpExpiredError("challenge_expired")
+
+
+def require_step_up_authorization(
+    authorization: object,
+    *,
+    live_lock: LiveLock,
+) -> StepUpAuthorization:
+    """Verify issuer provenance and durable challenge consumption."""
+    if (
+        type(authorization) is not StepUpAuthorization
+        or getattr(authorization, "_seal", None) is not _STEP_UP_AUTHORIZATION_SEAL
+        or getattr(authorization, "_state_store", None) is not live_lock._state_store
+    ):
+        raise StepUpError("trusted_step_up_authorization_required")
+    with live_lock._transaction() as state:
+        challenge = state.issued_challenges.get(authorization.challenge_hash)
+        if (
+            authorization.challenge_hash not in state.consumed_challenges
+            or challenge is None
+            or challenge.operation != authorization.operation.value
+            or challenge.target_hash != authorization.target_hash
+            or authorization.verified_at < challenge.issued_at
+            or authorization.verified_at >= challenge.expires_at
+        ):
+            raise StepUpError("trusted_step_up_authorization_required")
+    return authorization

@@ -93,6 +93,17 @@ class OpaqueTotpProvider:
         return "OpaqueTotpProvider(<redacted>)"
 
 
+class _ExposurePause:
+    def pause_new_exposure(
+        self,
+        *,
+        reason: str,
+        occurred_at: datetime,
+        locked_until: datetime,
+    ) -> None:
+        del reason, occurred_at, locked_until
+
+
 def _message(
     *,
     update_id: int,
@@ -195,7 +206,11 @@ async def test_complete_authorization_attack_matrix_has_zero_approved_state_chan
 
     accepted_code = "".join(("opaque", "-", "accepted", "-", "code"))
     provider = OpaqueTotpProvider(accepted_code)
-    stale_service = StepUpService(provider, LiveLock.locked())
+    stale_service = StepUpService(
+        provider,
+        LiveLock.locked(),
+        exposure_pause=_ExposurePause(),
+    )
     stale_challenge = stale_service.issue_challenge(
         operation=StepUpOperation.LIVE_UNLOCK,
         target_hash="sha256:" + "a" * 64,
@@ -213,7 +228,11 @@ async def test_complete_authorization_attack_matrix_has_zero_approved_state_chan
     else:
         recorder.record()
 
-    replay_service = StepUpService(provider, LiveLock.locked())
+    replay_service = StepUpService(
+        provider,
+        LiveLock.locked(),
+        exposure_pause=_ExposurePause(),
+    )
     consumed = replay_service.issue_challenge(
         operation=StepUpOperation.LIVE_UNLOCK,
         target_hash="sha256:" + "b" * 64,

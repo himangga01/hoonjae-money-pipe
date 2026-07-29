@@ -2,10 +2,10 @@
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Protocol
+from typing import Final, Protocol, Self
 
 from money_pipe.audit.chain import AuditChain, TombstoneCatalog
 from money_pipe.config import is_canonical_sha256_reference
@@ -13,6 +13,7 @@ from money_pipe.domain.errors import SafeDomainError
 from money_pipe.domain.values import ensure_utc
 
 WORM_ANCHOR_SCHEMA = "WORM_AUDIT_ANCHOR_V1"
+_ANCHOR_PERMIT_SEAL: Final = object()
 
 
 class WormAnchorError(SafeDomainError):
@@ -39,7 +40,7 @@ class WormAnchor:
     anchor_hash: str
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class AnchorPermit:
     """Single-use binding between one confirmation and current local heads."""
 
@@ -47,6 +48,35 @@ class AnchorPermit:
     audit_head: str
     tombstone_catalog_hash: str
     confirmation_ref: str
+    _issuer_seal: object | None = field(default=None, repr=False, compare=False)
+
+    def __new__(cls, *args: object, **kwargs: object) -> Self:
+        del args, kwargs
+        raise WormAnchorError("anchor_permit_factory_required")
+
+    @classmethod
+    def _mint(
+        cls,
+        *,
+        seal: object,
+        issuer_seal: object,
+        action: AnchorAction,
+        audit_head: str,
+        tombstone_catalog_hash: str,
+        confirmation_ref: str,
+    ) -> Self:
+        if seal is not _ANCHOR_PERMIT_SEAL:
+            raise WormAnchorError("anchor_permit_factory_required")
+        permit = object.__new__(cls)
+        for name, value in (
+            ("action", action),
+            ("audit_head", audit_head),
+            ("tombstone_catalog_hash", tombstone_catalog_hash),
+            ("confirmation_ref", confirmation_ref),
+            ("_issuer_seal", issuer_seal),
+        ):
+            object.__setattr__(permit, name, value)
+        return permit
 
 
 class WormPort(Protocol):
@@ -81,7 +111,14 @@ class InMemoryWormPort:
 class AnchorCoordinator:
     """Create, synchronously confirm, and consume current-head permits."""
 
-    __slots__ = ("_chain", "_consumed", "_sequence", "_tombstones", "_worm")
+    __slots__ = (
+        "_chain",
+        "_consumed",
+        "_issuer_seal",
+        "_sequence",
+        "_tombstones",
+        "_worm",
+    )
 
     def __init__(
         self,
@@ -95,6 +132,7 @@ class AnchorCoordinator:
         self._chain = chain
         self._tombstones = tombstones
         self._worm = worm
+        self._issuer_seal = object()
         self._sequence = 0
         self._consumed: set[str] = set()
 
@@ -134,7 +172,9 @@ class AnchorCoordinator:
         ):
             raise WormAnchorError("worm_confirmation_mismatch")
         self._sequence = sequence
-        return AnchorPermit(
+        return AnchorPermit._mint(
+            seal=_ANCHOR_PERMIT_SEAL,
+            issuer_seal=self._issuer_seal,
             action=action,
             audit_head=anchor.audit_head,
             tombstone_catalog_hash=anchor.tombstone_catalog_hash,
@@ -143,8 +183,10 @@ class AnchorCoordinator:
 
     def require_current(self, permit: AnchorPermit, action: AnchorAction) -> None:
         """Consume one permit only while both local heads remain exactly anchored."""
-        if not isinstance(permit, AnchorPermit) or permit.action is not action:
+        if type(permit) is not AnchorPermit or permit.action is not action:
             raise WormAnchorError("anchor_permit_action_mismatch")
+        if getattr(permit, "_issuer_seal", None) is not self._issuer_seal:
+            raise WormAnchorError("anchor_permit_issuer_mismatch")
         if permit.confirmation_ref in self._consumed:
             raise WormAnchorError("anchor_permit_replayed")
         if (

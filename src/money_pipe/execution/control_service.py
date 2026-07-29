@@ -11,7 +11,11 @@ from enum import StrEnum
 from typing import Protocol
 
 from money_pipe.config import is_canonical_sha256_reference
-from money_pipe.control.telegram.commands import ControlStepUpEvidence
+from money_pipe.control.telegram.commands import (
+    CommandError,
+    ControlStepUpEvidence,
+    DurableControlStepUpAuthority,
+)
 from money_pipe.domain.errors import SafeDomainError
 from money_pipe.domain.values import ensure_utc
 from money_pipe.execution.execution_control import (
@@ -163,6 +167,7 @@ class ControlService:
         "_previews",
         "_sequence",
         "_snapshot_reader",
+        "_step_up_authority",
         "_used_previews",
     )
 
@@ -173,6 +178,7 @@ class ControlService:
         snapshot_reader: ControlSnapshotReader,
         action_writer: DurableControlActionWriter,
         clock,
+        step_up_authority: DurableControlStepUpAuthority | None = None,
     ) -> None:
         if not isinstance(control, ExecutionControl):
             raise ControlServiceError("execution_control_required")
@@ -180,6 +186,7 @@ class ControlService:
         self._snapshot_reader = snapshot_reader
         self._action_writer = action_writer
         self._clock = clock
+        self._step_up_authority = step_up_authority
         self._sequence = 0
         self._previews: dict[str, ControlPreview] = {}
         self._used_previews: set[str] = set()
@@ -335,7 +342,12 @@ class ControlService:
                 ControlAction.RESUME,
                 ControlAction.EMERGENCY_FLATTEN,
             }:
-                self._require_step_up(preview, step_up, now=now)
+                await self._require_step_up(
+                    preview,
+                    step_up,
+                    now=now,
+                    callback_ref=callback_ref,
+                )
 
             cancelled: tuple[str, ...] = ()
             close_quantity: Decimal | None = None
@@ -394,25 +406,34 @@ class ControlService:
         ):
             raise ControlServiceError("control_snapshot_binding_mismatch")
 
-    @staticmethod
-    def _require_step_up(
+    async def _require_step_up(
+        self,
         preview: ControlPreview,
         step_up: ControlStepUpEvidence | None,
         *,
         now: datetime,
+        callback_ref: str,
     ) -> None:
         if step_up is None:
             raise ControlServiceError("control_step_up_required")
-        if (
-            step_up.challenge_ref != preview.preview_ref
-            or step_up.incident_epoch != preview.incident_epoch
-            or step_up.audit_head != preview.audit_head
-            or step_up.event_watermark != preview.event_watermark
-            or step_up.verified_at < preview.issued_at
-            or step_up.verified_at >= preview.expires_at
-            or step_up.verified_at > now
-        ):
-            raise ControlServiceError("control_step_up_binding_mismatch")
+        authority = self._step_up_authority
+        if authority is None:
+            raise ControlServiceError("durable_control_step_up_required")
+        try:
+            await authority.verify_and_consume(
+                step_up,
+                challenge_ref=preview.preview_ref,
+                incident_epoch=preview.incident_epoch,
+                audit_head=preview.audit_head,
+                event_watermark=preview.event_watermark,
+                issued_at=preview.issued_at,
+                expires_at=preview.expires_at,
+                now=now,
+                callback_ref=callback_ref,
+                operation=preview.action.value,
+            )
+        except CommandError as error:
+            raise ControlServiceError(str(error)) from None
 
 
 def _nonnegative_decimal(value: Decimal) -> None:

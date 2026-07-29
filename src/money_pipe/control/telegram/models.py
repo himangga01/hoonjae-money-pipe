@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
+from typing import Final, Self
 
+from money_pipe.config import is_canonical_sha256_reference
 from money_pipe.domain.errors import SafeDomainError
 from money_pipe.domain.values import ensure_utc
 
@@ -22,6 +24,9 @@ class TelegramUpdateKind(StrEnum):
     EDITED_MESSAGE = "EDITED_MESSAGE"
     CHANNEL_POST = "CHANNEL_POST"
     BUSINESS_MESSAGE = "BUSINESS_MESSAGE"
+
+
+_AUTHORIZED_UPDATE_SEAL: Final = object()
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -80,7 +85,7 @@ class TelegramUpdate:
         )
 
 
-@dataclass(frozen=True, slots=True, repr=False)
+@dataclass(frozen=True, slots=True, repr=False, init=False)
 class AuthorizedTelegramUpdate:
     """Authenticated update with only hashed identity references."""
 
@@ -92,6 +97,55 @@ class AuthorizedTelegramUpdate:
     text: str | None = None
     callback_query_id: str | None = None
     callback_data: str | None = None
+    _seal: object | None = field(default=None, repr=False, compare=False)
+
+    def __new__(cls, *args: object, **kwargs: object) -> Self:
+        del args, kwargs
+        raise TypeError("authorized_telegram_factory_required")
+
+    @classmethod
+    def _mint(
+        cls,
+        *,
+        seal: object,
+        update_id: int,
+        kind: TelegramUpdateKind,
+        principal_ref: str,
+        chat_ref: str,
+        received_at: datetime,
+        text: str | None,
+        callback_query_id: str | None,
+        callback_data: str | None,
+    ) -> Self:
+        if seal is not _AUTHORIZED_UPDATE_SEAL:
+            raise TypeError("authorized_telegram_factory_required")
+        if (
+            isinstance(update_id, bool)
+            or not isinstance(update_id, int)
+            or update_id < 0
+            or not isinstance(kind, TelegramUpdateKind)
+            or not is_canonical_sha256_reference(principal_ref)
+            or not is_canonical_sha256_reference(chat_ref)
+        ):
+            raise TelegramModelError("authorized_telegram_update_required")
+        try:
+            ensure_utc(received_at)
+        except TypeError, ValueError:
+            raise TelegramModelError("utc_telegram_received_at_required") from None
+        instance = object.__new__(cls)
+        for name, value in (
+            ("update_id", update_id),
+            ("kind", kind),
+            ("principal_ref", principal_ref),
+            ("chat_ref", chat_ref),
+            ("received_at", received_at),
+            ("text", text),
+            ("callback_query_id", callback_query_id),
+            ("callback_data", callback_data),
+            ("_seal", seal),
+        ):
+            object.__setattr__(instance, name, value)
+        return instance
 
     def __repr__(self) -> str:
         return (
@@ -101,9 +155,20 @@ class AuthorizedTelegramUpdate:
         )
 
 
+def require_authorized_telegram_update(update: object) -> AuthorizedTelegramUpdate:
+    """Accept only a DTO minted by the trusted authenticator boundary."""
+    if (
+        type(update) is not AuthorizedTelegramUpdate
+        or getattr(update, "_seal", None) is not _AUTHORIZED_UPDATE_SEAL
+    ):
+        raise TelegramModelError("authorized_telegram_update_required")
+    return update
+
+
 __all__ = [
     "AuthorizedTelegramUpdate",
     "TelegramModelError",
     "TelegramUpdate",
     "TelegramUpdateKind",
+    "require_authorized_telegram_update",
 ]

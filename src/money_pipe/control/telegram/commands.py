@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import hashlib
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
+from typing import Final, Protocol, Self
 
 from money_pipe.config import is_canonical_sha256_reference
 from money_pipe.domain.errors import SafeDomainError
@@ -15,6 +16,9 @@ from money_pipe.domain.values import ensure_utc
 
 class CommandError(SafeDomainError):
     """A command, challenge, callback, or step-up binding is unsafe."""
+
+
+_CONTROL_STEP_UP_SEAL: Final = object()
 
 
 class TelegramCommandName(StrEnum):
@@ -107,7 +111,7 @@ def parse_command(text: str) -> ParsedTelegramCommand:
     raise CommandError("unsupported_telegram_command")
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class ControlStepUpEvidence:
     """Independent factor bound to recovery/audit context, without a TOTP code."""
 
@@ -116,23 +120,200 @@ class ControlStepUpEvidence:
     audit_head: str
     event_watermark: str
     verified_at: datetime
+    _issuer_seal: object | None = field(default=None, repr=False, compare=False)
 
-    def __post_init__(self) -> None:
+    def __new__(cls, *args: object, **kwargs: object) -> Self:
+        del args, kwargs
+        raise CommandError("control_step_up_factory_required")
+
+    @classmethod
+    def _mint(
+        cls,
+        *,
+        seal: object,
+        issuer_seal: object,
+        challenge_ref: str,
+        incident_epoch: int,
+        audit_head: str,
+        event_watermark: str,
+        verified_at: datetime,
+    ) -> Self:
+        if seal is not _CONTROL_STEP_UP_SEAL:
+            raise CommandError("control_step_up_factory_required")
         if not all(
             is_canonical_sha256_reference(value)
-            for value in (self.challenge_ref, self.audit_head, self.event_watermark)
+            for value in (challenge_ref, audit_head, event_watermark)
         ):
             raise CommandError("canonical_step_up_evidence_required")
         if (
-            isinstance(self.incident_epoch, bool)
-            or not isinstance(self.incident_epoch, int)
-            or self.incident_epoch < 0
+            isinstance(incident_epoch, bool)
+            or not isinstance(incident_epoch, int)
+            or incident_epoch < 0
         ):
             raise CommandError("nonnegative_incident_epoch_required")
         try:
-            ensure_utc(self.verified_at)
+            ensure_utc(verified_at)
         except TypeError, ValueError:
             raise CommandError("utc_step_up_time_required") from None
+        instance = object.__new__(cls)
+        for name, value in (
+            ("challenge_ref", challenge_ref),
+            ("incident_epoch", incident_epoch),
+            ("audit_head", audit_head),
+            ("event_watermark", event_watermark),
+            ("verified_at", verified_at),
+            ("_issuer_seal", issuer_seal),
+        ):
+            object.__setattr__(instance, name, value)
+        return instance
+
+
+class ControlStepUpEvidenceIssuer:
+    """Trusted TOTP adapter side of one issuer/verifier pair."""
+
+    __slots__ = ("_issuer_seal",)
+
+    def __init__(self, issuer_seal: object) -> None:
+        self._issuer_seal = issuer_seal
+
+    def issue(
+        self,
+        *,
+        challenge_ref: str,
+        incident_epoch: int,
+        audit_head: str,
+        event_watermark: str,
+        verified_at: datetime,
+    ) -> ControlStepUpEvidence:
+        return ControlStepUpEvidence._mint(
+            seal=_CONTROL_STEP_UP_SEAL,
+            issuer_seal=self._issuer_seal,
+            challenge_ref=challenge_ref,
+            incident_epoch=incident_epoch,
+            audit_head=audit_head,
+            event_watermark=event_watermark,
+            verified_at=verified_at,
+        )
+
+
+class ControlStepUpEvidenceVerifier:
+    """Consumer side paired to exactly one trusted TOTP evidence issuer."""
+
+    __slots__ = ("_issuer_seal",)
+
+    def __init__(self, issuer_seal: object) -> None:
+        self._issuer_seal = issuer_seal
+
+    def verify(self, evidence: object) -> ControlStepUpEvidence:
+        if (
+            type(evidence) is not ControlStepUpEvidence
+            or getattr(evidence, "_issuer_seal", None) is not self._issuer_seal
+        ):
+            raise CommandError("trusted_control_step_up_required")
+        return evidence
+
+
+class DurableControlStepUpConsumer(Protocol):
+    """Durably and atomically consume one sensitive control authorization."""
+
+    async def consume_once(
+        self,
+        evidence: ControlStepUpEvidence,
+        *,
+        callback_ref: str,
+        operation: str,
+    ) -> bool:
+        """Atomically consume both challenge and callback globally, then return true."""
+        ...
+
+
+class DurableControlStepUpAuthority:
+    """Verify trusted evidence and consume it before any control mutation."""
+
+    __slots__ = ("_consumer", "_verifier")
+
+    def __init__(
+        self,
+        *,
+        verifier: ControlStepUpEvidenceVerifier,
+        consumer: DurableControlStepUpConsumer,
+    ) -> None:
+        if not isinstance(verifier, ControlStepUpEvidenceVerifier) or not callable(
+            getattr(consumer, "consume_once", None)
+        ):
+            raise CommandError("durable_control_step_up_required")
+        self._verifier = verifier
+        self._consumer = consumer
+
+    async def verify_and_consume(
+        self,
+        evidence: object,
+        *,
+        challenge_ref: str,
+        incident_epoch: int,
+        audit_head: str,
+        event_watermark: str,
+        issued_at: datetime,
+        expires_at: datetime,
+        now: datetime,
+        callback_ref: str,
+        operation: str,
+    ) -> ControlStepUpEvidence:
+        verified = self._verifier.verify(evidence)
+        current = ensure_utc(now)
+        if (
+            verified.challenge_ref != challenge_ref
+            or verified.incident_epoch != incident_epoch
+            or verified.audit_head != audit_head
+            or verified.event_watermark != event_watermark
+            or verified.verified_at < issued_at
+            or verified.verified_at >= expires_at
+            or verified.verified_at > current
+        ):
+            raise CommandError("control_step_up_binding_mismatch")
+        if (
+            not isinstance(callback_ref, str)
+            or not callback_ref
+            or not isinstance(operation, str)
+            or not operation
+        ):
+            raise CommandError("control_step_up_consumer_binding_required")
+        try:
+            consumed = await self._consumer.consume_once(
+                verified,
+                callback_ref=callback_ref,
+                operation=operation,
+            )
+        except Exception:
+            raise CommandError("durable_control_step_up_unavailable") from None
+        if consumed is not True:
+            raise CommandError("control_step_up_replayed")
+        return verified
+
+
+@dataclass(frozen=True, slots=True)
+class ControlStepUpEvidencePair:
+    issuer: ControlStepUpEvidenceIssuer
+    verifier: ControlStepUpEvidenceVerifier
+
+
+def create_control_step_up_evidence_pair() -> ControlStepUpEvidencePair:
+    """Create one composition-scoped issuer/verifier pair."""
+    issuer_seal = object()
+    return ControlStepUpEvidencePair(
+        issuer=ControlStepUpEvidenceIssuer(issuer_seal),
+        verifier=ControlStepUpEvidenceVerifier(issuer_seal),
+    )
+
+
+def require_control_step_up_evidence(value: object) -> ControlStepUpEvidence:
+    """Reject caller-created or malformed control step-up DTOs."""
+    if (
+        type(value) is not ControlStepUpEvidence
+        or getattr(value, "_issuer_seal", None) is None
+    ):
+        raise CommandError("trusted_control_step_up_required")
+    return value
 
 
 @dataclass(frozen=True, slots=True)
@@ -280,6 +461,7 @@ class CommandChallengeBook:
         if challenge.command.requires_totp:
             if step_up is None:
                 raise CommandError("step_up_required")
+            step_up = require_control_step_up_evidence(step_up)
             if (
                 step_up.challenge_ref != challenge.challenge_ref
                 or step_up.incident_epoch != challenge.incident_epoch
@@ -318,7 +500,14 @@ __all__ = [
     "CommandError",
     "ConfirmedCommand",
     "ControlStepUpEvidence",
+    "DurableControlStepUpAuthority",
+    "DurableControlStepUpConsumer",
+    "ControlStepUpEvidenceIssuer",
+    "ControlStepUpEvidencePair",
+    "ControlStepUpEvidenceVerifier",
     "ParsedTelegramCommand",
     "TelegramCommandName",
     "parse_command",
+    "create_control_step_up_evidence_pair",
+    "require_control_step_up_evidence",
 ]

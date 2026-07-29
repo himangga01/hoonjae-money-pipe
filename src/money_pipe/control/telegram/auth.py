@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 
 from money_pipe.control.telegram.models import (
+    _AUTHORIZED_UPDATE_SEAL,
     AuthorizedTelegramUpdate,
     TelegramUpdate,
     TelegramUpdateKind,
@@ -40,7 +41,8 @@ class TelegramAuthenticator:
             or update.chat_id != self._authorized_chat_id
         ):
             raise TelegramAuthError("unauthorized_telegram_update")
-        return AuthorizedTelegramUpdate(
+        return AuthorizedTelegramUpdate._mint(
+            seal=_AUTHORIZED_UPDATE_SEAL,
             update_id=update.update_id,
             kind=update.kind,
             principal_ref=_identity_ref("user", self._authorized_user_id),

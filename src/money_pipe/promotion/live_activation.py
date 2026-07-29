@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
 from enum import StrEnum
+from typing import Final, Protocol, Self
 
 from money_pipe.audit.anchor import (
     AnchorAction,
@@ -20,15 +21,25 @@ from money_pipe.promotion.gates import GateDecision, PromotionStage
 from money_pipe.promotion.live_lock import LiveLock
 from money_pipe.promotion.protection_evidence import (
     ProtectionEvidenceDecision,
+    ProtectionEvidenceError,
     ProtectionEligibility,
+    require_protection_evidence_decision,
 )
 from money_pipe.promotion.service import PromotionRepository
 from money_pipe.promotion.step_up import (
     PromotionStepUpTarget,
     StepUpAuthorization,
+    StepUpError,
     StepUpOperation,
+    require_step_up_authorization,
 )
-from money_pipe.security.recovery import RestoreEvaluation
+from money_pipe.security.recovery import (
+    RestoreEvaluation,
+    RestoreEvidenceError,
+    require_restore_evaluation,
+)
+
+_LIVE_ACTIVATION_RECEIPT_SEAL: Final = object()
 
 
 class ActivationKind(StrEnum):
@@ -93,17 +104,150 @@ class LiveActivationDecision:
     missing_evidence: tuple[str, ...]
 
 
+@dataclass(frozen=True, slots=True, init=False)
+class LiveActivationPersistenceReceipt:
+    """Trusted receipt for one atomic candidate persist and step-up consume."""
+
+    candidate_hash: str
+    authorization_challenge_hash: str
+    prior_candidate_hash: str | None
+    _issuer_seal: object | None = field(default=None, repr=False, compare=False)
+
+    def __new__(cls, *args: object, **kwargs: object) -> Self:
+        del args, kwargs
+        raise PermissionError("live_activation_receipt_factory_required")
+
+    @classmethod
+    def _mint(
+        cls,
+        *,
+        seal: object,
+        issuer_seal: object,
+        candidate_hash: str,
+        authorization_challenge_hash: str,
+        prior_candidate_hash: str | None,
+    ) -> Self:
+        if seal is not _LIVE_ACTIVATION_RECEIPT_SEAL:
+            raise PermissionError("live_activation_receipt_factory_required")
+        values = (candidate_hash, authorization_challenge_hash)
+        if any(not is_canonical_sha256_reference(value) for value in values):
+            raise ValueError("canonical_live_activation_receipt_required")
+        if (
+            prior_candidate_hash is not None
+            and not is_canonical_sha256_reference(prior_candidate_hash)
+        ):
+            raise ValueError("canonical_live_activation_receipt_required")
+        receipt = object.__new__(cls)
+        for name, value in (
+            ("candidate_hash", candidate_hash),
+            ("authorization_challenge_hash", authorization_challenge_hash),
+            ("prior_candidate_hash", prior_candidate_hash),
+            ("_issuer_seal", issuer_seal),
+        ):
+            object.__setattr__(receipt, name, value)
+        return receipt
+
+
+class LiveActivationReceiptIssuer:
+    """Persistence-adapter side of one trusted receipt pair."""
+
+    __slots__ = ("_issuer_seal",)
+
+    def __init__(self, issuer_seal: object) -> None:
+        self._issuer_seal = issuer_seal
+
+    def issue(
+        self,
+        *,
+        candidate_hash: str,
+        authorization_challenge_hash: str,
+        prior_candidate_hash: str | None,
+    ) -> LiveActivationPersistenceReceipt:
+        return LiveActivationPersistenceReceipt._mint(
+            seal=_LIVE_ACTIVATION_RECEIPT_SEAL,
+            issuer_seal=self._issuer_seal,
+            candidate_hash=candidate_hash,
+            authorization_challenge_hash=authorization_challenge_hash,
+            prior_candidate_hash=prior_candidate_hash,
+        )
+
+
+class LiveActivationReceiptVerifier:
+    """Service side paired to exactly one durable repository adapter."""
+
+    __slots__ = ("_issuer_seal",)
+
+    def __init__(self, issuer_seal: object) -> None:
+        self._issuer_seal = issuer_seal
+
+    def verify(
+        self,
+        receipt: object,
+        *,
+        candidate: BoundedLiveCandidate,
+        authorization_challenge_hash: str,
+    ) -> LiveActivationPersistenceReceipt:
+        if (
+            type(receipt) is not LiveActivationPersistenceReceipt
+            or getattr(receipt, "_issuer_seal", None) is not self._issuer_seal
+            or receipt.candidate_hash != candidate.activation_hash
+            or receipt.authorization_challenge_hash
+            != authorization_challenge_hash
+            or receipt.prior_candidate_hash != candidate.prior_candidate_hash
+        ):
+            raise PermissionError("trusted_live_activation_receipt_required")
+        return receipt
+
+
+@dataclass(frozen=True, slots=True)
+class LiveActivationReceiptPair:
+    issuer: LiveActivationReceiptIssuer
+    verifier: LiveActivationReceiptVerifier
+
+
+def create_live_activation_receipt_pair() -> LiveActivationReceiptPair:
+    """Create one composition-scoped repository/service receipt pair."""
+    issuer_seal = object()
+    return LiveActivationReceiptPair(
+        issuer=LiveActivationReceiptIssuer(issuer_seal),
+        verifier=LiveActivationReceiptVerifier(issuer_seal),
+    )
+
+
+class DurableLiveActivationRepository(Protocol):
+    """Atomic durable authority for promotion persistence and step-up consumption."""
+
+    def contains_decision(self, decision: GateDecision) -> bool:
+        """Return whether the exact approved decision is durably persisted."""
+        ...
+
+    def current_candidate(
+        self,
+    ) -> tuple[BoundedLiveCandidate, LiveActivationPersistenceReceipt] | None:
+        """Load the current candidate together with its trusted commit receipt."""
+        ...
+
+    def commit_candidate_once(
+        self,
+        candidate: BoundedLiveCandidate,
+        *,
+        authorization_challenge_hash: str,
+    ) -> LiveActivationPersistenceReceipt | None:
+        """Atomically consume step-up, bind prior candidate, and persist candidate."""
+        ...
+
+
 class LiveActivationService:
     """Join promotion, recovery, protection, approval, and step-up evidence."""
 
     AUTHORIZATION_MAX_AGE = timedelta(seconds=30)
 
     __slots__ = (
+        "_activation_repository",
         "_anchors",
-        "_consumed_authorizations",
-        "_current_candidate",
         "_live_lock",
         "_promotion_repository",
+        "_receipt_verifier",
     )
 
     def __init__(
@@ -112,16 +256,44 @@ class LiveActivationService:
         live_lock: LiveLock,
         promotion_repository: PromotionRepository | None = None,
         anchors: AnchorCoordinator | None = None,
+        activation_repository: DurableLiveActivationRepository | None = None,
+        receipt_verifier: LiveActivationReceiptVerifier | None = None,
     ) -> None:
         self._live_lock = live_lock
         self._promotion_repository = promotion_repository
         self._anchors = anchors
-        self._current_candidate: BoundedLiveCandidate | None = None
-        self._consumed_authorizations: set[str] = set()
+        self._activation_repository = activation_repository
+        self._receipt_verifier = receipt_verifier
 
     @property
     def current_candidate(self) -> BoundedLiveCandidate | None:
-        return self._current_candidate
+        repository = self._activation_repository
+        verifier = self._receipt_verifier
+        if repository is None or verifier is None:
+            return None
+        try:
+            stored = repository.current_candidate()
+        except Exception:
+            return None
+        if stored is None:
+            return None
+        if (
+            not isinstance(stored, tuple)
+            or len(stored) != 2
+            or type(stored[0]) is not BoundedLiveCandidate
+            or type(stored[1]) is not LiveActivationPersistenceReceipt
+        ):
+            return None
+        candidate, receipt = stored
+        try:
+            verifier.verify(
+                receipt,
+                candidate=candidate,
+                authorization_challenge_hash=receipt.authorization_challenge_hash,
+            )
+        except Exception:
+            return None
+        return candidate
 
     @property
     def live_send_count(self) -> int:
@@ -211,8 +383,40 @@ class LiveActivationService:
             prior_candidate_hash=request.prior_candidate_hash,
             created_at=timestamp,
         )
-        self._consumed_authorizations.add(authorization.challenge_hash)
-        self._current_candidate = candidate
+        repository = self._activation_repository
+        verifier = self._receipt_verifier
+        assert repository is not None
+        assert verifier is not None
+        try:
+            receipt = repository.commit_candidate_once(
+                candidate,
+                authorization_challenge_hash=authorization.challenge_hash,
+            )
+        except Exception:
+            return self._reject(("durable_live_activation_repository_unavailable",))
+        if receipt is None:
+            return self._reject(("step_up_authorization_replayed",))
+        try:
+            verifier.verify(
+                receipt,
+                candidate=candidate,
+                authorization_challenge_hash=authorization.challenge_hash,
+            )
+            stored = repository.current_candidate()
+            if (
+                stored is None
+                or not isinstance(stored, tuple)
+                or len(stored) != 2
+                or stored[0] != candidate
+            ):
+                raise PermissionError("candidate_not_durably_persisted")
+            verifier.verify(
+                stored[1],
+                candidate=candidate,
+                authorization_challenge_hash=authorization.challenge_hash,
+            )
+        except Exception:
+            return self._reject(("trusted_live_activation_receipt_required",))
         self._live_lock.mark_candidate("bounded_live_activation_candidate")
         return LiveActivationDecision(
             status=LiveActivationStatus.CANDIDATE,
@@ -226,17 +430,28 @@ class LiveActivationService:
         now: datetime,
     ) -> list[str]:
         missing: list[str] = []
+        repository = self._activation_repository
+        verifier = self._receipt_verifier
+        if repository is None or verifier is None:
+            missing.append("durable_live_activation_repository_required")
         decision = request.promotion_decision
         if decision is None:
             missing.append("promotion_evidence_required")
-        elif (
-            not decision.eligible
-            or decision.stage is not PromotionStage.BOUNDED_LIVE_CANDIDATE
-            or self._promotion_repository is None
-            or not self._promotion_repository.contains_decision(decision)
-        ):
-            missing.append("approved_persisted_promotion_required")
         else:
+            persisted = False
+            if repository is not None:
+                try:
+                    persisted = repository.contains_decision(decision)
+                except Exception:
+                    missing.append(
+                        "durable_live_activation_repository_unavailable"
+                    )
+            if (
+                not decision.eligible
+                or decision.stage is not PromotionStage.BOUNDED_LIVE_CANDIDATE
+                or not persisted
+            ):
+                missing.append("approved_persisted_promotion_required")
             expected_type = (
                 "AUTOMATED_STRATEGY"
                 if request.kind is ActivationKind.AUTOMATED
@@ -263,29 +478,42 @@ class LiveActivationService:
         restore = request.restore_evaluation
         if restore is None:
             missing.append("restore_evidence_required")
-        elif (
-            not restore.rpo_target_met
-            or not restore.rto_target_met
-            or restore.audit_gap_latched
-            or restore.live_state != "LOCKED"
-        ):
-            missing.append("restore_drill_failed")
-        if (
-            request.restore_evidence_hash is None
-            or not is_canonical_sha256_reference(request.restore_evidence_hash)
-        ):
+        elif request.restore_evidence_hash is None:
             missing.append("restore_evidence_hash_required")
+        else:
+            try:
+                restore = require_restore_evaluation(
+                    restore,
+                    evidence_hash=request.restore_evidence_hash,
+                )
+            except RestoreEvidenceError as error:
+                missing.append(str(error))
+            else:
+                if (
+                    not restore.rpo_target_met
+                    or not restore.rto_target_met
+                    or restore.audit_gap_latched
+                    or restore.live_state != "LOCKED"
+                ):
+                    missing.append("restore_drill_failed")
 
         protection = request.protection_evidence
         if protection is None:
             missing.append("atomic_protection_evidence_required")
-        elif (
-            protection.eligibility is not ProtectionEligibility.LIVE_EVIDENCE_ELIGIBLE
-            or protection.attestation_hash is None
-            or not is_canonical_sha256_reference(protection.attestation_hash)
-            or protection.live_authority_granted
-        ):
-            missing.append("verified_atomic_protection_required")
+        else:
+            try:
+                protection = require_protection_evidence_decision(protection)
+            except ProtectionEvidenceError:
+                missing.append("trusted_protection_evidence_required")
+            else:
+                if (
+                    protection.eligibility
+                    is not ProtectionEligibility.LIVE_EVIDENCE_ELIGIBLE
+                    or protection.attestation_hash is None
+                    or not is_canonical_sha256_reference(protection.attestation_hash)
+                    or protection.live_authority_granted
+                ):
+                    missing.append("verified_atomic_protection_required")
 
         exposure = request.bounded_exposure_usdt
         if (
@@ -308,6 +536,14 @@ class LiveActivationService:
         authorization = request.step_up_authorization
         if authorization is None:
             missing.append("fresh_step_up_authorization_required")
+        else:
+            try:
+                authorization = require_step_up_authorization(
+                    authorization,
+                    live_lock=self._live_lock,
+                )
+            except StepUpError:
+                missing.append("trusted_step_up_authorization_required")
 
         if (
             decision is not None
@@ -338,7 +574,7 @@ class LiveActivationService:
         now: datetime,
     ) -> list[str]:
         missing: list[str] = []
-        current = self._current_candidate
+        current = self.current_candidate
         expected_operation = (
             StepUpOperation.LIVE_UNLOCK
             if current is None
@@ -378,8 +614,6 @@ class LiveActivationService:
             or authorization.target_hash != target.target_hash
         ):
             missing.append("step_up_authorization_mismatch")
-        if authorization.challenge_hash in self._consumed_authorizations:
-            missing.append("step_up_authorization_replayed")
         try:
             verified_at = ensure_utc(authorization.verified_at)
         except (TypeError, ValueError):
@@ -391,7 +625,7 @@ class LiveActivationService:
         return missing
 
     def _reject(self, missing: tuple[str, ...]) -> LiveActivationDecision:
-        current = self._current_candidate
+        current = self.current_candidate
         return LiveActivationDecision(
             status=(
                 LiveActivationStatus.CANDIDATE

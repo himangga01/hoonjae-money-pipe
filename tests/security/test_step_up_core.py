@@ -59,6 +59,17 @@ class UnavailableTotpProvider:
         raise RuntimeError("synthetic-provider-unavailable")
 
 
+class FakeExposurePause:
+    def pause_new_exposure(
+        self,
+        *,
+        reason: str,
+        occurred_at: datetime,
+        locked_until: datetime,
+    ) -> None:
+        del reason, occurred_at, locked_until
+
+
 @dataclass(slots=True)
 class BarrierTotpProvider:
     """Synchronize two valid provider results for an atomic-consume test."""
@@ -119,6 +130,7 @@ def _service(
     return StepUpService(
         provider or FakeTotpProvider(),
         lock,
+        exposure_pause=FakeExposurePause(),
     )
 
 
@@ -457,14 +469,22 @@ def test_provider_time_step_requires_a_canonical_hash() -> None:
 def test_consumed_time_step_survives_service_recreation() -> None:
     state_store = InMemoryPromotionStateStore.locked()
     provider = FakeTotpProvider()
-    first_service = StepUpService(provider, LiveLock.from_state_store(state_store))
+    first_service = StepUpService(
+        provider,
+        LiveLock.from_state_store(state_store),
+        exposure_pause=FakeExposurePause(),
+    )
     first_service.verify_and_consume(
         _challenge(first_service),
         operation=StepUpOperation.LIVE_UNLOCK,
         one_time_code="synthetic-valid-code",
         now=NOW,
     )
-    recreated_service = StepUpService(provider, LiveLock.from_state_store(state_store))
+    recreated_service = StepUpService(
+        provider,
+        LiveLock.from_state_store(state_store),
+        exposure_pause=FakeExposurePause(),
+    )
 
     with pytest.raises(StepUpReplayError, match="time_step_replayed"):
         recreated_service.verify_and_consume(
@@ -478,8 +498,16 @@ def test_consumed_time_step_survives_service_recreation() -> None:
 def test_failure_window_and_lockout_are_shared_across_service_instances() -> None:
     state_store = InMemoryPromotionStateStore.locked()
     services = (
-        StepUpService(FakeTotpProvider(), LiveLock.from_state_store(state_store)),
-        StepUpService(FakeTotpProvider(), LiveLock.from_state_store(state_store)),
+        StepUpService(
+            FakeTotpProvider(),
+            LiveLock.from_state_store(state_store),
+            exposure_pause=FakeExposurePause(),
+        ),
+        StepUpService(
+            FakeTotpProvider(),
+            LiveLock.from_state_store(state_store),
+            exposure_pause=FakeExposurePause(),
+        ),
     )
 
     for second in range(5):
@@ -501,8 +529,16 @@ def test_shared_store_atomically_consumes_a_time_step_across_services() -> None:
     state_store = InMemoryPromotionStateStore.locked()
     provider = BarrierTotpProvider(Barrier(2))
     services = (
-        StepUpService(provider, LiveLock.from_state_store(state_store)),
-        StepUpService(provider, LiveLock.from_state_store(state_store)),
+        StepUpService(
+            provider,
+            LiveLock.from_state_store(state_store),
+            exposure_pause=FakeExposurePause(),
+        ),
+        StepUpService(
+            provider,
+            LiveLock.from_state_store(state_store),
+            exposure_pause=FakeExposurePause(),
+        ),
     )
     challenges = (
         _challenge(services[0], now=NOW),
@@ -539,6 +575,7 @@ def test_vault_provider_failure_is_a_generic_verification_rejection() -> None:
     service = StepUpService(
         UnavailableTotpProvider(),
         LiveLock.locked(),
+        exposure_pause=FakeExposurePause(),
     )
 
     with pytest.raises(StepUpVerificationError, match="verification_failed") as captured:

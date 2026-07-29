@@ -11,8 +11,8 @@ from money_pipe.control.telegram.commands import (
     CommandChallengeBook,
     CommandClass,
     CommandError,
-    ControlStepUpEvidence,
     TelegramCommandName,
+    create_control_step_up_evidence_pair,
     parse_command,
 )
 
@@ -131,6 +131,7 @@ def test_callback_created_before_challenge_or_bound_to_stale_snapshot_is_rejecte
 
 def test_resume_requires_fresh_totp_bound_to_audit_head_watermark_and_incident_epoch() -> None:
     book = CommandChallengeBook(clock=lambda: NOW)
+    evidence_pair = create_control_step_up_evidence_pair()
     challenge = book.issue(
         command=parse_command("/resume"),
         target_ref="account-control",
@@ -158,7 +159,7 @@ def test_resume_requires_fresh_totp_bound_to_audit_head_watermark_and_incident_e
             now=NOW + timedelta(seconds=2),
             current_snapshot_ref="sha256:" + "a" * 64,
             current_incident_epoch=9,
-            step_up=ControlStepUpEvidence(
+            step_up=evidence_pair.issuer.issue(
                 challenge_ref=challenge.challenge_ref,
                 incident_epoch=8,
                 audit_head="sha256:" + "b" * 64,
@@ -173,7 +174,7 @@ def test_resume_requires_fresh_totp_bound_to_audit_head_watermark_and_incident_e
         now=NOW + timedelta(seconds=3),
         current_snapshot_ref="sha256:" + "a" * 64,
         current_incident_epoch=9,
-        step_up=ControlStepUpEvidence(
+        step_up=evidence_pair.issuer.issue(
             challenge_ref=challenge.challenge_ref,
             incident_epoch=9,
             audit_head="sha256:" + "b" * 64,
@@ -182,4 +183,3 @@ def test_resume_requires_fresh_totp_bound_to_audit_head_watermark_and_incident_e
         ),
     )
     assert consumed.command.name is TelegramCommandName.RESUME
-

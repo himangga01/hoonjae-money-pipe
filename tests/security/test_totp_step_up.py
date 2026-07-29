@@ -1,6 +1,6 @@
 """승격 작업의 attestation·노출 한도·승인 결속과 TOTP 공격 방어를 검증한다."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
@@ -44,6 +44,32 @@ class FakeVault:
         return TotpVerification(False, None)
 
 
+@dataclass(slots=True)
+class _RecordingExposurePause:
+    calls: list[tuple[str, datetime, datetime]] = field(default_factory=list)
+
+    def pause_new_exposure(
+        self,
+        *,
+        reason: str,
+        occurred_at: datetime,
+        locked_until: datetime,
+    ) -> None:
+        self.calls.append((reason, occurred_at, locked_until))
+
+
+class _FailingExposurePause:
+    def pause_new_exposure(
+        self,
+        *,
+        reason: str,
+        occurred_at: datetime,
+        locked_until: datetime,
+    ) -> None:
+        del reason, occurred_at, locked_until
+        raise RuntimeError("synthetic-pause-store-unavailable")
+
+
 def _target(
     operation: StepUpOperation = StepUpOperation.LIVE_UNLOCK,
 ) -> PromotionStepUpTarget:
@@ -60,11 +86,20 @@ def _target(
     )
 
 
-def _service() -> tuple[StepUpService, LiveLock]:
+def _service(
+    exposure_pause: object | None = None,
+) -> tuple[StepUpService, LiveLock]:
     live_lock = LiveLock.locked(live_epoch=7, risk_policy_epoch=5)
     live_lock.bind_attestation(_hash("1"))
     provider = VaultBackedTotpProvider(FakeVault(), key_ref="money-pipe/live-step-up")
-    return StepUpService(provider, live_lock), live_lock
+    return (
+        StepUpService(
+            provider,
+            live_lock,
+            exposure_pause=exposure_pause or _RecordingExposurePause(),
+        ),
+        live_lock,
+    )
 
 
 def test_live_promotion_challenge_is_bound_to_every_authority_field() -> None:
@@ -137,7 +172,8 @@ def test_consumed_bound_challenge_and_time_step_cannot_replay() -> None:
 
 
 def test_five_bound_failures_lock_step_up_and_pause_new_exposure() -> None:
-    service, _ = _service()
+    pause = _RecordingExposurePause()
+    service, _ = _service(pause)
     target = _target()
 
     for second in range(5):
@@ -153,3 +189,39 @@ def test_five_bound_failures_lock_step_up_and_pause_new_exposure() -> None:
             )
 
     assert service.new_exposure_paused(NOW + timedelta(seconds=4))
+    assert pause.calls == [
+        (
+            "step_up_locked",
+            NOW + timedelta(seconds=4),
+            NOW + timedelta(minutes=15, seconds=4),
+        )
+    ]
+
+
+def test_lockout_pause_failure_relocks_live_authority() -> None:
+    service, live_lock = _service(_FailingExposurePause())
+    target = _target()
+
+    for second in range(4):
+        at = NOW + timedelta(seconds=second)
+        challenge = service.issue_bound_challenge(target, now=at)
+        with pytest.raises(StepUpVerificationError, match="verification_failed"):
+            service.verify_bound_and_consume(
+                challenge,
+                target=target,
+                one_time_code="synthetic-rejected-code",
+                now=at,
+            )
+
+    at = NOW + timedelta(seconds=4)
+    challenge = service.issue_bound_challenge(target, now=at)
+    with pytest.raises(PermissionError, match="new_exposure_pause_failed"):
+        service.verify_bound_and_consume(
+            challenge,
+            target=target,
+            one_time_code="synthetic-rejected-code",
+            now=at,
+        )
+
+    assert live_lock.live_epoch == 8
+    assert live_lock.reason_code == "step_up_pause_failed"

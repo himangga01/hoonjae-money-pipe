@@ -6,6 +6,14 @@ from decimal import Decimal
 
 import pytest
 
+from money_pipe.config import Environment
+from money_pipe.domain.enums import MarketType
+from money_pipe.exchange.gate.capabilities import (
+    AtomicProtectionContractEvidence,
+    ProtectionBinding,
+    StopPriceSource,
+    verify_atomic_protection,
+)
 from money_pipe.audit.anchor import (
     AnchorAction,
     AnchorCoordinator,
@@ -29,9 +37,13 @@ from money_pipe.promotion.gates import (
 )
 from money_pipe.promotion.live_activation import (
     ActivationKind,
+    BoundedLiveCandidate,
     BoundedLiveActivationRequest,
+    LiveActivationPersistenceReceipt,
+    LiveActivationReceiptIssuer,
     LiveActivationService,
     LiveActivationStatus,
+    create_live_activation_receipt_pair,
 )
 from money_pipe.promotion.live_lock import (
     LiveAuthorityError,
@@ -41,7 +53,8 @@ from money_pipe.promotion.live_lock import (
 )
 from money_pipe.promotion.protection_evidence import (
     ProtectionEvidenceDecision,
-    ProtectionEligibility,
+    ProtectionEvidenceGate,
+    ProtectionEvidenceRequest,
 )
 from money_pipe.promotion.service import (
     InMemoryPromotionRepository,
@@ -162,10 +175,32 @@ def _restore():
 
 
 def _protection() -> ProtectionEvidenceDecision:
-    return ProtectionEvidenceDecision(
-        eligibility=ProtectionEligibility.LIVE_EVIDENCE_ELIGIBLE,
-        reason_code=None,
-        attestation_hash=_hash("d"),
+    attestation = verify_atomic_protection(
+        AtomicProtectionContractEvidence(
+            environment=Environment.TESTNET,
+            market_type=MarketType.PERPETUAL,
+            binding=ProtectionBinding.POSITION_BOUND,
+            price_source=StopPriceSource.MARK_PRICE,
+            first_partial_fill=Decimal("2"),
+            protected_quantity_during_db_outage=Decimal("2"),
+            final_owned_exposure=Decimal("0"),
+            reverse_exposure=Decimal("0"),
+            database_disconnected_during_probe=True,
+            protection_working_during_outage=True,
+            exit_reduce_only=True,
+            adapter_hash=_hash("a"),
+            schema_hash=_hash("b"),
+            policy_hash=_hash("c"),
+            contract_run_hash=_hash("d"),
+        )
+    )
+    return ProtectionEvidenceGate((attestation,)).evaluate(
+        ProtectionEvidenceRequest(
+            market_type=MarketType.PERPETUAL,
+            adapter_hash=_hash("a"),
+            schema_hash=_hash("b"),
+            policy_hash=_hash("c"),
+        )
     )
 
 
@@ -181,10 +216,71 @@ class _TotpProvider:
         )
 
 
+class _ExposurePause:
+    def pause_new_exposure(
+        self,
+        *,
+        reason: str,
+        occurred_at: datetime,
+        locked_until: datetime,
+    ) -> None:
+        del reason, occurred_at, locked_until
+
+
+@dataclass(slots=True)
+class _DurableActivationRepository:
+    issuer: LiveActivationReceiptIssuer
+    decisions: list[object]
+    candidate: BoundedLiveCandidate | None
+    receipt: LiveActivationPersistenceReceipt | None
+    consumed_challenges: set[str]
+
+    @classmethod
+    def create(
+        cls,
+        issuer: LiveActivationReceiptIssuer,
+    ) -> "_DurableActivationRepository":
+        return cls(issuer, [], None, None, set())
+
+    def contains_decision(self, decision: object) -> bool:
+        return decision in self.decisions
+
+    def current_candidate(
+        self,
+    ) -> tuple[BoundedLiveCandidate, LiveActivationPersistenceReceipt] | None:
+        if self.candidate is None or self.receipt is None:
+            return None
+        return self.candidate, self.receipt
+
+    def commit_candidate_once(
+        self,
+        candidate: BoundedLiveCandidate,
+        *,
+        authorization_challenge_hash: str,
+    ) -> LiveActivationPersistenceReceipt | None:
+        current_hash = (
+            None if self.candidate is None else self.candidate.activation_hash
+        )
+        if (
+            authorization_challenge_hash in self.consumed_challenges
+            or candidate.prior_candidate_hash != current_hash
+        ):
+            return None
+        self.consumed_challenges.add(authorization_challenge_hash)
+        self.candidate = candidate
+        self.receipt = self.issuer.issue(
+            candidate_hash=candidate.activation_hash,
+            authorization_challenge_hash=authorization_challenge_hash,
+            prior_candidate_hash=candidate.prior_candidate_hash,
+        )
+        return self.receipt
+
+
 @dataclass(slots=True)
 class _Harness:
     live_lock: LiveLock
     repository: InMemoryPromotionRepository
+    activation_repository: _DurableActivationRepository
     anchors: AnchorCoordinator
     service: LiveActivationService
     step_up: StepUpService
@@ -199,16 +295,25 @@ def _harness() -> _Harness:
         tombstones=TombstoneCatalog(),
         worm=InMemoryWormPort(),
     )
+    receipts = create_live_activation_receipt_pair()
+    activation_repository = _DurableActivationRepository.create(receipts.issuer)
     return _Harness(
         live_lock=live_lock,
         repository=repository,
+        activation_repository=activation_repository,
         anchors=anchors,
         service=LiveActivationService(
             live_lock=live_lock,
             promotion_repository=repository,
             anchors=anchors,
+            activation_repository=activation_repository,
+            receipt_verifier=receipts.verifier,
         ),
-        step_up=StepUpService(_TotpProvider(), live_lock),
+        step_up=StepUpService(
+            _TotpProvider(),
+            live_lock,
+            exposure_pause=_ExposurePause(),
+        ),
     )
 
 
@@ -224,12 +329,14 @@ def _persist_automated(
         target=PromotionStage.BOUNDED_LIVE_CANDIDATE,
     )
     harness.repository.append_decision(PersistedPromotionDecision(decision, at))
+    harness.activation_repository.decisions.append(decision)
     return decision
 
 
 def _persist_manual(harness: _Harness, *, at: datetime = NOW):
     decision = ManualPromotionGate().evaluate(_manual_evidence())
     harness.repository.append_decision(PersistedPromotionDecision(decision, at))
+    harness.activation_repository.decisions.append(decision)
     return decision
 
 
@@ -276,12 +383,13 @@ def _request(
         AnchorAction.LIVE_EXTERNAL_CHANGE,
         confirmed_at=at,
     )
+    restore = _restore()
     return BoundedLiveActivationRequest(
         kind=kind,
         promotion_decision=decision,
         worm_permit=permit,
-        restore_evaluation=_restore(),
-        restore_evidence_hash=_hash("b"),
+        restore_evaluation=restore,
+        restore_evidence_hash=restore.evidence_hash,
         protection_evidence=_protection(),
         bounded_exposure_usdt=exposure,
         step_up_target=target,
@@ -316,8 +424,11 @@ def test_complete_automated_evidence_creates_only_a_non_submitting_candidate() -
     assert result.candidate.promotion_decision_hash == request.promotion_decision.decision_hash
     assert result.candidate.approval_event_hash == _hash("a")
     assert result.candidate.worm_confirmation_ref == request.worm_permit.confirmation_ref
-    assert result.candidate.protection_attestation_hash == _hash("d")
-    assert result.candidate.restore_evidence_hash == _hash("b")
+    assert (
+        result.candidate.protection_attestation_hash
+        == request.protection_evidence.attestation_hash
+    )
+    assert result.candidate.restore_evidence_hash == request.restore_evaluation.evidence_hash
     assert harness.live_lock.state is LiveState.CANDIDATE
     assert harness.service.live_send_count == 0
 
@@ -330,6 +441,77 @@ def test_complete_automated_evidence_creates_only_a_non_submitting_candidate() -
                 approval_event_hash=_hash("a"),
             )
         )
+
+
+def test_process_local_promotion_repository_cannot_create_a_candidate() -> None:
+    harness = _harness()
+    request = _request(harness)
+    process_local_only = LiveActivationService(
+        live_lock=harness.live_lock,
+        promotion_repository=harness.repository,
+        anchors=harness.anchors,
+    )
+
+    result = process_local_only.request_candidate(request, now=NOW)
+
+    assert result.status is LiveActivationStatus.LOCKED
+    assert result.candidate is None
+    assert "durable_live_activation_repository_required" in result.missing_evidence
+
+
+def test_untrusted_durable_repository_receipt_keeps_live_locked() -> None:
+    harness = _harness()
+    request = _request(harness)
+    foreign_receipts = create_live_activation_receipt_pair()
+    harness.activation_repository.issuer = foreign_receipts.issuer
+
+    result = harness.service.request_candidate(request, now=NOW)
+
+    assert result.status is LiveActivationStatus.LOCKED
+    assert result.candidate is None
+    assert result.missing_evidence == ("trusted_live_activation_receipt_required",)
+    assert harness.live_lock.state is LiveState.LOCKED
+    assert harness.service.current_candidate is None
+
+
+def test_restore_evaluation_must_match_the_exact_source_evidence_hash() -> None:
+    harness = _harness()
+    request = replace(
+        _request(harness),
+        restore_evidence_hash=_hash("f"),
+    )
+
+    result = harness.service.request_candidate(request, now=NOW)
+
+    assert result.status is LiveActivationStatus.LOCKED
+    assert result.candidate is None
+    assert "restore_evidence_hash_mismatch" in result.missing_evidence
+
+
+def test_step_up_authorization_from_another_state_store_is_rejected() -> None:
+    harness = _harness()
+    request = _request(harness)
+    foreign = _harness()
+    assert request.step_up_target is not None
+    challenge = foreign.step_up.issue_bound_challenge(
+        request.step_up_target,
+        now=NOW,
+    )
+    authorization = foreign.step_up.verify_bound_and_consume(
+        challenge,
+        target=request.step_up_target,
+        one_time_code="first",
+        now=NOW,
+    )
+
+    result = harness.service.request_candidate(
+        replace(request, step_up_authorization=authorization),
+        now=NOW,
+    )
+
+    assert result.status is LiveActivationStatus.LOCKED
+    assert result.candidate is None
+    assert "trusted_step_up_authorization_required" in result.missing_evidence
 
 
 def test_complete_manual_execution_evidence_uses_the_separate_manual_gate() -> None:
