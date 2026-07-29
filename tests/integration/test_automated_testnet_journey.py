@@ -22,6 +22,9 @@ from money_pipe.promotion.demotion import (
     PromotionIncident,
     RollingPerformanceEvidence,
 )
+from money_pipe.promotion.authority import (
+    create_promotion_evidence_authority_pair,
+)
 from money_pipe.promotion.evidence import (
     ApprovalEvidence,
     AutomatedPromotionEvidence,
@@ -49,6 +52,7 @@ from money_pipe.promotion.service import (
 pytestmark = pytest.mark.integration
 
 NOW = datetime(2026, 7, 29, 0, 5, tzinfo=UTC)
+EVIDENCE_AUTHORITY = create_promotion_evidence_authority_pair()
 
 
 def _hash(marker: str) -> str:
@@ -104,6 +108,29 @@ def _evidence() -> AutomatedPromotionEvidence:
         ),
         bounded_exposure_usdt=Decimal("100"),
         approval=ApprovalEvidence(_hash("a")),
+    )
+
+
+def _receipt(evidence: AutomatedPromotionEvidence) -> object:
+    return EVIDENCE_AUTHORITY.issuer.issue_automated(
+        evidence,
+        research_run_hash=_hash("a"),
+        research_scorecard_hash=evidence.hashes.scorecard_hash,
+        registry_snapshot_hash=evidence.hashes.registry_hash,
+        testnet_audit_hash=_hash("d"),
+    )
+
+
+def _promotion_service(
+    lock: LiveLock,
+    scheduler: AutomationScheduler,
+    repository: InMemoryPromotionRepository,
+) -> PromotionService:
+    return PromotionService(
+        lock,
+        scheduler,
+        repository,
+        evidence_verifier=EVIDENCE_AUTHORITY.verifier,
     )
 
 
@@ -177,9 +204,9 @@ def test_durable_activation_request_replays_into_recreated_scheduler() -> None:
     lock.bind_attestation(_hash("9"))
     repository = InMemoryPromotionRepository()
     crashing = _CrashBeforeSchedulerApply()
-    first_service = PromotionService(lock, crashing, repository)
+    first_service = _promotion_service(lock, crashing, repository)
     decision = first_service.evaluate_automated(
-        _evidence(),
+        _receipt(_evidence()),
         target=PromotionStage.TESTNET_CANDIDATE,
         now=NOW,
     )
@@ -196,7 +223,7 @@ def test_durable_activation_request_replays_into_recreated_scheduler() -> None:
     assert crashing.active is None
 
     restarted_scheduler = AutomationScheduler()
-    PromotionService(lock, restarted_scheduler, repository)
+    _promotion_service(lock, restarted_scheduler, repository)
 
     assert restarted_scheduler.active is not None
     assert restarted_scheduler.active.activation_hash == requested.activation_hash
@@ -211,19 +238,19 @@ def test_promotion_record_failure_never_leaves_scheduler_active(
     lock.bind_attestation(_hash("9"))
     scheduler = AutomationScheduler()
     repository = _FailingPromotionRepository()
-    service = PromotionService(lock, scheduler, repository)
+    service = _promotion_service(lock, scheduler, repository)
     operation: Callable[[], object]
 
     if failure == "decision":
         repository.fail_on = failure
         operation = lambda: service.evaluate_automated(
-            _evidence(),
+            _receipt(_evidence()),
             target=PromotionStage.TESTNET_CANDIDATE,
             now=NOW,
         )
     else:
         decision = service.evaluate_automated(
-            _evidence(),
+            _receipt(_evidence()),
             target=PromotionStage.TESTNET_CANDIDATE,
             now=NOW,
         )
@@ -250,7 +277,7 @@ def test_promotion_record_failure_never_leaves_scheduler_active(
 
         repository.fail_on = None
         recreated_scheduler = AutomationScheduler()
-        PromotionService(lock, recreated_scheduler, repository)
+        _promotion_service(lock, recreated_scheduler, repository)
 
         assert recreated_scheduler.active is not None
         assert recreated_scheduler.active.activation_hash == requested.activation_hash
@@ -270,18 +297,18 @@ def _two_version_service() -> tuple[
     lock.bind_attestation(_hash("9"))
     scheduler = AutomationScheduler()
     repository = InMemoryPromotionRepository()
-    service = PromotionService(lock, scheduler, repository)
+    service = _promotion_service(lock, scheduler, repository)
     first_evidence, first_artifact = _version("b")
     second_evidence, second_artifact = _version("c")
     first_decision = service.evaluate_automated(
-        first_evidence,
+        _receipt(first_evidence),
         target=PromotionStage.TESTNET_CANDIDATE,
         now=NOW,
     )
     service.activate_testnet(first_decision, first_artifact, now=NOW)
     service.stop(now=NOW + timedelta(milliseconds=100))
     second_decision = service.evaluate_automated(
-        second_evidence,
+        _receipt(second_evidence),
         target=PromotionStage.TESTNET_CANDIDATE,
         now=NOW + timedelta(milliseconds=200),
     )
@@ -332,7 +359,7 @@ def test_rollback_rejects_never_activated_target_without_stopping_current() -> N
     scheduler, repository, service, *_, current = _two_version_service()
     evidence, artifact = _version("d")
     decision = service.evaluate_automated(
-        evidence,
+        _receipt(evidence),
         target=PromotionStage.TESTNET_CANDIDATE,
         now=NOW + timedelta(milliseconds=300),
     )
@@ -395,9 +422,9 @@ def test_service_intent_rechecks_current_and_persisted_activation_bindings(
     lock.bind_attestation(_hash("9"))
     scheduler = AutomationScheduler()
     repository = InMemoryPromotionRepository()
-    service = PromotionService(lock, scheduler, repository)
+    service = _promotion_service(lock, scheduler, repository)
     decision = service.evaluate_automated(
-        _evidence(),
+        _receipt(_evidence()),
         target=PromotionStage.TESTNET_CANDIDATE,
         now=NOW,
     )
@@ -431,9 +458,9 @@ def test_service_managed_scheduler_rejects_direct_intent_bypass() -> None:
     lock.bind_attestation(_hash("9"))
     scheduler = AutomationScheduler()
     repository = InMemoryPromotionRepository()
-    service = PromotionService(lock, scheduler, repository)
+    service = _promotion_service(lock, scheduler, repository)
     decision = service.evaluate_automated(
-        _evidence(),
+        _receipt(_evidence()),
         target=PromotionStage.TESTNET_CANDIDATE,
         now=NOW,
     )
@@ -457,11 +484,11 @@ def test_approved_artifact_runs_only_testnet_then_halts_and_relocks_on_change() 
     lock.bind_attestation(_hash("9"))
     scheduler = AutomationScheduler()
     repository = InMemoryPromotionRepository()
-    service = PromotionService(lock, scheduler, repository)
+    service = _promotion_service(lock, scheduler, repository)
     evidence = _evidence()
 
     testnet_decision = service.evaluate_automated(
-        evidence,
+        _receipt(evidence),
         target=PromotionStage.TESTNET_CANDIDATE,
         now=NOW,
     )
@@ -494,7 +521,7 @@ def test_approved_artifact_runs_only_testnet_then_halts_and_relocks_on_change() 
     assert scheduler.active is None
     replacement_evidence, replacement_artifact = _version("e")
     replacement_decision = service.evaluate_automated(
-        replacement_evidence,
+        _receipt(replacement_evidence),
         target=PromotionStage.TESTNET_CANDIDATE,
         now=NOW + timedelta(milliseconds=150),
     )
@@ -511,7 +538,7 @@ def test_approved_artifact_runs_only_testnet_then_halts_and_relocks_on_change() 
     assert rolled_back.environment is Environment.TESTNET
 
     bounded = service.evaluate_automated(
-        evidence,
+        _receipt(evidence),
         target=PromotionStage.BOUNDED_LIVE_CANDIDATE,
         now=NOW + timedelta(seconds=1),
     )
@@ -558,7 +585,11 @@ def test_approved_artifact_runs_only_testnet_then_halts_and_relocks_on_change() 
 def test_direct_gate_decision_cannot_bypass_durable_service_record() -> None:
     lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
     lock.bind_attestation(_hash("9"))
-    service = PromotionService(lock, AutomationScheduler(), InMemoryPromotionRepository())
+    service = _promotion_service(
+        lock,
+        AutomationScheduler(),
+        InMemoryPromotionRepository(),
+    )
     direct = AutomatedPromotionGate().evaluate(
         _evidence(),
         target=PromotionStage.BOUNDED_LIVE_CANDIDATE,
@@ -573,9 +604,13 @@ def test_direct_gate_decision_cannot_bypass_durable_service_record() -> None:
 def test_mutated_copy_of_a_persisted_rejection_cannot_become_a_candidate() -> None:
     lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
     lock.bind_attestation(_hash("9"))
-    service = PromotionService(lock, AutomationScheduler(), InMemoryPromotionRepository())
+    service = _promotion_service(
+        lock,
+        AutomationScheduler(),
+        InMemoryPromotionRepository(),
+    )
     rejected = service.evaluate_automated(
-        replace(_evidence(), approval=None),
+        _receipt(replace(_evidence(), approval=None)),
         target=PromotionStage.BOUNDED_LIVE_CANDIDATE,
         now=NOW,
     )
@@ -595,9 +630,13 @@ def test_mutated_copy_of_a_persisted_rejection_cannot_become_a_candidate() -> No
 def test_epoch_change_rejects_an_old_bounded_live_candidate() -> None:
     lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
     lock.bind_attestation(_hash("9"))
-    service = PromotionService(lock, AutomationScheduler(), InMemoryPromotionRepository())
+    service = _promotion_service(
+        lock,
+        AutomationScheduler(),
+        InMemoryPromotionRepository(),
+    )
     decision = service.evaluate_automated(
-        _evidence(),
+        _receipt(_evidence()),
         target=PromotionStage.BOUNDED_LIVE_CANDIDATE,
         now=NOW,
     )

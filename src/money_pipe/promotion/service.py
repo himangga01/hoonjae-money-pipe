@@ -15,6 +15,10 @@ from money_pipe.execution.automation import (
     AutomationScheduler,
     ImmutableStrategyArtifact,
 )
+from money_pipe.promotion.authority import (
+    PromotionEvidenceAuthorityError,
+    PromotionEvidenceVerifier,
+)
 from money_pipe.promotion.demotion import DemotionAction, DemotionDecision
 from money_pipe.promotion.evidence import (
     AutomatedPromotionEvidence,
@@ -283,6 +287,7 @@ class PromotionService:
 
     __slots__ = (
         "_gate",
+        "_evidence_verifier",
         "_live_lock",
         "_repository",
         "_scheduler",
@@ -295,23 +300,36 @@ class PromotionService:
         scheduler: AutomationScheduler,
         repository: PromotionRepository,
         gate: AutomatedPromotionGate | None = None,
+        evidence_verifier: PromotionEvidenceVerifier | None = None,
     ) -> None:
         self._live_lock = live_lock
         self._scheduler = scheduler
         self._repository = repository
         self._gate = gate or AutomatedPromotionGate()
+        self._evidence_verifier = evidence_verifier
         self._scheduler_capability = object()
         self._scheduler._bind_service(self._scheduler_capability)
         self._reconcile_scheduler_from_repository()
 
     def evaluate_automated(
         self,
-        evidence: AutomatedPromotionEvidence,
+        evidence_receipt: object,
         *,
         target: PromotionStage,
         now: datetime,
     ) -> GateDecision:
         ensure_utc(now)
+        verifier = self._evidence_verifier
+        if verifier is None:
+            raise PromotionServiceError(
+                "trusted_promotion_evidence_receipt_required"
+            )
+        try:
+            evidence = verifier.verify_automated(evidence_receipt)
+        except PromotionEvidenceAuthorityError:
+            raise PromotionServiceError(
+                "trusted_promotion_evidence_receipt_required"
+            ) from None
         decision = self._gate.evaluate(evidence, target=target)
         self._repository.append_decision(
             PersistedPromotionDecision(

@@ -26,6 +26,9 @@ from money_pipe.persistence.promotion import (
     PromotionPersistenceError,
     SqlAlchemyPromotionRepository,
 )
+from money_pipe.promotion.authority import (
+    create_promotion_evidence_authority_pair,
+)
 from money_pipe.promotion.evidence import (
     ApprovalEvidence,
     AutomatedPromotionEvidence,
@@ -40,9 +43,11 @@ from money_pipe.promotion.live_lock import LiveLock
 from money_pipe.promotion.service import (
     PersistedPromotionDecision,
     PromotionService,
+    PromotionServiceError,
 )
 
 NOW = datetime(2026, 7, 29, 8, 30, tzinfo=UTC)
+EVIDENCE_AUTHORITY = create_promotion_evidence_authority_pair()
 
 
 def _hash(marker: str) -> str:
@@ -122,6 +127,19 @@ def _artifact() -> ImmutableStrategyArtifact:
     )
 
 
+def _receipt(
+    evidence: AutomatedPromotionEvidence | None = None,
+) -> object:
+    selected = evidence or _evidence()
+    return EVIDENCE_AUTHORITY.issuer.issue_automated(
+        selected,
+        research_run_hash=_hash("b"),
+        research_scorecard_hash=selected.hashes.scorecard_hash,
+        registry_snapshot_hash=selected.hashes.registry_hash,
+        testnet_audit_hash=_hash("c"),
+    )
+
+
 @pytest.fixture
 def repository() -> Iterator[SqlAlchemyPromotionRepository]:
     engine = create_engine("sqlite+pysqlite:///:memory:")
@@ -149,16 +167,26 @@ def test_persisted_desired_activation_rehydrates_a_recreated_scheduler(
     lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
     lock.bind_attestation(_hash("9"))
     first_scheduler = AutomationScheduler()
-    first = PromotionService(lock, first_scheduler, repository)
+    first = PromotionService(
+        lock,
+        first_scheduler,
+        repository,
+        evidence_verifier=EVIDENCE_AUTHORITY.verifier,
+    )
     decision = first.evaluate_automated(
-        _evidence(),
+        _receipt(),
         target=PromotionStage.TESTNET_CANDIDATE,
         now=NOW,
     )
 
     activated = first.activate_testnet(decision, _artifact(), now=NOW)
     recreated_scheduler = AutomationScheduler()
-    PromotionService(lock, recreated_scheduler, repository)
+    PromotionService(
+        lock,
+        recreated_scheduler,
+        repository,
+        evidence_verifier=EVIDENCE_AUTHORITY.verifier,
+    )
 
     assert recreated_scheduler.active is not None
     assert recreated_scheduler.active.activation_hash == activated.activation_hash
@@ -171,9 +199,14 @@ def test_repository_rejects_decision_without_bound_authoritative_evidence(
 ) -> None:
     lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
     lock.bind_attestation(_hash("9"))
-    service = PromotionService(lock, AutomationScheduler(), repository)
+    service = PromotionService(
+        lock,
+        AutomationScheduler(),
+        repository,
+        evidence_verifier=EVIDENCE_AUTHORITY.verifier,
+    )
     decision = service.evaluate_automated(
-        _evidence(),
+        _receipt(),
         target=PromotionStage.TESTNET_CANDIDATE,
         now=NOW,
     )
@@ -184,3 +217,21 @@ def test_repository_rejects_decision_without_bound_authoritative_evidence(
         match="authoritative_promotion_evidence_required",
     ):
         repository.append_decision(PersistedPromotionDecision(forged, NOW))
+
+
+def test_service_rejects_raw_self_reported_promotion_evidence(
+    repository: SqlAlchemyPromotionRepository,
+) -> None:
+    lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
+    lock.bind_attestation(_hash("9"))
+    service = PromotionService(lock, AutomationScheduler(), repository)
+
+    with pytest.raises(
+        PromotionServiceError,
+        match="trusted_promotion_evidence_receipt_required",
+    ):
+        service.evaluate_automated(
+            _evidence(),
+            target=PromotionStage.TESTNET_CANDIDATE,
+            now=NOW,
+        )
