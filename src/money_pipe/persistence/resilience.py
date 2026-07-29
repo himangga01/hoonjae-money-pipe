@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from enum import StrEnum
 from threading import RLock
 from typing import Protocol
+from uuid import NAMESPACE_URL, uuid5
 
+from sqlalchemy import select, text
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from money_pipe.config import is_canonical_sha256_reference
 from money_pipe.domain.errors import SafeDomainError
+from money_pipe.domain.values import ensure_utc
+from money_pipe.persistence.models import ExecutionControlRow, ExecutionIncidentRow
 
 
 class DatabaseBoundaryError(SafeDomainError):
@@ -93,6 +104,130 @@ class InMemoryAuditGapLatchStore:
     def latch(self) -> None:
         with self._lock:
             self._latched = True
+
+
+class SqlAlchemyAuditGapLatchStore:
+    """Persist AUDIT_GAP and execution-control latch in one account UoW."""
+
+    __slots__ = ("_clock", "_environment", "_hashed_account", "_sessions")
+
+    def __init__(
+        self,
+        sessions: Callable[[], Session],
+        *,
+        environment: str,
+        hashed_account: str,
+        clock: Callable[[], datetime],
+    ) -> None:
+        if not callable(sessions) or not callable(clock):
+            raise TypeError("audit_gap_store_dependencies_required")
+        if environment not in {"TESTNET", "LIVE"}:
+            raise DatabaseBoundaryError("execution_environment_required")
+        if not is_canonical_sha256_reference(hashed_account):
+            raise DatabaseBoundaryError("canonical_hashed_account_required")
+        self._sessions = sessions
+        self._environment = environment
+        self._hashed_account = hashed_account
+        self._clock = clock
+
+    def is_latched(self) -> bool:
+        try:
+            with self._sessions() as session:
+                control = session.scalar(
+                    select(ExecutionControlRow).where(
+                        ExecutionControlRow.environment == self._environment,
+                        ExecutionControlRow.hashed_account == self._hashed_account,
+                    )
+                )
+                if control is None:
+                    return True
+                if (
+                    control.state == "LATCHED_CRITICAL"
+                    and control.reason == "audit_gap"
+                ):
+                    return True
+                incident = session.scalar(
+                    select(ExecutionIncidentRow).where(
+                        ExecutionIncidentRow.execution_control_id
+                        == control.execution_control_id,
+                        ExecutionIncidentRow.reason == "audit_gap",
+                        ExecutionIncidentRow.state == "OPEN",
+                    )
+                )
+                return incident is not None
+        except SQLAlchemyError:
+            return True
+
+    def latch(self) -> None:
+        now = ensure_utc(self._clock())
+        correlation_ref = _audit_gap_correlation_ref(
+            self._environment,
+            self._hashed_account,
+        )
+        try:
+            with self._sessions() as session, session.begin():
+                _lock_audit_gap_account(
+                    session,
+                    self._environment,
+                    self._hashed_account,
+                )
+                control = session.scalar(
+                    select(ExecutionControlRow)
+                    .where(
+                        ExecutionControlRow.environment == self._environment,
+                        ExecutionControlRow.hashed_account == self._hashed_account,
+                    )
+                    .with_for_update()
+                )
+                if control is None:
+                    raise DatabaseBoundaryError(
+                        "execution_control_required_for_audit_gap"
+                    )
+                existing = session.scalar(
+                    select(ExecutionIncidentRow)
+                    .where(
+                        ExecutionIncidentRow.execution_control_id
+                        == control.execution_control_id,
+                        ExecutionIncidentRow.reason == "audit_gap",
+                        ExecutionIncidentRow.state == "OPEN",
+                    )
+                    .with_for_update()
+                )
+                if existing is not None:
+                    if control.state != "LATCHED_CRITICAL":
+                        raise DatabaseBoundaryError(
+                            "audit_gap_execution_control_conflict"
+                        )
+                    return
+                control.state = "LATCHED_CRITICAL"
+                control.live_state = "LOCKED"
+                control.live_epoch += 1
+                control.incident_epoch += 1
+                control.reason = "audit_gap"
+                control.version += 1
+                control.updated_at = now
+                session.add(
+                    ExecutionIncidentRow(
+                        incident_id=str(
+                            uuid5(
+                                NAMESPACE_URL,
+                                "money-pipe:audit-gap:" + correlation_ref,
+                            )
+                        ),
+                        execution_control_id=control.execution_control_id,
+                        correlation_ref=correlation_ref,
+                        reason="audit_gap",
+                        state="OPEN",
+                        opened_at=now,
+                        resolved_at=None,
+                    )
+                )
+        except DatabaseBoundaryError:
+            raise
+        except SQLAlchemyError:
+            raise DatabaseBoundaryError(
+                "audit_gap_latch_repository_unavailable"
+            ) from None
 
 
 class DatabaseBoundaryMonitor:
@@ -190,3 +325,28 @@ def _require_observation(observation: DatabaseBoundaryObservation) -> None:
         raise DatabaseBoundaryError("nonnegative_database_metric_required")
     if observation.minimum_storage_free_bytes == 0:
         raise DatabaseBoundaryError("positive_storage_threshold_required")
+
+
+def _audit_gap_correlation_ref(environment: str, hashed_account: str) -> str:
+    material = f"AUDIT_GAP_V1|{environment}|{hashed_account}".encode("ascii")
+    return "sha256:" + hashlib.sha256(material).hexdigest()
+
+
+def _lock_audit_gap_account(
+    session: Session,
+    environment: str,
+    hashed_account: str,
+) -> None:
+    bind = session.get_bind()
+    if bind.dialect.name != "postgresql":
+        return
+    material = f"{environment}\0{hashed_account}".encode()
+    lock_key = int.from_bytes(
+        hashlib.sha256(material).digest()[:8],
+        "big",
+        signed=True,
+    )
+    session.execute(
+        text("SELECT pg_advisory_xact_lock(:lock_key)"),
+        {"lock_key": lock_key},
+    )
