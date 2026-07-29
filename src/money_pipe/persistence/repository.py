@@ -104,6 +104,31 @@ from money_pipe.risk.policy import ManualRiskPolicy, RiskRequest, RiskSnapshot
 
 _SAFE_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _AUDIT_WRITER = SqlAlchemyAuditWriter()
+_TARGET_TERMINAL_STATES = frozenset(
+    {
+        VenueOrderState.FILLED.value,
+        VenueOrderState.CANCELLED.value,
+        VenueOrderState.FAILED.value,
+        VenueOrderState.LIQUIDATED.value,
+        VenueOrderState.AUTO_DELEVERAGED.value,
+    }
+)
+_TARGET_ACTIVE_ORDER_STATES = frozenset(
+    {
+        VenueOrderState.WORKING.value,
+        VenueOrderState.PARTIALLY_FILLED.value,
+        VenueOrderState.FILLED.value,
+    }
+)
+_TARGET_REBUILD_BLOCKED_INTENT_STATES = frozenset(
+    {
+        "CANCELLED",
+        "COMPLETED",
+        "EXITING",
+        "FAILED",
+        "LATCHED_CRITICAL",
+    }
+)
 
 
 class PersistenceContractError(ValueError):
@@ -424,6 +449,7 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
             raise PersistenceContractError("positive_claim_lease_required")
         try:
             async with self._sessions() as session, session.begin():
+                await _resume_one_target_replacement(session, now=now)
                 predecessor = aliased(OutboxMessageRow)
                 predecessors_acked = or_(
                     OutboxMessageRow.kind != OutboxKind.GATE_ORDER.value,
@@ -679,6 +705,35 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                         await session.flush()
                     yield None
                     return
+                if not await _target_send_fence_allows(session, row):
+                    row.state = OutboxState.POISON.value
+                    row.poison_reason = "stale_target_revision"
+                    row.claim_owner = None
+                    row.claim_until = None
+                    if row.exchange_order_id is not None:
+                        order = await session.get(
+                            ExchangeOrderRow,
+                            row.exchange_order_id,
+                            with_for_update=True,
+                        )
+                        if (
+                            order is not None
+                            and order.gate_order_id is None
+                            and order.leg_id is not None
+                        ):
+                            order.state = VenueOrderState.CANCELLED.value
+                            order.finish_as = "superseded_before_send"
+                            order.terminal_at = now
+                            leg = await session.get(
+                                OrderLegRow,
+                                order.leg_id,
+                                with_for_update=True,
+                            )
+                            if leg is not None:
+                                leg.state = "CANCELLED"
+                    await session.flush()
+                    yield None
+                    return
                 if row.exposure_increasing and (
                     _control_authority(control) != expected_authority
                     or control.state != ExecutionControlState.RUNNING.value
@@ -793,13 +848,44 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                         result=gate_result,
                         now=now,
                     )
-                    if _gate_result_requires_reconciliation(gate_result):
+                    if (
+                        _gate_result_requires_reconciliation(gate_result)
+                        or (
+                            leg.leg_type == OrderLegType.TARGET.value
+                            and order.state in _TARGET_TERMINAL_STATES
+                        )
+                    ):
                         await _schedule_order_reconciliation(
                             session,
                             gate_result.exchange_order_id,
                             next_poll_at=now,
                         )
                     _mark_outbox_acked(row, result.external_reference, now=now)
+                    if leg.leg_type == OrderLegType.TARGET.value:
+                        protection = await session.scalar(
+                            select(ProtectionGenerationRow)
+                            .where(
+                                ProtectionGenerationRow.intent_id
+                                == intent.intent_id,
+                                ProtectionGenerationRow.state.notin_(
+                                    ("CLOSED", "SUPERSEDED")
+                                ),
+                            )
+                            .with_for_update()
+                        )
+                        if protection is not None:
+                            await _mark_target_revision_active_if_ready(
+                                session,
+                                intent=intent,
+                                protection=protection,
+                                now=now,
+                            )
+                            if protection.target_state == "DRAINING":
+                                await _resume_target_replacement(
+                                    session,
+                                    intent=intent,
+                                    now=now,
+                                )
                     if gate_result.venue_state is GateVenueState.FAILED:
                         await _terminate_later_gate_siblings(
                             session,
@@ -819,18 +905,79 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                         )
                     _preserve_submitted_reservation(reservation)
                 else:
-                    _mark_outbox_acked(row, result.external_reference, now=now)
-                    await _lock_account_for_intent(session, row.intent_id)
-                    generic_reservation = await session.scalar(
-                        select(RiskReservationRow)
-                        .where(RiskReservationRow.intent_id == row.intent_id)
-                        .with_for_update()
-                    )
+                    target_cancel_handled = False
                     if (
-                        generic_reservation is not None
-                        and generic_reservation.state == "ACTIVE"
+                        row.kind == OutboxKind.GATE_CANCEL.value
+                        and row.exchange_order_id is not None
                     ):
-                        generic_reservation.state = "SUBMITTED"
+                        await _lock_account_for_intent(session, row.intent_id)
+                        intent = await session.get(
+                            OrderIntentRow,
+                            row.intent_id,
+                            with_for_update=True,
+                        )
+                        order = await session.get(
+                            ExchangeOrderRow,
+                            row.exchange_order_id,
+                            with_for_update=True,
+                        )
+                        leg = (
+                            None
+                            if order is None or order.leg_id is None
+                            else await session.get(
+                                OrderLegRow,
+                                order.leg_id,
+                                with_for_update=True,
+                            )
+                        )
+                        if (
+                            intent is not None
+                            and order is not None
+                            and leg is not None
+                            and leg.leg_type == OrderLegType.TARGET.value
+                        ):
+                            gate_result = _require_bound_gate_result(
+                                row,
+                                result,
+                                disposition=GateOrderDisposition.ACCEPTED,
+                            )
+                            await _persist_gate_result(
+                                session,
+                                intent=intent,
+                                order=order,
+                                leg=leg,
+                                result=gate_result,
+                                now=now,
+                            )
+                            _mark_outbox_acked(
+                                row,
+                                result.external_reference,
+                                now=now,
+                            )
+                            await _schedule_order_reconciliation(
+                                session,
+                                order.exchange_order_id,
+                                next_poll_at=now,
+                            )
+                            await _resume_target_replacement(
+                                session,
+                                intent=intent,
+                                now=now,
+                            )
+                            target_cancel_handled = True
+                    if not target_cancel_handled:
+                        _mark_outbox_acked(row, result.external_reference, now=now)
+                        await _lock_account_for_intent(session, row.intent_id)
+                        generic_reservation = await session.scalar(
+                            select(RiskReservationRow)
+                            .where(RiskReservationRow.intent_id == row.intent_id)
+                            .with_for_update()
+                        )
+                        if (
+                            generic_reservation is not None
+                            and generic_reservation.state == "ACTIVE"
+                        ):
+                            generic_reservation.state = "SUBMITTED"
                 await session.flush()
         except OutboxNotFoundError, StaleClaimError:
             raise
@@ -895,7 +1042,40 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                     siblings,
                     now=now,
                 )
-                if prior_exposure:
+                target_rejection = leg.leg_type == OrderLegType.TARGET.value
+                if target_rejection:
+                    if order.gate_order_id is not None:
+                        await _schedule_order_reconciliation(
+                            session,
+                            order.exchange_order_id,
+                            next_poll_at=now,
+                        )
+                    protection = await session.scalar(
+                        select(ProtectionGenerationRow)
+                        .where(
+                            ProtectionGenerationRow.intent_id == intent.intent_id,
+                            ProtectionGenerationRow.state.notin_(
+                                ("CLOSED", "SUPERSEDED")
+                            ),
+                        )
+                        .with_for_update()
+                    )
+                    if protection is not None:
+                        await _mark_target_revision_active_if_ready(
+                            session,
+                            intent=intent,
+                            protection=protection,
+                            now=now,
+                        )
+                        if protection.target_state == "DRAINING":
+                            await _resume_target_replacement(
+                                session,
+                                intent=intent,
+                                now=now,
+                            )
+                    _set_intent_state(intent, "PAUSED", now=now)
+                    _preserve_submitted_reservation(reservation)
+                elif prior_exposure:
                     _set_intent_state(intent, "PAUSED", now=now)
                     _preserve_submitted_reservation(reservation)
                 else:
@@ -1191,6 +1371,32 @@ class SqlAlchemyOrderReconciliationRepository:
                     None if completed else now + poll_after
                 )
                 reconciliation.updated_at = now
+                if leg.leg_type == OrderLegType.TARGET.value:
+                    protection = await session.scalar(
+                        select(ProtectionGenerationRow)
+                        .where(
+                            ProtectionGenerationRow.intent_id
+                            == intent.intent_id,
+                            ProtectionGenerationRow.state.notin_(
+                                ("CLOSED", "SUPERSEDED")
+                            ),
+                        )
+                        .with_for_update()
+                    )
+                    if protection is not None:
+                        if protection.target_state in {"CREATING", "ACTIVE"}:
+                            await _mark_target_revision_active_if_ready(
+                                session,
+                                intent=intent,
+                                protection=protection,
+                                now=now,
+                            )
+                        if protection.target_state == "DRAINING":
+                            await _resume_target_replacement(
+                                session,
+                                intent=intent,
+                                now=now,
+                            )
                 await session.flush()
                 return ReconciliationMergeResult(
                     exchange_order_id=order.exchange_order_id,
@@ -1349,6 +1555,43 @@ def _sql_send_fence_is_live(
         and row.claim_until > now
         and row.fixed_request_expiry is not None
         and row.fixed_request_expiry > now
+    )
+
+
+async def _target_send_fence_allows(
+    session: AsyncSession,
+    row: OutboxMessageRow,
+) -> bool:
+    if (
+        row.kind != OutboxKind.GATE_ORDER.value
+        or row.exchange_order_id is None
+    ):
+        return True
+    order = await session.get(
+        ExchangeOrderRow,
+        row.exchange_order_id,
+        with_for_update=True,
+    )
+    if order is None or order.leg_id is None:
+        return True
+    leg = await session.get(OrderLegRow, order.leg_id, with_for_update=True)
+    if leg is None or leg.leg_type != OrderLegType.TARGET.value:
+        return True
+    intent = await session.get(OrderIntentRow, row.intent_id, with_for_update=True)
+    if intent is None or intent.market_type != MarketType.PERPETUAL.value:
+        return False
+    protection = await session.scalar(
+        select(ProtectionGenerationRow)
+        .where(
+            ProtectionGenerationRow.intent_id == row.intent_id,
+            ProtectionGenerationRow.state.notin_(("CLOSED", "SUPERSEDED")),
+        )
+        .with_for_update()
+    )
+    return (
+        protection is not None
+        and leg.target_revision == protection.target_revision
+        and protection.target_state in {"CREATING", "ACTIVE"}
     )
 
 
@@ -1819,15 +2062,23 @@ async def _persist_gate_result(
                 )
             )
 
+    normalized_state = _normalized_order_state(result)
     order.gate_order_id = result.gate_order_id
     order.state = _exchange_order_state(result)
+    order.finish_as = result.finish_as
+    order.last_reconciled_at = now
+    order.terminal_at = (
+        now if normalized_state.value in _TARGET_TERMINAL_STATES else None
+    )
     order.version = next_version
     leg.filled_quantity = result.cumulative_fill
     leg.owned_quantity = max(
         Decimal(0),
         result.cumulative_fill - leg.exited_quantity,
     )
-    if result.cumulative_fill == result.requested_quantity:
+    if normalized_state.value in _TARGET_TERMINAL_STATES:
+        leg.state = normalized_state.value
+    elif result.cumulative_fill == result.requested_quantity:
         leg.state = "FILLED"
     elif result.cumulative_fill > 0:
         leg.state = "PARTIALLY_FILLED"
@@ -2149,6 +2400,11 @@ async def _persist_protection_plan(
         current_row is not None
         and current_row.protected_quantity == plan.desired_quantity
     ):
+        await _resume_target_replacement(
+            session,
+            intent=intent,
+            now=now,
+        )
         return current_row.generation
     stop_exchange_order_id = await _persist_protection_order_plan(
         session,
@@ -2179,6 +2435,19 @@ async def _persist_protection_plan(
             next_exit_sequence=1,
             active_stop_exchange_order_id=None,
             pending_stop_exchange_order_id=stop_exchange_order_id,
+            target_revision=(
+                1 if intent.market_type == MarketType.PERPETUAL.value else 0
+            ),
+            target_state=(
+                "CREATING"
+                if intent.market_type == MarketType.PERPETUAL.value
+                else "CLOSED"
+            ),
+            target_sized_quantity=(
+                plan.desired_quantity
+                if intent.market_type == MarketType.PERPETUAL.value
+                else Decimal(0)
+            ),
             updated_at=now,
         )
         session.add(current_row)
@@ -2190,6 +2459,16 @@ async def _persist_protection_plan(
         current_row.state = "REPLACING" if plan.create_before_cancel else "PENDING_STOP"
         current_row.next_exit_sequence += 1
         current_row.updated_at = now
+        if (
+            current_row.target_revision > 0
+            and current_row.target_state != "CLOSED"
+        ):
+            await _begin_target_drain(
+                session,
+                intent=intent,
+                protection=current_row,
+                now=now,
+            )
     return plan.generation
 
 
@@ -2230,14 +2509,6 @@ async def _persist_protection_order_plan(
             row.leg_index
             for row in existing_legs
             if row.leg_type == OrderLegType.STOP.value
-        ),
-        default=-1,
-    )
-    next_target_index = 1 + max(
-        (
-            row.leg_index
-            for row in existing_legs
-            if row.leg_type == OrderLegType.TARGET.value
         ),
         default=-1,
     )
@@ -2303,6 +2574,7 @@ async def _persist_protection_order_plan(
             exited_quantity=Decimal(0),
             owned_quantity=Decimal(0),
             state="PLANNED",
+            target_revision=None,
         )
     )
     session.add(
@@ -2362,20 +2634,90 @@ async def _persist_protection_order_plan(
         row.leg_type == OrderLegType.TARGET.value
         for row in existing_legs
     )
-    target_pairs = (
-        ()
-        if prior_targets_exist
-        else tuple(
-            zip(
-                envelope.preview.targets,
-                plan.target_quantities,
-                strict=True,
-            )
+    if (
+        intent.market_type == MarketType.PERPETUAL.value
+        and not prior_targets_exist
+    ):
+        await _persist_target_revision(
+            session,
+            intent=intent,
+            envelope=envelope,
+            protection_generation=plan.generation,
+            target_revision=1,
+            target_quantities=plan.target_quantities,
+            now=now,
+        )
+    return stop_order_id
+
+
+async def _persist_target_revision(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    envelope: ManualPreSendEnvelope,
+    protection_generation: int,
+    target_revision: int,
+    target_quantities: tuple[Decimal, ...],
+    now: datetime,
+) -> None:
+    """Persist one deterministic perpetual target revision in one transaction."""
+    if (
+        intent.market_type != MarketType.PERPETUAL.value
+        or target_revision <= 0
+        or len(target_quantities) != len(envelope.preview.targets)
+    ):
+        raise PersistenceContractError("valid_perpetual_target_revision_required")
+    existing_legs = tuple(
+        await session.scalars(
+            select(OrderLegRow)
+            .where(OrderLegRow.intent_id == intent.intent_id)
+            .with_for_update()
         )
     )
+    revision_legs = tuple(
+        row
+        for row in existing_legs
+        if row.leg_type == OrderLegType.TARGET.value
+        and row.target_revision == target_revision
+    )
+    if revision_legs:
+        if tuple(row.requested_quantity for row in revision_legs) != target_quantities:
+            raise PersistenceContractError("target_revision_identity_conflict")
+        return
+    existing_outboxes = tuple(
+        await session.scalars(
+            select(OutboxMessageRow)
+            .where(OutboxMessageRow.intent_id == intent.intent_id)
+            .with_for_update()
+        )
+    )
+    next_target_index = 1 + max(
+        (
+            row.leg_index
+            for row in existing_legs
+            if row.leg_type == OrderLegType.TARGET.value
+        ),
+        default=-1,
+    )
+    next_submission_sequence = 1 + max(
+        (row.submission_sequence for row in existing_outboxes),
+        default=-1,
+    )
+    side = OrderSide.SELL if intent.direction == "LONG" else OrderSide.BUY
+    environment = Environment(intent.environment.lower())
+    authority = AuthorityEpochs(
+        intent.execution_attestation_id,
+        intent.live_epoch,
+        intent.risk_policy_epoch,
+    )
+    multiplier = (
+        Decimal(1)
+        if envelope.preview.futures_execution_terms is None
+        else envelope.preview.futures_execution_terms.quanto_multiplier
+    )
+    registry = LogicalSubmissionRegistry()
     for offset, (price, quantity) in enumerate(
-        target_pairs,
-        start=1,
+        zip(envelope.preview.targets, target_quantities, strict=True)
     ):
         identity = registry.register(
             LogicalSubmission(
@@ -2383,8 +2725,8 @@ async def _persist_protection_order_plan(
                 hashed_subaccount=intent.hashed_account,
                 intent_id=intent.intent_id,
                 leg_type=OrderLegType.TARGET,
-                leg_index=next_target_index + offset - 1,
-                protection_generation=plan.generation,
+                leg_index=next_target_index + offset,
+                protection_generation=protection_generation,
                 exit_attempt_sequence=None,
                 action=SubmissionAction.CLOSE,
                 side=side,
@@ -2406,12 +2748,13 @@ async def _persist_protection_order_plan(
                 leg_id=leg_id,
                 intent_id=intent.intent_id,
                 leg_type=OrderLegType.TARGET.value,
-                leg_index=next_target_index + offset - 1,
+                leg_index=next_target_index + offset,
                 requested_quantity=quantity,
                 filled_quantity=Decimal(0),
                 exited_quantity=Decimal(0),
                 owned_quantity=Decimal(0),
                 state="PLANNED",
+                target_revision=target_revision,
             )
         )
         session.add(
@@ -2421,12 +2764,8 @@ async def _persist_protection_order_plan(
                 exchange_order_id=exchange_order_id,
                 leg_id=leg_id,
                 exit_attempt_id=None,
-                quantity_unit=plan.quantity_unit,
-                quanto_multiplier=(
-                    Decimal(1)
-                    if envelope.preview.futures_execution_terms is None
-                    else envelope.preview.futures_execution_terms.quanto_multiplier
-                ),
+                quantity_unit=VenueQuantityUnit.CONTRACT,
+                quanto_multiplier=multiplier,
                 now=now,
             )
         )
@@ -2454,7 +2793,416 @@ async def _persist_protection_order_plan(
                 )
             )
         )
-    return stop_order_id
+
+
+async def _begin_target_drain(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    protection: ProtectionGenerationRow,
+    now: datetime,
+) -> None:
+    """Fence one old target revision and persist exact per-order cancels."""
+    if protection.target_revision <= 0:
+        protection.target_state = (
+            "CLOSED"
+            if intent.market_type == MarketType.SPOT.value
+            else "NONE"
+        )
+        protection.target_sized_quantity = Decimal(0)
+        protection.updated_at = now
+        return
+    protection.target_state = "DRAINING"
+    protection.updated_at = now
+    payload = await session.scalar(
+        select(ManualOrderPayloadRow)
+        .where(ManualOrderPayloadRow.intent_id == intent.intent_id)
+        .with_for_update()
+    )
+    if payload is None:
+        raise PersistenceContractError("manual_protection_payload_required")
+    legs = tuple(
+        row
+        for row in await session.scalars(
+            select(OrderLegRow)
+            .where(
+                OrderLegRow.intent_id == intent.intent_id,
+                OrderLegRow.leg_type == OrderLegType.TARGET.value,
+                OrderLegRow.target_revision == protection.target_revision,
+            )
+            .with_for_update()
+        )
+        if row.intent_id == intent.intent_id
+        and row.leg_type == OrderLegType.TARGET.value
+        and row.target_revision == protection.target_revision
+    )
+    leg_ids = tuple(row.leg_id for row in legs)
+    orders = (
+        ()
+        if not leg_ids
+        else tuple(
+            row
+            for row in await session.scalars(
+                select(ExchangeOrderRow)
+                .where(ExchangeOrderRow.leg_id.in_(leg_ids))
+                .with_for_update()
+            )
+            if row.leg_id in leg_ids
+        )
+    )
+    outboxes = tuple(
+        await session.scalars(
+            select(OutboxMessageRow)
+            .where(OutboxMessageRow.intent_id == intent.intent_id)
+            .with_for_update()
+        )
+    )
+    leg_by_id = {row.leg_id: row for row in legs}
+    existing_cancel_ids = {
+        row.exchange_order_id
+        for row in outboxes
+        if row.kind == OutboxKind.GATE_CANCEL.value
+    }
+    authority = AuthorityEpochs(
+        intent.execution_attestation_id,
+        intent.live_epoch,
+        intent.risk_policy_epoch,
+    )
+    next_sequence = 1 + max(
+        (row.submission_sequence for row in outboxes),
+        default=-1,
+    )
+    for offset, order in enumerate(orders):
+        leg = leg_by_id.get(order.leg_id or "")
+        if leg is None:
+            raise PersistenceContractError("target_revision_order_binding_required")
+        gate_outbox = next(
+            (
+                row
+                for row in outboxes
+                if row.kind == OutboxKind.GATE_ORDER.value
+                and row.exchange_order_id == order.exchange_order_id
+            ),
+            None,
+        )
+        if (
+            gate_outbox is not None
+            and gate_outbox.state
+            in {OutboxState.PENDING.value, OutboxState.CLAIMED.value}
+            and order.gate_order_id is None
+        ):
+            gate_outbox.state = OutboxState.POISON.value
+            gate_outbox.poison_reason = "target_revision_superseded"
+            gate_outbox.claim_owner = None
+            gate_outbox.claim_until = None
+            order.state = VenueOrderState.CANCELLED.value
+            order.finish_as = "superseded_before_send"
+            order.terminal_at = now
+            leg.state = "CANCELLED"
+            continue
+        if (
+            order.state in _TARGET_TERMINAL_STATES
+            or order.gate_order_id is None
+            or order.exchange_order_id in existing_cancel_ids
+        ):
+            continue
+        cancel_identity = hashlib.sha256(
+            (
+                "TARGET_CANCEL_V1|"
+                + intent.intent_id
+                + "|"
+                + str(protection.generation)
+                + "|"
+                + str(protection.target_revision)
+                + "|"
+                + order.exchange_order_id
+            ).encode("ascii")
+        ).hexdigest()
+        session.add(
+            _outbox_row(
+                OutboxMessage.pending(
+                    outbox_id=str(
+                        uuid5(
+                            NAMESPACE_URL,
+                            "money-pipe:target-cancel:" + cancel_identity,
+                        )
+                    ),
+                    intent_id=intent.intent_id,
+                    idempotency_key="target-cancel-" + cancel_identity,
+                    kind=OutboxKind.GATE_CANCEL,
+                    payload_ref=payload.payload_ref,
+                    exposure_increasing=False,
+                    authority=authority,
+                    created_at=now,
+                    next_retry_at=now,
+                    exchange_order_id=order.exchange_order_id,
+                    submission_sequence=next_sequence + offset,
+                )
+            )
+        )
+
+
+async def _advance_target_replacement_if_safe(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    protection: ProtectionGenerationRow,
+    envelope: ManualPreSendEnvelope,
+    now: datetime,
+) -> bool:
+    """Rebuild only after every old target cancel and terminal fill read is durable."""
+    if protection.target_state != "DRAINING":
+        return False
+    legs = tuple(
+        row
+        for row in await session.scalars(
+            select(OrderLegRow)
+            .where(
+                OrderLegRow.intent_id == intent.intent_id,
+                OrderLegRow.leg_type == OrderLegType.TARGET.value,
+                OrderLegRow.target_revision == protection.target_revision,
+            )
+            .with_for_update()
+        )
+        if row.intent_id == intent.intent_id
+        and row.leg_type == OrderLegType.TARGET.value
+        and row.target_revision == protection.target_revision
+    )
+    leg_ids = tuple(row.leg_id for row in legs)
+    orders = (
+        ()
+        if not leg_ids
+        else tuple(
+            row
+            for row in await session.scalars(
+                select(ExchangeOrderRow)
+                .where(ExchangeOrderRow.leg_id.in_(leg_ids))
+                .with_for_update()
+            )
+            if row.leg_id in leg_ids
+        )
+    )
+    outboxes = tuple(
+        await session.scalars(
+            select(OutboxMessageRow)
+            .where(OutboxMessageRow.intent_id == intent.intent_id)
+            .with_for_update()
+        )
+    )
+    if len(orders) != len(legs):
+        return False
+    for order in orders:
+        related = tuple(
+            row for row in outboxes if row.exchange_order_id == order.exchange_order_id
+        )
+        if any(
+            row.kind == OutboxKind.GATE_CANCEL.value
+            and row.state != OutboxState.ACKED.value
+            for row in related
+        ):
+            return False
+        if any(
+            row.kind == OutboxKind.GATE_ORDER.value
+            and row.state
+            not in {OutboxState.ACKED.value, OutboxState.POISON.value}
+            for row in related
+        ):
+            return False
+        if order.state not in _TARGET_TERMINAL_STATES:
+            return False
+        if order.gate_order_id is not None:
+            reconciliation = await session.get(
+                OrderReconciliationRow,
+                order.exchange_order_id,
+                with_for_update=True,
+            )
+            if reconciliation is None or reconciliation.completed_at is None:
+                return False
+    if (
+        intent.market_type == MarketType.SPOT.value
+        or intent.state in _TARGET_REBUILD_BLOCKED_INTENT_STATES
+    ):
+        protection.target_state = "CLOSED"
+        protection.target_sized_quantity = Decimal(0)
+        protection.updated_at = now
+        return True
+    owned = await _authoritative_owned_quantity(
+        session,
+        intent_id=intent.intent_id,
+    )
+    if owned <= 0:
+        protection.target_state = "CLOSED"
+        protection.target_sized_quantity = Decimal(0)
+        protection.updated_at = now
+        return True
+    allocation = ProtectionCoordinator(intent.intent_id).plan_owned_quantity(
+        None,
+        intent_id=intent.intent_id,
+        authoritative_owned=owned,
+        target_count=len(envelope.preview.targets),
+        quantity_quantum=envelope.preview.venue_quantity_quantum,
+        quantity_unit=VenueQuantityUnit.CONTRACT,
+    )
+    next_revision = protection.target_revision + 1
+    await _persist_target_revision(
+        session,
+        intent=intent,
+        envelope=envelope,
+        protection_generation=protection.generation,
+        target_revision=next_revision,
+        target_quantities=allocation.target_quantities,
+        now=now,
+    )
+    protection.target_revision = next_revision
+    protection.target_state = "CREATING"
+    protection.target_sized_quantity = owned
+    protection.updated_at = now
+    return True
+
+
+async def _mark_target_revision_active_if_ready(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    protection: ProtectionGenerationRow,
+    now: datetime,
+) -> bool:
+    if protection.target_state not in {"CREATING", "ACTIVE"}:
+        return False
+    legs = tuple(
+        row
+        for row in await session.scalars(
+            select(OrderLegRow)
+            .where(
+                OrderLegRow.intent_id == intent.intent_id,
+                OrderLegRow.leg_type == OrderLegType.TARGET.value,
+                OrderLegRow.target_revision == protection.target_revision,
+            )
+            .with_for_update()
+        )
+        if row.intent_id == intent.intent_id
+        and row.leg_type == OrderLegType.TARGET.value
+        and row.target_revision == protection.target_revision
+    )
+    if not legs:
+        return False
+    leg_ids = tuple(row.leg_id for row in legs)
+    orders = tuple(
+        row
+        for row in await session.scalars(
+            select(ExchangeOrderRow)
+            .where(ExchangeOrderRow.leg_id.in_(leg_ids))
+            .with_for_update()
+        )
+        if row.leg_id in leg_ids
+    )
+    outboxes = tuple(
+        await session.scalars(
+            select(OutboxMessageRow)
+            .where(OutboxMessageRow.intent_id == intent.intent_id)
+            .with_for_update()
+        )
+    )
+    if len(orders) != len(legs):
+        return False
+    order_states = {order.state for order in orders}
+    if (
+        any(
+            state in _TARGET_TERMINAL_STATES
+            and state != VenueOrderState.FILLED.value
+            for state in order_states
+        )
+        or order_states == {VenueOrderState.FILLED.value}
+    ):
+        protection.target_state = "DRAINING"
+        protection.updated_at = now
+        return False
+    if any(state not in _TARGET_ACTIVE_ORDER_STATES for state in order_states):
+        return False
+    for order in orders:
+        gate_outbox = next(
+            (
+                row
+                for row in outboxes
+                if row.kind == OutboxKind.GATE_ORDER.value
+                and row.exchange_order_id == order.exchange_order_id
+            ),
+            None,
+        )
+        if (
+            gate_outbox is None
+            or gate_outbox.state != OutboxState.ACKED.value
+        ):
+            return False
+    protection.target_state = "ACTIVE"
+    protection.updated_at = now
+    return True
+
+
+async def _resume_target_replacement(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    now: datetime,
+) -> bool:
+    protection = await session.scalar(
+        select(ProtectionGenerationRow)
+        .where(
+            ProtectionGenerationRow.intent_id == intent.intent_id,
+            ProtectionGenerationRow.state.notin_(("CLOSED", "SUPERSEDED")),
+        )
+        .with_for_update()
+    )
+    if protection is None or protection.target_state != "DRAINING":
+        return False
+    await _begin_target_drain(
+        session,
+        intent=intent,
+        protection=protection,
+        now=now,
+    )
+    payload = await session.scalar(
+        select(ManualOrderPayloadRow)
+        .where(ManualOrderPayloadRow.intent_id == intent.intent_id)
+        .with_for_update()
+    )
+    if payload is None:
+        raise PersistenceContractError("manual_protection_payload_required")
+    return await _advance_target_replacement_if_safe(
+        session,
+        intent=intent,
+        protection=protection,
+        envelope=_verified_payload_envelope(payload),
+        now=now,
+    )
+
+
+async def _resume_one_target_replacement(
+    session: AsyncSession,
+    *,
+    now: datetime,
+) -> bool:
+    """Give every dispatcher poll a durable restart path for one drain."""
+    seed = await session.scalar(
+        select(ProtectionGenerationRow)
+        .where(ProtectionGenerationRow.target_state == "DRAINING")
+        .order_by(
+            ProtectionGenerationRow.updated_at,
+            ProtectionGenerationRow.protection_generation_id,
+        )
+        .limit(1)
+    )
+    if seed is None or seed.target_state != "DRAINING":
+        return False
+    intent = await session.get(OrderIntentRow, seed.intent_id)
+    if intent is None:
+        raise PersistenceContractError("intent_not_found")
+    await _lock_account_for_intent(session, intent.intent_id)
+    return await _resume_target_replacement(
+        session,
+        intent=intent,
+        now=now,
+    )
 
 
 def _protection_exchange_order_row(
@@ -2583,6 +3331,8 @@ def _gate_trade_evidence_hash(
 
 
 def _exchange_order_state(result: GateOrderResult) -> str:
+    if isinstance(result.venue_state, VenueOrderState):
+        return result.venue_state.value
     if result.venue_state in (
         GateVenueState.FAILED,
         GateVenueState.HTTP_REJECTED,

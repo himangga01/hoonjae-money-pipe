@@ -225,6 +225,10 @@ class OrderLegRow(Base):
     exited_quantity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
     owned_quantity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
     state: Mapped[str] = mapped_column(String(32), nullable=False)
+    target_revision: Mapped[int | None] = mapped_column(
+        BigInteger,
+        nullable=True,
+    )
 
     __table_args__ = (
         UniqueConstraint("intent_id", "leg_type", "leg_index", name="uq_order_leg_identity"),
@@ -232,6 +236,12 @@ class OrderLegRow(Base):
             "leg_index >= 0 AND requested_quantity >= 0 AND filled_quantity >= 0 "
             "AND exited_quantity >= 0 AND owned_quantity >= 0",
             name="nonnegative_values",
+        ),
+        CheckConstraint(
+            "(leg_type = 'TARGET' AND target_revision IS NOT NULL "
+            "AND target_revision > 0) "
+            "OR (leg_type <> 'TARGET' AND target_revision IS NULL)",
+            name="target_revision",
         ),
     )
 
@@ -270,6 +280,24 @@ class ProtectionGenerationRow(Base):
         ForeignKey("exchange_order.exchange_order_id", ondelete="RESTRICT"),
         nullable=True,
     )
+    target_revision: Mapped[int] = mapped_column(
+        BigInteger,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+    target_state: Mapped[str] = mapped_column(
+        String(24),
+        nullable=False,
+        default="NONE",
+        server_default=text("'NONE'"),
+    )
+    target_sized_quantity: Mapped[Decimal] = mapped_column(
+        AMOUNT,
+        nullable=False,
+        default=Decimal(0),
+        server_default=text("0"),
+    )
     updated_at: Mapped[datetime | None] = mapped_column(UTC_TIME, nullable=True)
 
     __table_args__ = (
@@ -282,6 +310,15 @@ class ProtectionGenerationRow(Base):
         CheckConstraint(
             "quantity_unit IS NULL OR quantity_unit IN ('BASE_ASSET', 'CONTRACT')",
             name="quantity_unit",
+        ),
+        CheckConstraint(
+            "target_revision >= 0 "
+            "AND target_state IN ('NONE', 'CREATING', 'ACTIVE', 'DRAINING', 'CLOSED')",
+            name="target_revision_state",
+        ),
+        CheckConstraint(
+            "target_sized_quantity >= 0",
+            name="target_sized_quantity",
         ),
     )
 
