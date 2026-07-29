@@ -55,10 +55,12 @@ backup 실행 예시는 값이 아닌 provider reference가 준비된 셸에서�
 /opt/money-pipe/backup.sh
 ```
 
-`deploy/postgres/backup.sh`는 `pg_basebackup --wal-method=stream` 결과를 PBKDF2 기반 암호화 파일로
-만들고 checksum을 함께 보존한다. `archive-wal.sh`와 `restore-wal.sh`는 WAL과 checksum을
-같이 검증하며 passphrase 값은 출력하지 않는다. 이 저장소에서는 실제 PostgreSQL 18 archive
-환경 실행과 35일 보존 검증을 수행하지 않았으므로 상태는 `NOT_RUN`이다.
+`deploy/postgres/backup.sh`는 `pg_basebackup --format=tar --wal-method=fetch`의 stdout을
+FIFO로 직접 PBKDF2 암호화해 평문 PGDATA나 평문 tar를 디스크에 만들지 않는다. 이전 실행의
+제한된 staging 경로는 다음 실행 전에 fail-closed 방식으로 정리한다. continuous WAL은 별도의
+`archive-wal.sh`가 담당하고 `restore-wal.sh`가 checksum과 함께 검증하며 passphrase 값은
+출력하지 않는다. 이 저장소에서는 실제 PostgreSQL 18 archive 환경 실행과 35일 보존 검증을
+수행하지 않았으므로 상태는 `NOT_RUN`이다.
 
 ## 5. PITR 복원 순서
 
@@ -177,6 +179,8 @@ pitr:
   implementation_status: SCAFFOLD
   real_postgresql_18_restore: NOT_RUN
   encrypted_daily_base_backup: required
+  base_backup_plaintext_on_disk: forbidden
+  base_backup_stream: pg_basebackup_tar_stdout_to_fifo_to_encryption
   continuous_wal: required
   archive_timeout_seconds: 300
   retention_days: 35

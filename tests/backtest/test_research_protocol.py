@@ -8,6 +8,7 @@ from money_pipe.research.manifest import ManifestError, TimeRange
 from money_pipe.research.splits import (
     HoldoutGuard,
     HoldoutState,
+    OfflineInMemoryHoldoutConsumptionStore,
     ResearchProtocol,
     build_research_plan,
 )
@@ -96,3 +97,28 @@ def test_post_reveal_candidate_change_consumes_holdout_and_trade_shortfall_fails
     with pytest.raises(ManifestError, match="holdout_consumed_by_candidate_change"):
         guard.assert_candidate_unchanged(HASH_B)
     assert guard.state is HoldoutState.CONSUMED
+
+
+def test_offline_store_rejects_same_dataset_interval_under_new_evaluation() -> None:
+    store = OfflineInMemoryHoldoutConsumptionStore()
+    holdout = TimeRange(_at(2025), _at(2026))
+    store.consume_once(
+        evaluation_id=HASH_A,
+        dataset_id=HASH_B,
+        holdout=holdout,
+        candidate_hash=HASH_A,
+        risk_policy_hash=HASH_B,
+        completed_trades=30,
+        minimum_trades=30,
+    )
+
+    with pytest.raises(ManifestError, match="holdout_already_revealed"):
+        store.consume_once(
+            evaluation_id=f"sha256:{'c' * 64}",
+            dataset_id=HASH_B,
+            holdout=holdout,
+            candidate_hash=f"sha256:{'d' * 64}",
+            risk_policy_hash=f"sha256:{'e' * 64}",
+            completed_trades=30,
+            minimum_trades=30,
+        )

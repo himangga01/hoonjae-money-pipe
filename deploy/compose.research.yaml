@@ -33,6 +33,14 @@ services:
       - |
         dsn="$$(cat /run/secrets/research_database_url)"
         [ "$$(psql "$$dsn" -Atqc 'SELECT current_user')" = "money_pipe_research_only" ]
+        [ "$$(psql "$$dsn" -Atqc \
+          "SELECT has_table_privilege(current_user, 'research.holdout_consumption', 'INSERT')")" = "f" ]
+        [ "$$(psql "$$dsn" -Atqc \
+          "SELECT bool_and(has_function_privilege(current_user, p.oid, 'EXECUTE'))
+             FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'research'
+              AND p.proname = 'consume_holdout_once'")" = "t" ]
     secrets:
       - research_database_url
     networks:
@@ -46,7 +54,7 @@ services:
   research-worker:
     image: "${MONEY_PIPE_RESEARCH_IMAGE:?set immutable research image repository}@sha256:${MONEY_PIPE_RESEARCH_IMAGE_DIGEST:?set 64-character image digest}"
     entrypoint: ["/bin/sh", "/opt/money-pipe/verify-research-artifact.sh"]
-    command: ["python", "-m", "money_pipe.research.worker"]
+    command: ["python", "-m", "money_pipe.research.worker", "validate-boundary"]
     restart: "no"
     user: "10002:10002"
     read_only: true

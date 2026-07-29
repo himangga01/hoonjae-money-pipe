@@ -3,10 +3,12 @@
 이 문서는 승인된 명세를 로컬·CI·테스트넷에서 검증하는 실행 안내다. 실거래 활성화 안내가 아니며
 실제 키·토큰·사용자 ID를 명령행, 파일, 로그에 넣지 않는다.
 
-## 현재 기록된 검증 상태
+## Hardening 이전에 기록된 검증 상태
 
 아래 절차 중 실제로 실행된 범위는 2026-07-29 KST의 로컬 검증 기록을 기준으로 한다. 실행하지
-않은 항목은 통과로 간주하지 않는다.
+않은 항목은 통과로 간주하지 않는다. 표의 통과 개수와 실행 결과는
+`HISTORICAL_PRE_HARDENING`이며 commit `3ae46f9`에만 고정된다. 현재 작업 트리나 이후
+commit의 회귀 통과 증거가 아니다.
 
 | 구분 | 상태 | 기록된 결과 |
 | --- | --- | --- |
@@ -265,6 +267,9 @@ validation_layers:
     live_default: locked
     quickstart_can_unlock_live: false
 recorded_validation:
+  status: HISTORICAL_PRE_HARDENING
+  bound_commit: 3ae46f9
+  applies_to_current_tree: false
   date: 2026-07-29 KST
   pass:
     dependency:

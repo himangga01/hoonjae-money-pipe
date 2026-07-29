@@ -6,7 +6,7 @@
 
 **브랜치**: `001-personal-crypto-trading`  
 **기능 명세**: [spec.md](spec.md)  
-**입력**: 승인된 기능 명세, [기술 조사](research.md), 헌장 1.1.0
+**입력**: 승인된 기능 명세, [기술 조사](research.md), 헌장 2.0.0
 
 ## 한국어 요약
 
@@ -134,7 +134,7 @@ tests/
 
 **Branch**: `001-personal-crypto-trading` | **Date**: 2026-07-12 | **Spec**: [spec.md](spec.md)
 
-**Input**: Approved specification, [research decisions](research.md), Constitution 1.1.0
+**Input**: Approved specification, [research decisions](research.md), Constitution 2.0.0
 
 ## Summary
 

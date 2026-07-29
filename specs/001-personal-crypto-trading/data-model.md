@@ -205,13 +205,25 @@ holdout `[start,end)`, purge/embargo, normalized capital과 flat-boundary 규칙
 
 StrategyVersion은 immutable rule/parameter/artifact hash다. TrialRegistry는 실행 전 family, search space,
 selection rule, expected trial set과 sequence hash를 고정한다. TrialAttempt는 결과 열람 여부, 상태,
-return-vector hash와 infrastructure failure를 append-only로 기록한다. 미완료 열람 trial은 승격을 차단한다.
+return-vector hash와 infrastructure failure를 append-only로 기록한다. SQL
+`trial_registry_snapshot`은 registry key, 이전·현재 sequence hash, event count, canonical snapshot,
+return matrix hash와 7년 retention 시각을 변경 없이 추가하며 재시작 때 전체 event와 return matrix를
+다시 검증한다. 미완료 열람 trial은 승격을 차단한다.
+
+#### HoldoutConsumption
+
+최종 holdout 공개는 `HOLDOUT_CONSUMPTION_V2` receipt로 dataset, 정확한 `[start,end)`,
+evaluation, strategy, RiskPolicy, 최소·완료 거래 수를 결속한다. `(dataset_id, holdout_start,
+holdout_end)`는 전역 unique이므로 candidate·RiskPolicy·evaluation ID를 바꿔도 같은 구간을 다시
+사용할 수 없다. 연구 DB role은 table INSERT 권한 없이 제한된 `consume_holdout_once` 함수만
+실행한다.
 
 #### BacktestRun / Scorecard
 
 run은 engine/cost model version, input hashes, event/trade/daily-return hashes와 base/A/B/C/D 결과를 가진다.
 Scorecard는 `SCORE_V1`, 구성요소, DSR, PBO, holdout metrics, undefined reason, hard-gate pass/fail을
-Decimal로 보존한다.
+Decimal로 보존한다. scorecard hash 입력에는 전체 `ScoreInputs`, DSR/PBO를 반영한 전체
+`HardGateMetrics`, 검증된 holdout receipt hash가 포함된다.
 
 #### PromotionDecision
 
@@ -236,7 +248,8 @@ WORM confirmation에 결속한다. Tombstone은 TTL payload ID/hash, deletion re
 ### 핵심 데이터베이스 제약
 
 - unique: Telegram update/callback, fill ID, client text mapping, outbox idempotency key,
-  `(intent,generation,exit_sequence)`
+  `(intent,generation,exit_sequence)`, `(dataset_id,holdout_start,holdout_end)`,
+  `(trial_registry_key,event_count)`
 - partial unique: intent당 열린 fenced close 1개, base asset/contract당 active owner 1개
 - check: Decimal quantity/price non-negative where applicable, live order requires current attestation/epochs,
   `close`/`reduce_only` combinations, state enum validity

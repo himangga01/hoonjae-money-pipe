@@ -1,12 +1,12 @@
 """RESEARCH_PROTOCOL_V1 expanding walk-forward and one-time holdout state."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from enum import StrEnum
 from typing import Protocol
 
 from money_pipe.config import is_canonical_sha256_reference
-from money_pipe.research.manifest import ManifestError, TimeRange
+from money_pipe.research.manifest import ManifestError, TimeRange, canonical_hash
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,6 +74,12 @@ class HoldoutReceipt:
     holdout: TimeRange
     candidate_hash: str
     completed_trades: int
+    dataset_id: str | None = None
+    evaluation_id: str | None = None
+    risk_policy_hash: str | None = None
+    minimum_trades: int | None = None
+    receipt_hash: str | None = None
+    source_type: str | None = None
 
 
 class HoldoutGuard:
@@ -153,6 +159,7 @@ class HoldoutConsumptionStore(Protocol):
         self,
         *,
         evaluation_id: str,
+        dataset_id: str,
         holdout: TimeRange,
         candidate_hash: str,
         risk_policy_hash: str,
@@ -169,29 +176,36 @@ class OfflineInMemoryHoldoutConsumptionStore:
 
     def __init__(self) -> None:
         self._entries: dict[str, tuple[str, str, HoldoutGuard]] = {}
+        self._consumed_intervals: set[tuple[str, object, object]] = set()
 
     def consume_once(
         self,
         *,
         evaluation_id: str,
+        dataset_id: str,
         holdout: TimeRange,
         candidate_hash: str,
         risk_policy_hash: str,
         completed_trades: int,
         minimum_trades: int,
     ) -> HoldoutReceipt:
-        if not isinstance(evaluation_id, str) or not evaluation_id:
-            raise ManifestError("evaluation_id_required")
-        if not is_canonical_sha256_reference(risk_policy_hash):
+        if not all(
+            is_canonical_sha256_reference(value)
+            for value in (evaluation_id, dataset_id, risk_policy_hash)
+        ):
             raise ManifestError("canonical_sha256_reference_required")
+        interval_identity = (dataset_id, holdout.start, holdout.end)
         entry = self._entries.get(evaluation_id)
         if entry is None:
+            if interval_identity in self._consumed_intervals:
+                raise ManifestError("holdout_already_revealed")
             guard = HoldoutGuard(
                 holdout=holdout,
                 frozen_candidate_hash=candidate_hash,
                 minimum_trades=minimum_trades,
             )
             self._entries[evaluation_id] = (candidate_hash, risk_policy_hash, guard)
+            self._consumed_intervals.add(interval_identity)
         else:
             stored_candidate_hash, stored_risk_policy_hash, guard = entry
             if (
@@ -200,10 +214,84 @@ class OfflineInMemoryHoldoutConsumptionStore:
                 or holdout != guard.holdout
             ):
                 guard.assert_candidate_unchanged("")
-        return guard.reveal(
+        bare_receipt = guard.reveal(
             candidate_hash=candidate_hash,
             completed_trades=completed_trades,
         )
+        return bind_holdout_receipt(
+            bare_receipt,
+            evaluation_id=evaluation_id,
+            dataset_id=dataset_id,
+            risk_policy_hash=risk_policy_hash,
+            minimum_trades=minimum_trades,
+        )
+
+
+def bind_holdout_receipt(
+    receipt: HoldoutReceipt,
+    *,
+    evaluation_id: str,
+    dataset_id: str,
+    risk_policy_hash: str,
+    minimum_trades: int,
+) -> HoldoutReceipt:
+    """Bind the revealed interval to every identity needed for later verification."""
+    if not isinstance(receipt, HoldoutReceipt):
+        raise ManifestError("holdout_receipt_required")
+    if not all(
+        is_canonical_sha256_reference(value)
+        for value in (
+            evaluation_id,
+            dataset_id,
+            receipt.candidate_hash,
+            risk_policy_hash,
+        )
+    ):
+        raise ManifestError("canonical_sha256_reference_required")
+    payload = {
+        "candidate_hash": receipt.candidate_hash,
+        "completed_trades": receipt.completed_trades,
+        "dataset_id": dataset_id,
+        "evaluation_id": evaluation_id,
+        "holdout_end": receipt.holdout.end.isoformat(),
+        "holdout_start": receipt.holdout.start.isoformat(),
+        "minimum_trades": minimum_trades,
+        "risk_policy_hash": risk_policy_hash,
+        "state": receipt.state.value,
+        "version": "HOLDOUT_CONSUMPTION_V2",
+    }
+    return replace(
+        receipt,
+        dataset_id=dataset_id,
+        evaluation_id=evaluation_id,
+        risk_policy_hash=risk_policy_hash,
+        minimum_trades=minimum_trades,
+        receipt_hash=canonical_hash(payload),
+        source_type="HOLDOUT_CONSUMPTION_V2",
+    )
+
+
+def verify_holdout_receipt(receipt: HoldoutReceipt) -> None:
+    """Recompute every receipt binding before it can enter promotion evidence."""
+    if (
+        not isinstance(receipt, HoldoutReceipt)
+        or receipt.dataset_id is None
+        or receipt.evaluation_id is None
+        or receipt.risk_policy_hash is None
+        or receipt.minimum_trades is None
+        or receipt.receipt_hash is None
+        or receipt.source_type != "HOLDOUT_CONSUMPTION_V2"
+    ):
+        raise ManifestError("canonical_holdout_receipt_required")
+    expected = bind_holdout_receipt(
+        receipt,
+        evaluation_id=receipt.evaluation_id,
+        dataset_id=receipt.dataset_id,
+        risk_policy_hash=receipt.risk_policy_hash,
+        minimum_trades=receipt.minimum_trades,
+    )
+    if expected.receipt_hash != receipt.receipt_hash:
+        raise ManifestError("canonical_holdout_receipt_required")
 
 
 def build_research_plan(

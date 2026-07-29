@@ -80,6 +80,29 @@ def test_0004_persists_promotion_evidence_and_scheduler_desired_state() -> None:
         assert f"CREATE TABLE {table_name}" in migration
 
 
+def test_0005_binds_holdout_intervals_and_persists_trial_registry_snapshots() -> None:
+    revision = MIGRATIONS / "0005_research_evidence_hardening.py"
+    assert revision.exists()
+    migration = revision.read_text(encoding="utf-8")
+    assert 'revision = "0005_research_evidence_hardening"' in migration
+    assert 'down_revision = "0004_durable_promotion_authority"' in migration
+    assert "ADD COLUMN dataset_id VARCHAR(71) NOT NULL" in migration
+    assert "UNIQUE (dataset_id, holdout_start, holdout_end)" in migration
+    assert "BEFORE UPDATE OR DELETE ON holdout_consumption" in migration
+    assert "CREATE TABLE trial_registry_snapshot" in migration
+    assert "BEFORE UPDATE OR DELETE ON trial_registry_snapshot" in migration
+    assert {
+        "dataset_id",
+        "holdout_start",
+        "holdout_end",
+    } <= set(Base.metadata.tables["holdout_consumption"].columns)
+    assert "uq_holdout_consumption_dataset_interval" in constraint_names(
+        "holdout_consumption",
+        UniqueConstraint,
+    )
+    assert "trial_registry_snapshot" in Base.metadata.tables
+
+
 def test_manual_confirmation_persists_hashes_and_references_only() -> None:
     table = Base.metadata.tables["manual_confirmation"]
     assert {"preview_id", "nonce_hash", "telegram_receipt_ref"} <= set(table.columns.keys())

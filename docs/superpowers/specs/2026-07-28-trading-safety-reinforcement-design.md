@@ -3,7 +3,7 @@
 **작성일**: 2026-07-28
 **대상 기능**: `001-personal-crypto-trading`의 T028, T037, T038 및 직접 연결된 실행 안전 경계
 **설계 상태**: 사용자 방향 승인 완료, 작성 문서 최종 검토 대기
-**기준 헌장**: `.specify/memory/constitution.md` 1.1.0
+**기준 헌장**: `.specify/memory/constitution.md` 2.0.0
 **실거래 상태**: 기본 잠금 유지
 
 ## 한국어 설계

@@ -10,7 +10,7 @@
 
 ## 전역 제약
 
-- `.specify/memory/constitution.md` 1.1.0과 승인된 설계 문서가 최우선이다.
+- `.specify/memory/constitution.md` 2.0.0과 승인된 설계 문서가 최우선이다.
 - 현재 working tree의 기존 T028/T037/T038 변경을 보존하고, 명시된 파일만 stage한다.
 - 새 Markdown은 한국어를 먼저 쓰고 구분선 뒤에 구조화 영문을 둔다.
 - float, API key, Gate secret, Telegram bot token, 평문 Telegram ID, raw nonce, 원문 signal은 새 저장·로그·감사 필드에 넣지 않는다.

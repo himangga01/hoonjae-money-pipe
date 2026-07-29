@@ -90,6 +90,7 @@ class ReproducibleResearchService:
         pbo = pbo_cscv_v1(matrix.rows, trial_ids=matrix.trial_ids)
         receipt = request.holdout_store.consume_once(
             evaluation_id=evaluation.evaluation_id,
+            dataset_id=dataset_id,
             holdout=evaluation.holdout,
             candidate_hash=evaluation.strategy_hash,
             risk_policy_hash=evaluation.risk_policy_hash,
@@ -122,6 +123,8 @@ class ReproducibleResearchService:
             event_hash=event_hash,
             trade_hash=trade_hash,
             daily_return_hash=daily_return_hash,
+            score_inputs=request.score_inputs,
+            hard_gate_metrics=authoritative_gates,
             score=score,
             dsr=dsr,
             pbo=pbo,

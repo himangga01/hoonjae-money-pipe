@@ -167,7 +167,11 @@ network, credential set으로 분리한다. 현재 개발 호스트에는 Docker
 - `compose.yaml`에는 obsolete `version` 키를 쓰지 않는다.
 - image digest, service-scoped secret file, DB healthcheck와 one-shot migration을 사용한다.
 - 연구 DB bootstrap superuser와 `LOGIN` 가능한 제한 runtime role을 분리하고 worker 시작 전에
-  `current_user`를 검증한다.
+  `current_user`를 검증한다. runtime role은 연구 table에 SELECT만 가지며 holdout 소비는
+  `SECURITY DEFINER consume_holdout_once` 함수 실행으로 제한한다.
+- `money_pipe.research.worker`의 최소 실행 entrypoint는 live lock, exchange egress 금지,
+  promotion write 금지와 secret file·mount 존재만 검증하며 secret 값은 읽거나 출력하지 않는다.
+  실제 Compose 기동과 PostgreSQL 함수 실행은 이번 로컬 범위에서 `NOT_RUN`이다.
 - testnet compose는 기본 offline stack과 병합하지 않는다. 미조립 executor profile은 기본
   시작에서 제외되지만 명시적 service 지정은 profile을 활성화하므로 보안 경계로 간주하지 않는다.
 - restore는 항상 live locked로 시작한다. 현재 스크립트는 checksum, target time,
@@ -221,10 +225,21 @@ research:
   vectorbt_role: optional_candidate_screening_only
   holdout_consumption:
     public_store: atomic_durable_port
-    bindings: [evaluation_id, holdout, strategy_hash, risk_policy_hash]
+    source_receipt_type: HOLDOUT_CONSUMPTION_V2
+    bindings: [dataset_id, exact_holdout_start_end, evaluation_id, strategy_hash, risk_policy_hash]
+    global_one_use_key: [dataset_id, holdout_start, holdout_end]
+    receipt_hash_recomputed_before_scorecard: true
     in_memory: explicit_offline_test_only
+    research_role_write_boundary: SECURITY_DEFINER_consume_holdout_once
+    research_role_table_insert: prohibited
+  trial_registry:
+    persistence: sql_append_only_snapshots
+    restart_replay: exact_event_and_return_matrix_verification
+    retention_years: 7
   oos_matrix_dates: exact_manifest_pre_holdout_utc_daily_union
   cost_input_hash: [base_fee, base_slippage, funding_debit, funding_credit, complete_named_scenario]
+  cost_named_vector_boundary: exact_frozen_vector_required
+  scorecard_binding: [full_score_inputs, full_hard_gate_metrics, holdout_receipt_hash]
   required_scenarios:
     score: [A, B, C, D]
     hard_gate: [BASE, A, B, C, D]
@@ -240,6 +255,13 @@ deployment:
     bootstrap_role_separate: true
     limited_runtime_login: true
     current_user_preflight: required
+    table_write: prohibited
+    holdout_consume_function_execute_only: true
+    actual_compose_and_postgresql_rpc: NOT_RUN
+  research_worker:
+    executable_entrypoint: money_pipe.research.worker_validate-boundary
+    promotion_write: false
+    actual_compose_run: NOT_RUN
   testnet_compose:
     merge_with_offline_base: prohibited
     executor_status: NOT_ASSEMBLED

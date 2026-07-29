@@ -201,6 +201,50 @@ def test_golden_research_run_is_reproducible_and_scorecard_is_secret_safe() -> N
     assert "token" not in rendered.lower()
 
 
+def test_scorecard_binds_full_score_gate_and_holdout_receipt_inputs() -> None:
+    result = ReproducibleResearchService().run(_request())
+    payload = result.scorecard.payload()
+
+    assert payload["score_inputs"] == {
+        "base_net_return": "0.2",
+        "cagr": "0.25",
+        "calmar": "2.5",
+        "completed_trades": 100,
+        "free_parameter_count": 1,
+        "largest_positive_segment_share": "0.25",
+        "max_drawdown": "0.1",
+        "positive_walk_forward_ratio": "0.75",
+        "profit_factor": "1.5",
+        "required_stress_returns": [
+            ["A", "0.18"],
+            ["B", "0.15"],
+            ["C", "0.12"],
+            ["D", "0.1"],
+        ],
+        "risk_policy_version": "RISK_V1",
+        "unfillable_order_ratio": "0.05",
+    }
+    hard_gate_metrics = payload["hard_gate_metrics"]
+    assert hard_gate_metrics["dsr_probability"] == payload["dsr_probability"]
+    assert hard_gate_metrics["pbo_probability"] == payload["pbo_probability"]
+    assert hard_gate_metrics["base_and_stress_returns"][0] == ["BASE", "0.2"]
+    assert payload["holdout"]["dataset_id"] == result.scorecard.dataset_id
+    assert payload["holdout"]["evaluation_id"] == result.scorecard.evaluation_id
+    assert payload["holdout"]["receipt_hash"].startswith("sha256:")
+    assert payload["holdout"]["source_type"] == "HOLDOUT_CONSUMPTION_V2"
+
+
+def test_scorecard_rejects_a_tampered_holdout_receipt_hash() -> None:
+    result = ReproducibleResearchService().run(_request())
+    tampered_receipt = replace(
+        result.scorecard.holdout_receipt,
+        receipt_hash=HASH_A,
+    )
+
+    with pytest.raises(ManifestError, match="canonical_holdout_receipt_required"):
+        replace(result.scorecard, holdout_receipt=tampered_receipt)
+
+
 def test_holdout_reuse_and_incomplete_registry_fail_closed() -> None:
     request = _request()
     ReproducibleResearchService().run(request)

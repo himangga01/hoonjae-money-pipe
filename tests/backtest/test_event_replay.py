@@ -8,6 +8,7 @@ import pytest
 from money_pipe.domain.enums import OrderSide
 from money_pipe.research.costs import (
     BaseCostModel,
+    CostScenario,
     CostScenarioName,
     apply_cost_scenario,
     cost_stress_v1,
@@ -308,3 +309,47 @@ def test_combined_stress_applies_stop_gap_to_exit_event() -> None:
     assert event.reason is ExitReason.STOP
     assert event.execution_price == Decimal("75.0")
     assert event.stop_gap_multiplier == Decimal("1.5")
+
+
+def test_apply_cost_scenario_rejects_a_tampered_named_vector() -> None:
+    tampered = CostScenario(
+        name=CostScenarioName.D,
+        fee_multiplier=Decimal("1.4"),
+        slippage_multiplier=Decimal("1.5"),
+        funding_debit_multiplier=Decimal("1.5"),
+        funding_credit_multiplier=Decimal("0"),
+        signal_delay_bars=1,
+        new_order_delay_bars=1,
+        cancel_delay_bars=2,
+        fill_depth_cap_multiplier=Decimal("0.5"),
+        stop_gap_multiplier=Decimal("1.5"),
+    )
+
+    with pytest.raises(ManifestError, match="cost_stress_v1_vector_mismatch"):
+        apply_cost_scenario(BaseCostModel.zero(), tampered)
+
+
+def test_exit_replay_rejects_a_tampered_named_vector() -> None:
+    from money_pipe.research.replay import adverse_exit_event
+
+    tampered = CostScenario(
+        name=CostScenarioName.D,
+        fee_multiplier=Decimal("1.5"),
+        slippage_multiplier=Decimal("1.5"),
+        funding_debit_multiplier=Decimal("1.5"),
+        funding_credit_multiplier=Decimal("0"),
+        signal_delay_bars=1,
+        new_order_delay_bars=1,
+        cancel_delay_bars=2,
+        fill_depth_cap_multiplier=Decimal("0.5"),
+        stop_gap_multiplier=Decimal("1.4"),
+    )
+
+    with pytest.raises(ManifestError, match="cost_stress_v1_vector_mismatch"):
+        adverse_exit_event(
+            bar=_bar(1, low="75", high="111"),
+            side=OrderSide.BUY,
+            stop_price=Decimal("90"),
+            target_price=Decimal("110"),
+            scenario=tampered,
+        )

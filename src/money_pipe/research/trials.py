@@ -95,6 +95,34 @@ class TrialReturnMatrix:
     matrix_hash: str
 
 
+@dataclass(frozen=True, slots=True)
+class TrialAttemptSnapshot:
+    """Replayable state for one attempt, including its canonical return vector."""
+
+    trial_id: str
+    attempt_id: str
+    status: TrialStatus
+    result_viewed: bool
+    daily_returns: tuple[tuple[datetime, Decimal], ...] | None
+
+
+@dataclass(frozen=True, slots=True)
+class TrialRegistrySnapshot:
+    """Immutable durable snapshot used to reconstruct an append-only registry."""
+
+    family_id: str
+    search_space: tuple[tuple[str, tuple[str, ...]], ...]
+    selection_rule: str
+    expected_trials: tuple[TrialDefinition, ...]
+    code_hash: str
+    data_hash: str
+    registered_at: datetime
+    events: tuple[TrialEvent, ...]
+    attempts: tuple[TrialAttemptSnapshot, ...]
+    rejected_trials: tuple[str, ...]
+    sequence_hash: str
+
+
 @dataclass(slots=True)
 class _AttemptState:
     trial_id: str
@@ -240,6 +268,121 @@ class TrialRegistry:
                 ],
             }
         )
+
+    @property
+    def registry_key(self) -> str:
+        """Stable identity shared by every append-only state of this registry."""
+        return canonical_hash(
+            {
+                "code_hash": self._code_hash,
+                "data_hash": self._data_hash,
+                "family_id": self._family_id,
+                "schema_version": "TRIAL_REGISTRY_ID_V1",
+            }
+        )
+
+    def snapshot(self) -> TrialRegistrySnapshot:
+        """Return all state required for exact restart replay."""
+        return TrialRegistrySnapshot(
+            family_id=self._family_id,
+            search_space=self._search_space,
+            selection_rule=self._selection_rule,
+            expected_trials=tuple(self._definitions.values()),
+            code_hash=self._code_hash,
+            data_hash=self._data_hash,
+            registered_at=self._registered_at,
+            events=tuple(self._events),
+            attempts=tuple(
+                TrialAttemptSnapshot(
+                    trial_id=state.trial_id,
+                    attempt_id=state.attempt_id,
+                    status=state.status,
+                    result_viewed=state.result_viewed,
+                    daily_returns=state.daily_returns,
+                )
+                for _, state in sorted(self._attempts.items())
+            ),
+            rejected_trials=tuple(sorted(self._rejected_trials)),
+            sequence_hash=self.sequence_hash,
+        )
+
+    @classmethod
+    def restore(cls, snapshot: TrialRegistrySnapshot) -> "TrialRegistry":
+        """Replay a durable snapshot and reject any forged or divergent event."""
+        if not isinstance(snapshot, TrialRegistrySnapshot):
+            raise ManifestError("trial_registry_snapshot_required")
+        registry = cls.preregister(
+            family_id=snapshot.family_id,
+            search_space=snapshot.search_space,
+            selection_rule=snapshot.selection_rule,
+            expected_trials=snapshot.expected_trials,
+            code_hash=snapshot.code_hash,
+            data_hash=snapshot.data_hash,
+            registered_at=snapshot.registered_at,
+        )
+        if not snapshot.events or registry.events[0] != snapshot.events[0]:
+            raise ManifestError("trial_registry_snapshot_invalid")
+        attempts = {attempt.attempt_id: attempt for attempt in snapshot.attempts}
+        if len(attempts) != len(snapshot.attempts):
+            raise ManifestError("trial_registry_snapshot_invalid")
+        for expected in snapshot.events[1:]:
+            trial_id = expected.trial_id
+            attempt_id = expected.attempt_id
+            if expected.status is TrialStatus.STARTED:
+                if trial_id is None or attempt_id is None:
+                    raise ManifestError("trial_registry_snapshot_invalid")
+                registry.start_attempt(
+                    trial_id=trial_id,
+                    attempt_id=attempt_id,
+                    code_hash=expected.code_hash,
+                    data_hash=expected.data_hash,
+                )
+            elif expected.status is TrialStatus.RESULT_VIEWED:
+                if attempt_id is None:
+                    raise ManifestError("trial_registry_snapshot_invalid")
+                registry.mark_result_viewed(attempt_id)
+            elif expected.status is TrialStatus.FAILED:
+                if attempt_id is None or expected.reason is None:
+                    raise ManifestError("trial_registry_snapshot_invalid")
+                registry.fail_attempt(attempt_id, reason=expected.reason)
+            elif expected.status is TrialStatus.ABANDONED:
+                if attempt_id is None or expected.reason is None:
+                    raise ManifestError("trial_registry_snapshot_invalid")
+                registry.abandon_attempt(attempt_id, reason=expected.reason)
+            elif expected.status is TrialStatus.COMPLETED:
+                attempt = attempts.get(attempt_id or "")
+                if attempt is None or attempt.daily_returns is None:
+                    raise ManifestError("trial_registry_snapshot_invalid")
+                if expected.reason == "no_trade":
+                    registry.complete_attempt(
+                        attempt.attempt_id,
+                        daily_returns=(),
+                        no_trade=True,
+                        no_trade_dates=tuple(
+                            date for date, _ in attempt.daily_returns
+                        ),
+                    )
+                else:
+                    registry.complete_attempt(
+                        attempt.attempt_id,
+                        daily_returns=attempt.daily_returns,
+                    )
+            elif expected.status is TrialStatus.REJECTED_CONSTRAINT:
+                if trial_id is None or expected.reason is None:
+                    raise ManifestError("trial_registry_snapshot_invalid")
+                registry.reject_before_execution(trial_id, reason=expected.reason)
+            else:
+                raise ManifestError("trial_registry_snapshot_invalid")
+            if registry.events[-1] != expected:
+                raise ManifestError("trial_registry_snapshot_invalid")
+        replayed = registry.snapshot()
+        if (
+            replayed.attempts != snapshot.attempts
+            or replayed.rejected_trials != snapshot.rejected_trials
+            or replayed.sequence_hash != snapshot.sequence_hash
+        ):
+            raise ManifestError("trial_registry_snapshot_invalid")
+        return registry
 
     def start_attempt(
         self,
@@ -522,4 +665,3 @@ def _utc(value: datetime) -> None:
         ensure_utc(value)
     except (TypeError, ValueError) as exc:
         raise ManifestError("utc_datetime_required") from exc
-

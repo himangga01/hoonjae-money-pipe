@@ -130,6 +130,8 @@ def test_research_database_role_is_nonprivileged_and_cannot_reach_operations() -
     assert "REVOKE ALL ON TABLE operational.promotion_decision" in sql
     assert "GRANT SELECT ON ALL TABLES IN SCHEMA research" in sql
     assert "GRANT INSERT" not in sql
+    assert "SECURITY DEFINER" in sql
+    assert "GRANT EXECUTE ON FUNCTION research.consume_holdout_once" in sql
 
 
 def test_research_compose_bootstraps_separate_admin_and_login_runtime_role() -> None:
@@ -142,6 +144,8 @@ def test_research_compose_bootstraps_separate_admin_and_login_runtime_role() -> 
     assert "LOGIN" in sql
     assert "NOLOGIN" not in sql
     assert "current_user" in compose
+    assert "has_table_privilege" in compose
+    assert "has_function_privilege" in compose
 
 
 def test_testnet_compose_is_standalone_and_unassembled_adapter_is_profile_gated() -> None:

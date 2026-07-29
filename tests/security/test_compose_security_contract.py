@@ -89,7 +89,12 @@ def test_research_worker_passes_fixed_cli_argv_through_verifier() -> None:
         "/opt/money-pipe/verify-research-artifact.sh",
     ]
     command = worker.get("command")
-    assert command == ["python", "-m", "money_pipe.research.worker"]
+    assert command == [
+        "python",
+        "-m",
+        "money_pipe.research.worker",
+        "validate-boundary",
+    ]
     assert isinstance(command, list)
     assert command
     assert all(isinstance(argument, str) and argument for argument in command)

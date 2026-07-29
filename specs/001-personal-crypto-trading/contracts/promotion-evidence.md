@@ -6,7 +6,10 @@
 
 - 결과를 보기 전에 strategy family, search space, selection rule, expected trials를 append-only registry에 등록한다.
 - dataset, strategy, RiskPolicy, cost model, engine과 evaluation manifest를 content hash로 결속한다.
-- 최종 365일 untouched holdout은 한 번만 공개하고 결과 확인 뒤 변경하면 소비된 것으로 기록한다.
+- 최종 365일 untouched holdout은 dataset의 정확한 `[start,end)` 기준으로 전역 한 번만 공개한다.
+  candidate, RiskPolicy 또는 evaluation ID를 바꿔도 같은 구간을 재사용할 수 없다.
+- 공개 결과는 `HOLDOUT_CONSUMPTION_V2` source receipt로 dataset/evaluation/strategy/RiskPolicy,
+  구간, 거래 수와 receipt hash를 결속하며 scorecard 생성 전에 hash를 다시 계산한다.
 - 열람된 실패·중단 trial은 같은 immutable trial/attempt를 완결 재실행하기 전까지 승격을 차단한다.
 
 ### 백테스트 게이트
@@ -44,6 +47,11 @@ positive_fold_ratio_min: 0.70
 dsr_probability_min: 0.95
 pbo_max: 0.20
 holdout: {days: 365, trades_min: 30, one_time_reveal: true}
+holdout_receipt:
+  source_type: HOLDOUT_CONSUMPTION_V2
+  global_one_use_key: [dataset_id, holdout_start, holdout_end]
+  bindings: [evaluation_id, strategy_hash, risk_policy_hash, completed_trades, minimum_trades]
+  scorecard_recomputes_receipt_hash: true
 holdout_hard_gates:
   base_and_all_stress_return: ">0"
   profit_factor_min: 1.20

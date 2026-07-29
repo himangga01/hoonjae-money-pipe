@@ -39,7 +39,11 @@ uv run money-pipe promotion evaluate --fixture tests/fixtures/promotion/incomple
 live 구성과 ASTR `0.32` 이상치 및 불완전한 승격 증거는 종료 코드 2를 반환한다. 이 명령들은
 실제 Gate 주문을 전송하거나 실거래 잠금을 해제하지 않는다.
 
-### 현재 검증 경계
+### 과거 검증 기록과 현재 경계
+
+아래 통과 개수와 실행 결과의 상태는 `HISTORICAL_PRE_HARDENING`이며 commit `3ae46f9`에
+고정된다. 이후 hardening이 반영된 현재 작업 트리나 새 commit의 회귀 통과 증거로 재사용하지
+않는다. `NOT_RUN` 외부 경계는 계속 `NOT_RUN`이다.
 
 - 2026-07-29 KST 로컬 검증에서 lock/sync, 구성·시그널·위험·replay·연구의 지정 범위가
   실행되었다.
@@ -92,6 +96,9 @@ live_trading:
   unlock_without_evidence_approval_totp: prohibited
   credentials_in_repository: prohibited
 validation:
+  record_status: HISTORICAL_PRE_HARDENING
+  bound_commit: 3ae46f9
+  applies_to_current_tree: false
   executed_at: 2026-07-29 KST
   completed_scopes:
     - dependency_lock_and_sync

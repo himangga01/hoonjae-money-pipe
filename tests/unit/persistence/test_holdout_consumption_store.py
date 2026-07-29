@@ -40,6 +40,7 @@ def test_holdout_consumption_survives_store_recreation(
 
     receipt = first.consume_once(
         evaluation_id=_hash("1"),
+        dataset_id=_hash("4"),
         holdout=holdout,
         candidate_hash=_hash("2"),
         risk_policy_hash=_hash("3"),
@@ -51,6 +52,7 @@ def test_holdout_consumption_survives_store_recreation(
     with pytest.raises(ManifestError, match="holdout_already_revealed"):
         recreated.consume_once(
             evaluation_id=_hash("1"),
+            dataset_id=_hash("4"),
             holdout=holdout,
             candidate_hash=_hash("2"),
             risk_policy_hash=_hash("3"),
@@ -60,3 +62,34 @@ def test_holdout_consumption_survives_store_recreation(
 
     assert receipt.state is HoldoutState.REVEALED
     assert receipt.candidate_hash == _hash("2")
+    assert receipt.dataset_id == _hash("4")
+    assert receipt.receipt_hash.startswith("sha256:")
+
+
+def test_exact_dataset_interval_cannot_be_reused_by_new_evaluation_or_policy(
+    database: tuple[Engine, sessionmaker[Session]],
+) -> None:
+    _, sessions = database
+    holdout = TimeRange(NOW - timedelta(days=365), NOW)
+    store = SqlAlchemyHoldoutConsumptionStore(sessions, clock=lambda: NOW)
+
+    store.consume_once(
+        evaluation_id=_hash("1"),
+        dataset_id=_hash("4"),
+        holdout=holdout,
+        candidate_hash=_hash("2"),
+        risk_policy_hash=_hash("3"),
+        completed_trades=40,
+        minimum_trades=30,
+    )
+
+    with pytest.raises(ManifestError, match="holdout_already_revealed"):
+        store.consume_once(
+            evaluation_id=_hash("5"),
+            dataset_id=_hash("4"),
+            holdout=holdout,
+            candidate_hash=_hash("6"),
+            risk_policy_hash=_hash("7"),
+            completed_trades=41,
+            minimum_trades=30,
+        )

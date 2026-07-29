@@ -6,8 +6,15 @@ from decimal import Decimal
 from money_pipe.config import is_canonical_sha256_reference
 from money_pipe.domain.values import canonical_decimal_text
 from money_pipe.research.manifest import ManifestError, canonical_hash
-from money_pipe.research.score import HardGateDecision, ScoreResult
-from money_pipe.research.splits import HoldoutReceipt
+from money_pipe.research.score import (
+    HardGateDecision,
+    HardGateMetrics,
+    ScoreInputs,
+    ScoreResult,
+    evaluate_hard_gates,
+    score_v1,
+)
+from money_pipe.research.splits import HoldoutReceipt, verify_holdout_receipt
 from money_pipe.research.statistics import DsrResult, PboResult
 
 
@@ -22,6 +29,8 @@ class ResearchScorecard:
     event_hash: str
     trade_hash: str
     daily_return_hash: str
+    score_inputs: ScoreInputs
+    hard_gate_metrics: HardGateMetrics
     score: ScoreResult
     dsr: DsrResult
     pbo: PboResult
@@ -45,12 +54,33 @@ class ResearchScorecard:
                 raise ManifestError("canonical_sha256_reference_required")
         if not isinstance(self.score, ScoreResult):
             raise ManifestError("score_result_required")
+        if not isinstance(self.score_inputs, ScoreInputs):
+            raise ManifestError("score_inputs_required")
+        if not isinstance(self.hard_gate_metrics, HardGateMetrics):
+            raise ManifestError("hard_gate_metrics_required")
+        if score_v1(self.score_inputs) != self.score:
+            raise ManifestError("score_input_result_mismatch")
         if not isinstance(self.dsr, DsrResult) or not isinstance(self.pbo, PboResult):
             raise ManifestError("statistical_evidence_required")
         if not isinstance(self.hard_gates, HardGateDecision):
             raise ManifestError("hard_gate_decision_required")
+        if (
+            evaluate_hard_gates(self.hard_gate_metrics) != self.hard_gates
+            or self.hard_gate_metrics.dsr_probability != self.dsr.probability
+            or self.hard_gate_metrics.pbo_probability != self.pbo.probability
+        ):
+            raise ManifestError("hard_gate_input_result_mismatch")
         if not isinstance(self.holdout_receipt, HoldoutReceipt):
             raise ManifestError("holdout_receipt_required")
+        verify_holdout_receipt(self.holdout_receipt)
+        if (
+            self.holdout_receipt.dataset_id != self.dataset_id
+            or self.holdout_receipt.evaluation_id != self.evaluation_id
+            or not is_canonical_sha256_reference(
+                self.holdout_receipt.receipt_hash or ""
+            )
+        ):
+            raise ManifestError("canonical_holdout_receipt_required")
         if not isinstance(self.promotion_eligible, bool):
             raise ManifestError("promotion_eligibility_required")
         if self.promotion_eligible != (not self.failures):
@@ -72,10 +102,19 @@ class ResearchScorecard:
             "event_hash": self.event_hash,
             "failures": list(self.failures),
             "hard_gate_failures": list(self.hard_gates.failures),
+            "hard_gate_metrics": _hard_gate_metrics_payload(
+                self.hard_gate_metrics
+            ),
             "holdout": {
                 "candidate_hash": self.holdout_receipt.candidate_hash,
                 "completed_trades": self.holdout_receipt.completed_trades,
+                "dataset_id": self.holdout_receipt.dataset_id,
                 "end": _time(self.holdout_receipt.holdout.end),
+                "evaluation_id": self.holdout_receipt.evaluation_id,
+                "minimum_trades": self.holdout_receipt.minimum_trades,
+                "receipt_hash": self.holdout_receipt.receipt_hash,
+                "risk_policy_hash": self.holdout_receipt.risk_policy_hash,
+                "source_type": self.holdout_receipt.source_type,
                 "start": _time(self.holdout_receipt.holdout.start),
                 "state": self.holdout_receipt.state.value,
             },
@@ -83,6 +122,7 @@ class ResearchScorecard:
             "pbo_probability": _decimal(self.pbo.probability),
             "promotion_eligible": self.promotion_eligible,
             "registry_sequence_hash": self.registry_sequence_hash,
+            "score_inputs": _score_inputs_payload(self.score_inputs),
             "score": {
                 "components": {
                     "cost_resilience": _decimal(components.cost_resilience),
@@ -137,3 +177,49 @@ def _decimal(value: Decimal) -> str:
 def _time(value: object) -> str:
     return value.isoformat().replace("+00:00", "Z")  # type: ignore[union-attr]
 
+
+def _optional_decimal(value: Decimal | None) -> str | None:
+    return None if value is None else _decimal(value)
+
+
+def _score_inputs_payload(inputs: ScoreInputs) -> dict[str, object]:
+    return {
+        "base_net_return": _optional_decimal(inputs.base_net_return),
+        "cagr": _optional_decimal(inputs.cagr),
+        "calmar": _optional_decimal(inputs.calmar),
+        "completed_trades": inputs.completed_trades,
+        "free_parameter_count": inputs.free_parameter_count,
+        "largest_positive_segment_share": _optional_decimal(
+            inputs.largest_positive_segment_share
+        ),
+        "max_drawdown": _optional_decimal(inputs.max_drawdown),
+        "positive_walk_forward_ratio": _optional_decimal(
+            inputs.positive_walk_forward_ratio
+        ),
+        "profit_factor": _optional_decimal(inputs.profit_factor),
+        "required_stress_returns": [
+            [name.value, _decimal(value)]
+            for name, value in inputs.required_stress_returns
+        ],
+        "risk_policy_version": inputs.risk_policy_version,
+        "unfillable_order_ratio": _optional_decimal(
+            inputs.unfillable_order_ratio
+        ),
+    }
+
+
+def _hard_gate_metrics_payload(metrics: HardGateMetrics) -> dict[str, object]:
+    return {
+        "adl_count": metrics.adl_count,
+        "base_and_stress_returns": [
+            [name.value, _decimal(value)]
+            for name, value in metrics.base_and_stress_returns
+        ],
+        "dsr_probability": _optional_decimal(metrics.dsr_probability),
+        "holdout_completed_trades": metrics.holdout_completed_trades,
+        "liquidation_count": metrics.liquidation_count,
+        "max_drawdown": _optional_decimal(metrics.max_drawdown),
+        "pbo_probability": _optional_decimal(metrics.pbo_probability),
+        "profit_factor": _optional_decimal(metrics.profit_factor),
+        "sharpe": _optional_decimal(metrics.sharpe),
+    }

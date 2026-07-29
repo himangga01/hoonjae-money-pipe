@@ -1,12 +1,12 @@
 <!--
 동기화 영향 보고서
-- 버전 변경: 1.0.0 -> 1.1.0
-- 원칙 변경: 증거 승격, 재조정, 최소 권한과 감사 원칙의 운영 기준 강화
-- 추가 섹션: 한국어 헌장, AI 구조화 영문, 거래 범위 제약, 개발 및 승격 워크플로
+- 버전 변경: 1.1.0 -> 2.0.0
+- 원칙 변경: 승인된 현물 STOP-only 보호 모델에 맞춰 목표 주문 의미를 시장별로 분리
+- 추가 섹션: 2.0.0 개정 기록과 기존 현물 TARGET 이관·보완 통제
 - 제거 섹션: 없음
 - 갱신 템플릿: constitution-template.md, checklist-template.md, plan-template.md,
   spec-template.md, tasks-template.md
-- 후속 항목: 없음
+- 후속 항목: 실제 PostgreSQL migration, compose, PITR 검증은 별도 실행 증거가 필요
 -->
 
 # Hoonjae Money Pipe 프로젝트 헌장
@@ -81,8 +81,11 @@ socket과 승격 쓰기 권한에 접근할 수 없어야 한다.
 - 사용자는 각 수동 시그널의 총 USDT 금액을 입력한다.
 - 레버리지 범위는 양수 오름차순일 때만 낮은 값을 사용한다. `4-5배`는 `4배`이며 Gate·risk tier·
   RiskPolicy 범위를 벗어나면 보정하지 않고 거부한다.
-- 목표가는 실제 체결 수량을 균등 배분하고 마지막 목표에서 반올림 잔량을 익절 처리한다.
-- 손절가는 미체결 진입·목표 주문을 취소한 뒤 남은 보유 수량을 전부 손절한다.
+- 선물 목표가는 실제 체결 수량을 균등 배분하고 마지막 목표에서 반올림 잔량을 익절 처리한다.
+- 현물 목표가는 미리보기와 리포트에만 사용하며 일반 TARGET 매도 주문을 제출하지 않는다.
+  현물 익절은 최신 authoritative 잔고 snapshot에 묶인 명시적 `/exit` 또는 매도 확인으로만 실행한다.
+- 손절가는 미체결 진입과 선물 목표 주문을 취소한 뒤 남은 보유 수량을 전부 손절한다. 기존 현물
+  TARGET이 발견되면 정확한 주문 식별자로 취소·재조정하고 CLOSED 처리한 뒤 다시 만들지 않는다.
 - 선물은 isolated margin과 auto-add-margin off를 고정하고 계약별 활성 소유자를 하나만 허용한다.
 - 현물은 base asset별 활성 intent 소유자를 하나만 허용하고 외부 잔고가 불명확하면 신규 종료도 차단한다.
 - 수동 실거래와 자동 전략 실거래는 서로 다른 승격 게이트와 사용자 승인을 가진다.
@@ -96,10 +99,29 @@ socket과 승격 쓰기 권한에 접근할 수 없어야 한다.
 4. 외부 API 경계는 계약 테스트와 재연결·타임아웃 통합 테스트를 포함한다.
 5. 모든 버그 수정은 재현 테스트를 추가하고 red-green 검증을 수행한다.
 6. 전략 변경은 데이터 누출, 비용 누락, 과최적화와 구간별 안정성을 다시 검증한다.
-7. 테스트넷에서 주문·체결·익절·손절·재시작 복구를 검증한 뒤에만 실거래 후보가 된다.
+7. 테스트넷에서 주문·체결·시장별 익절·손절·재시작 복구를 검증한 뒤에만 실거래 후보가 된다.
 8. 실거래 활성화와 위험 한도 상향은 사용자만 승인할 수 있다.
 9. 데이터베이스·Telegram 장애, outbox 경계와 오래된 보호 owner를 장애 주입으로 검증한다.
 10. 복구 백업은 실거래 잠금 상태에서만 복원하고 감사 무결성 검증과 거래소 재조정 뒤에만 재개한다.
+
+### 2.0.0 개정 기록
+
+- 이유: Gate 현물은 동일 수량에 STOP과 일반 TARGET 매도 주문을 동시에 예약할 때 잔고 잠금과
+  부분체결 재조정이 충돌할 수 있다. 승인된 기능 명세의 현물 STOP-only 모델과 기존 헌장의
+  시장 공통 TARGET 의무가 모순됐으므로 시장별 의미를 분리한다.
+- 영향: `specs/001-personal-crypto-trading/spec.md`의 FR-014, FR-016, VR-013 및 관련 주문 보호
+  테스트·운영 문서가 이 헌장과 함께 적용된다. 선물 TARGET 동작은 변경하지 않는다.
+- 명세: 현물 TARGET 가격은 preview/report 전용이다. 현물의 상시 보호 주문은 STOP 하나이며,
+  익절은 최신 authoritative snapshot과 일회용 사용자 확인에 묶인 명시적 종료만 허용한다.
+- 이관: 배포 전 기존 봇 소유 현물 TARGET을 정확한 exchange order ID로 조회·취소하고 terminal
+  snapshot을 반복 확인해 CLOSED로 재조정한다. 모호하거나 외부 소유인 주문은 자동 취소하지 않고
+  신규 종료를 차단한다. 이관 후 현물 TARGET은 재생성하지 않는다.
+- 보완 통제: 실거래는 기본 잠금을 유지한다. 현물 STOP 영속화·재연결 복구, 중복 종료 방지,
+  최신 잔고 snapshot, 일회용 수동 확인, Kill Switch의 보호 주문 보존을 테스트넷 증거로 확인하기
+  전에는 실거래 잠금을 해제하지 않는다.
+- 철회 조건: 승인 명세가 다시 변경되고 STOP·TARGET 잔고 예약, 부분체결, 재연결, 중복 주문과
+  Kill Switch를 포함한 새 테스트넷 증거가 사용자 승인을 받기 전에는 시장 공통 TARGET 의무로
+  되돌릴 수 없다.
 
 ### 거버넌스
 
@@ -109,7 +131,7 @@ socket과 승격 쓰기 권한에 접근할 수 없어야 한다.
 명확화는 PATCH로 올린다. 모든 계획과 코드 리뷰는 헌장 준수 여부를 확인해야 하며, 예외는
 기간, 위험, 보완 통제와 철회 조건을 기록하지 않으면 허용되지 않는다.
 
-**버전**: 1.1.0 | **비준일**: 2026-07-10 | **최종 개정일**: 2026-07-12
+**버전**: 2.0.0 | **비준일**: 2026-07-10 | **최종 개정일**: 2026-07-29
 
 ---
 
@@ -150,8 +172,14 @@ socket과 승격 쓰기 권한에 접근할 수 없어야 한다.
 - Manual sizing: user supplies total USDT for each confirmed signal.
 - Leverage ranges: require a positive ascending range, choose the lower bound, and reject values outside
   Gate metadata, current risk tier, or RiskPolicy without clamping.
-- Take profit: equal allocation over actually filled quantity; final target absorbs rounding residue.
-- Stop loss: cancel outstanding entry and take-profit orders, then exit all remaining exposure.
+- Perpetual take profit: equal allocation over actually filled quantity; the final target absorbs
+  rounding residue.
+- Spot take profit: target prices are preview/report-only. Ordinary TARGET sell orders are forbidden;
+  profit-taking requires an explicit `/exit` or sell confirmation bound to a fresh authoritative
+  balance snapshot.
+- Stop loss: cancel outstanding entries and perpetual targets, then exit all remaining exposure.
+  Any legacy bot-owned spot TARGET MUST be cancelled by exact exchange-order identity, reconciled
+  CLOSED, and never recreated.
 - Perpetual mode: isolated margin, auto-add-margin off, and one active owner per contract.
 - Spot mode: one active intent owner per base asset.
 - Kill Switch: cancel only bot-owned pending entries that increase exposure, preserve protective exits
@@ -177,11 +205,31 @@ socket과 승격 쓰기 권한에 접근할 수 없어야 한다.
 4. External boundaries MUST have contract, reconnect, and timeout integration tests.
 5. Every bug fix MUST add a reproducing test and complete the red-green cycle.
 6. Every strategy change MUST re-check leakage, omitted costs, overfitting, and segment stability.
-7. Order, fill, take-profit, stop-loss, and restart recovery evidence MUST pass on testnet before live
-   eligibility.
+7. Order, fill, market-specific take-profit, stop-loss, and restart recovery evidence MUST pass on
+   testnet before live eligibility.
 8. Only the authorized user MAY approve live unlocks or higher risk limits.
 9. Database, Telegram, outbox-boundary, and stale-owner failures MUST be exercised by fault injection.
 10. Restore MUST start live-locked and pass audit verification plus authoritative venue reconciliation.
+
+### Amendment 2.0.0 Record
+
+- **Rationale**: Gate spot balance reservation can conflict when STOP and ordinary TARGET sells reserve
+  the same filled quantity. The approved SPOT STOP-only specification conflicted with the former
+  market-agnostic TARGET mandate, so the semantic rule is now market-specific.
+- **Affected artifacts**: `specs/001-personal-crypto-trading/spec.md` FR-014, FR-016, VR-013, their
+  protection tests, and operations documentation. Perpetual TARGET behavior is unchanged.
+- **Normative specification**: spot TARGET prices are preview/report-only. Persistent spot protection
+  is one STOP; take profit requires an explicit, one-time-confirmed exit bound to a fresh authoritative
+  balance snapshot.
+- **Migration**: enumerate legacy bot-owned spot TARGETs by exact exchange-order ID, cancel, repeatedly
+  observe a terminal snapshot, reconcile CLOSED, and do not recreate them. Ambiguous or externally
+  owned orders halt new exits instead of being auto-cancelled.
+- **Compensating controls**: live remains locked until testnet evidence covers durable STOP recovery,
+  reconnect, duplicate-exit prevention, fresh balance snapshots, one-time confirmation, and Kill Switch
+  preservation of protective orders.
+- **Withdrawal condition**: a shared spot STOP+TARGET mandate remains prohibited until a newly approved
+  specification and testnet evidence cover balance reservation, partial fills, reconnects, duplicate
+  orders, and Kill Switch behavior.
 
 ### Governance
 
@@ -192,4 +240,4 @@ MAJOR for removed or meaningfully changed principles, MINOR for new principles o
 and PATCH for non-semantic clarification. Any exception MUST record an expiry, risk, compensating
 controls, and withdrawal conditions; otherwise it is prohibited.
 
-**Version**: 1.1.0 | **Ratified**: 2026-07-10 | **Last Amended**: 2026-07-12
+**Version**: 2.0.0 | **Ratified**: 2026-07-10 | **Last Amended**: 2026-07-29

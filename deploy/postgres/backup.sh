@@ -22,6 +22,18 @@ esac
 
 umask 077
 mkdir -p "$BACKUP_ROOT"
+
+for stale_dir in "$BACKUP_ROOT"/.base-backup.*; do
+    [ -e "$stale_dir" ] || continue
+    case "$stale_dir" in
+        "$BACKUP_ROOT"/.base-backup.*) ;;
+        *) fail_closed ;;
+    esac
+    [ -d "$stale_dir" ] || fail_closed
+    rm -rf -- "$stale_dir"
+    [ ! -e "$stale_dir" ] || fail_closed
+done
+
 work_dir="$(mktemp -d "$BACKUP_ROOT/.base-backup.XXXXXX")"
 cleanup() {
     rm -rf -- "$work_dir"
@@ -29,34 +41,43 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 backup_name="base-$(date -u +%Y%m%dT%H%M%SZ)"
-plain_dir="$work_dir/plain"
-mkdir "$plain_dir"
+[ ! -e "$BACKUP_ROOT/$backup_name.tar.enc" ] || fail_closed
+[ ! -e "$BACKUP_ROOT/$backup_name.tar.enc.sha256" ] || fail_closed
+archive_pipe="$work_dir/base-backup.tar.pipe"
+encrypted_stage="$work_dir/$backup_name.tar.enc.part"
+mkfifo "$archive_pipe"
 
+openssl enc -aes-256-cbc -pbkdf2 -salt \
+    -pass "file:$BACKUP_ENCRYPTION_PASSPHRASE_FILE" \
+    -in "$archive_pipe" \
+    -out "$encrypted_stage" &
+encryption_pid=$!
+
+backup_status=0
 pg_basebackup \
     --host="$PGHOST" \
     --port="$PGPORT" \
     --username="$PGUSER" \
-    --pgdata="$plain_dir" \
-    --format=plain \
-    --wal-method=stream \
+    --pgdata=- \
+    --format=tar \
+    --wal-method=fetch \
     --checkpoint=fast \
     --manifest-checksums=SHA256 \
-    --no-password
+    --no-password >"$archive_pipe" || backup_status=$?
 
-plain_archive="$work_dir/$backup_name.tar"
-tar -C "$plain_dir" -cf "$plain_archive" .
-openssl enc -aes-256-cbc -pbkdf2 -salt \
-    -pass "file:$BACKUP_ENCRYPTION_PASSPHRASE_FILE" \
-    -in "$plain_archive" \
-    -out "$work_dir/$backup_name.tar.enc"
-rm -f -- "$plain_archive"
+encryption_status=0
+wait "$encryption_pid" || encryption_status=$?
+rm -f -- "$archive_pipe"
+[ "$backup_status" -eq 0 ] || fail_closed
+[ "$encryption_status" -eq 0 ] || fail_closed
+mv "$encrypted_stage" "$work_dir/$backup_name.tar.enc"
 (
     cd "$work_dir"
     sha256sum "$backup_name.tar.enc" >"$backup_name.tar.enc.sha256"
 )
 
-mv "$work_dir/$backup_name.tar.enc" "$BACKUP_ROOT/$backup_name.tar.enc"
 mv "$work_dir/$backup_name.tar.enc.sha256" "$BACKUP_ROOT/$backup_name.tar.enc.sha256"
+mv "$work_dir/$backup_name.tar.enc" "$BACKUP_ROOT/$backup_name.tar.enc"
 
 find "$BACKUP_ROOT" -type f \
     \( -name 'base-*.tar.enc' -o -name 'base-*.tar.enc.sha256' \) \

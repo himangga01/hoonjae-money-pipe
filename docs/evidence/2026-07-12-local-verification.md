@@ -1,10 +1,13 @@
-# 로컬 검증 기록
+# Hardening 이전 로컬 검증 기록
 
 ## 한국어
 
 이 문서는 개인용 Telegram Gate 자동거래 서비스에서 실제로 실행된 로컬 검증과 실행하지 않은
 검증을 분리해 기록한다. 파일명은 작업 명세의 지정 경로를 유지하지만, 아래 실행일은
 **2026-07-29 KST**다.
+
+이 기록의 상태는 `HISTORICAL_PRE_HARDENING`이며 commit `3ae46f9`에만 고정된다. 이후
+hardening이 반영된 현재 작업 트리나 새 commit의 회귀 통과 증거로 재사용할 수 없다.
 
 이 기록은 실거래 승인, 운영 준비 완료, 실제 거래소 연결 성공 또는 수익성 증거가 아니다.
 
@@ -130,6 +133,9 @@ reconciliation 1건과 replay 5건의 지정 범위 및 Markdown lint 24 files�
 
 ```yaml
 evidence_record:
+  status: HISTORICAL_PRE_HARDENING
+  bound_commit: 3ae46f9
+  applies_to_current_tree: false
   path_date: 2026-07-12
   execution_date: 2026-07-29 KST
   purpose: distinguish_executed_pending_and_not_run_validation

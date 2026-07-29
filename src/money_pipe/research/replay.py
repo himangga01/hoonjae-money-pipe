@@ -13,6 +13,7 @@ from money_pipe.research.costs import (
     CostScenario,
     CostScenarioName,
     apply_cost_scenario,
+    require_frozen_cost_scenario,
     scenario_by_name,
 )
 from money_pipe.research.manifest import ManifestError, canonical_hash
@@ -298,8 +299,7 @@ def adverse_exit_event(
 ) -> ExitEvent | None:
     """Resolve an exit and apply COST_STRESS_V1 stop-gap execution exactly once."""
     chosen = scenario or scenario_by_name(CostScenarioName.BASE)
-    if not isinstance(chosen, CostScenario):
-        raise ManifestError("cost_scenario_required")
+    require_frozen_cost_scenario(chosen)
     _validate_execution_metadata(bar)
     reason = adverse_exit_first(
         bar=bar,

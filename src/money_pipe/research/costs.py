@@ -196,8 +196,7 @@ def apply_cost_scenario(
     """Apply each scenario multiplier to point-in-time base exactly once."""
     if not isinstance(base, BaseCostModel):
         raise ManifestError("base_cost_model_required")
-    if not isinstance(scenario, CostScenario):
-        raise ManifestError("cost_scenario_required")
+    require_frozen_cost_scenario(scenario)
     return BaseCostModel(
         fee_rate=base.fee_rate * scenario.fee_multiplier,
         slippage_rate=base.slippage_rate * scenario.slippage_multiplier,
@@ -212,6 +211,14 @@ def scenario_by_name(name: CostScenarioName) -> CostScenario:
         if scenario.name is name:
             return scenario
     raise ManifestError("cost_stress_v1_scenario_required")
+
+
+def require_frozen_cost_scenario(scenario: CostScenario) -> None:
+    """Reject a validly shaped vector whose values do not match its frozen name."""
+    if not isinstance(scenario, CostScenario):
+        raise ManifestError("cost_scenario_required")
+    if scenario != scenario_by_name(scenario.name):
+        raise ManifestError("cost_stress_v1_vector_mismatch")
 
 
 def _nonnegative_decimal(value: Decimal) -> None:

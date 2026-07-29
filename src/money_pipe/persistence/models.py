@@ -1211,6 +1211,7 @@ class HoldoutConsumptionRow(Base):
     __tablename__ = "holdout_consumption"
 
     evaluation_id: Mapped[str] = mapped_column(HASH, primary_key=True)
+    dataset_id: Mapped[str] = mapped_column(HASH, nullable=False)
     holdout_start: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
     holdout_end: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
     candidate_hash: Mapped[str] = mapped_column(HASH, nullable=False)
@@ -1221,6 +1222,12 @@ class HoldoutConsumptionRow(Base):
     consumed_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
 
     __table_args__ = (
+        UniqueConstraint(
+            "dataset_id",
+            "holdout_start",
+            "holdout_end",
+            name="uq_holdout_consumption_dataset_interval",
+        ),
         CheckConstraint(
             "holdout_end > holdout_start",
             name="positive_holdout_range",
@@ -1228,6 +1235,49 @@ class HoldoutConsumptionRow(Base):
         CheckConstraint(
             "minimum_trades > 0 AND completed_trades >= minimum_trades",
             name="completed_trade_minimum",
+        ),
+    )
+
+
+class TrialRegistrySnapshotRow(Base):
+    """Immutable append-only registry state retained for restart replay."""
+
+    __tablename__ = "trial_registry_snapshot"
+
+    sequence_hash: Mapped[str] = mapped_column(HASH, primary_key=True)
+    registry_key: Mapped[str] = mapped_column(HASH, nullable=False)
+    previous_sequence_hash: Mapped[str | None] = mapped_column(
+        HASH,
+        ForeignKey(
+            "trial_registry_snapshot.sequence_hash",
+            ondelete="RESTRICT",
+        ),
+        nullable=True,
+    )
+    event_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    canonical_json: Mapped[str] = mapped_column(Text, nullable=False)
+    matrix_hash: Mapped[str | None] = mapped_column(HASH, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    retained_until: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "registry_key",
+            "event_count",
+            name="uq_trial_registry_snapshot_sequence",
+        ),
+        UniqueConstraint(
+            "registry_key",
+            "previous_sequence_hash",
+            name="uq_trial_registry_snapshot_parent",
+        ),
+        CheckConstraint(
+            "event_count > 0",
+            name="positive_event_count",
+        ),
+        CheckConstraint(
+            "retained_until > created_at",
+            name="positive_retention",
         ),
     )
 
@@ -1532,5 +1582,6 @@ CORE_TABLE_NAMES = frozenset(
         "strategy_version",
         "telegram_update_receipt",
         "tombstone",
+        "trial_registry_snapshot",
     }
 )
