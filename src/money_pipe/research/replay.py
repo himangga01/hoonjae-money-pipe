@@ -27,6 +27,14 @@ class ExitReason(StrEnum):
     TARGET = "TARGET"
 
 
+class FundingEffect(StrEnum):
+    """Signed funding treatment for one replayed fill event."""
+
+    NONE = "NONE"
+    DEBIT = "DEBIT"
+    CREDIT = "CREDIT"
+
+
 @dataclass(frozen=True, slots=True)
 class Bar:
     """One point-in-time market bar and its contemporaneous execution metadata."""
@@ -98,11 +106,13 @@ class ReplayFill:
     price: Decimal
     fee: Decimal
     slippage: Decimal
+    funding: Decimal
 
     def payload(self) -> dict[str, object]:
         return {
             "bar_index": self.bar_index,
             "fee": canonical_decimal_text(self.fee),
+            "funding": canonical_decimal_text(self.funding),
             "occurred_at": self.occurred_at.isoformat().replace("+00:00", "Z"),
             "order_id": self.order_id,
             "price": canonical_decimal_text(self.price),
@@ -127,6 +137,15 @@ class ReplayResult:
     event_hash: str
 
 
+@dataclass(frozen=True, slots=True)
+class ExitEvent:
+    """Deterministic adverse-first exit with stressed stop-gap execution."""
+
+    reason: ExitReason
+    execution_price: Decimal
+    stop_gap_multiplier: Decimal
+
+
 def replay_ohlcv_fallback(
     order: ReplayOrder,
     bars: tuple[Bar, ...],
@@ -135,6 +154,7 @@ def replay_ohlcv_fallback(
     scenario: CostScenario | None = None,
     source_hash: str | None = None,
     timeframe: str = "unknown",
+    funding_effect: FundingEffect | str = FundingEffect.NONE,
 ) -> ReplayResult:
     """Replay one order next-bar with trade-through and base-volume depth limits."""
     if not isinstance(order, ReplayOrder):
@@ -145,6 +165,10 @@ def replay_ohlcv_fallback(
         raise ManifestError("chronological_bars_required")
     chosen = scenario or scenario_by_name(CostScenarioName.BASE)
     stressed_costs = apply_cost_scenario(base_costs, chosen)
+    try:
+        selected_funding_effect = FundingEffect(funding_effect)
+    except (TypeError, ValueError) as exc:
+        raise ManifestError("funding_effect_required") from exc
     for bar in bars:
         _validate_execution_metadata(bar)
     provenance = source_hash or canonical_hash([_bar_payload(bar) for bar in bars])
@@ -162,7 +186,11 @@ def replay_ohlcv_fallback(
     expiry_index = (
         None
         if order.expires_after_bars is None
-        else eligible_index + order.expires_after_bars
+        else (
+            eligible_index
+            + order.expires_after_bars
+            + chosen.cancel_delay_bars
+        )
     )
     remaining = order.quantity
     fills: list[ReplayFill] = []
@@ -187,6 +215,11 @@ def replay_ohlcv_fallback(
             Decimal("0.10") * (bar.high - bar.low),
         )
         notional = quantity * order.limit_price
+        funding = _funding_amount(
+            notional,
+            stressed_costs,
+            selected_funding_effect,
+        )
         fills.append(
             ReplayFill(
                 order_id=order.order_id,
@@ -195,6 +228,7 @@ def replay_ohlcv_fallback(
                 quantity=quantity,
                 price=order.limit_price,
                 fee=notional * stressed_costs.fee_rate,
+                funding=funding,
                 slippage=(
                     notional * stressed_costs.slippage_rate
                     + quantity
@@ -207,7 +241,9 @@ def replay_ohlcv_fallback(
 
     input_payload = {
         "bars": [_bar_payload(bar) for bar in bars],
-        "cost_scenario": chosen.name.value,
+        "base_costs": base_costs.payload(),
+        "cost_scenario": chosen.payload(),
+        "funding_effect": selected_funding_effect.value,
         "model_version": "OHLCV_FALLBACK_V1",
         "order": _order_payload(order),
         "source_hash": provenance,
@@ -250,6 +286,45 @@ def adverse_exit_first(
     if target_hit:
         return ExitReason.TARGET
     return None
+
+
+def adverse_exit_event(
+    *,
+    bar: Bar,
+    side: OrderSide,
+    stop_price: Decimal,
+    target_price: Decimal,
+    scenario: CostScenario | None = None,
+) -> ExitEvent | None:
+    """Resolve an exit and apply COST_STRESS_V1 stop-gap execution exactly once."""
+    chosen = scenario or scenario_by_name(CostScenarioName.BASE)
+    if not isinstance(chosen, CostScenario):
+        raise ManifestError("cost_scenario_required")
+    _validate_execution_metadata(bar)
+    reason = adverse_exit_first(
+        bar=bar,
+        side=side,
+        stop_price=stop_price,
+        target_price=target_price,
+    )
+    if reason is None:
+        return None
+    execution_price = target_price
+    if reason is ExitReason.STOP:
+        if side is OrderSide.BUY:
+            opening_gap = max(Decimal(0), stop_price - bar.open)
+            execution_price = max(
+                bar.tick_size,
+                stop_price - opening_gap * chosen.stop_gap_multiplier,
+            )
+        else:
+            opening_gap = max(Decimal(0), bar.open - stop_price)
+            execution_price = stop_price + opening_gap * chosen.stop_gap_multiplier
+    return ExitEvent(
+        reason=reason,
+        execution_price=execution_price,
+        stop_gap_multiplier=chosen.stop_gap_multiplier,
+    )
 
 
 def _can_fill(order: ReplayOrder, bar: Bar) -> bool:
@@ -297,6 +372,18 @@ def _order_payload(order: ReplayOrder) -> dict[str, object]:
     }
 
 
+def _funding_amount(
+    notional: Decimal,
+    costs: BaseCostModel,
+    effect: FundingEffect,
+) -> Decimal:
+    if effect is FundingEffect.DEBIT:
+        return notional * costs.funding_debit_rate
+    if effect is FundingEffect.CREDIT:
+        return -(notional * costs.funding_credit_rate)
+    return Decimal(0)
+
+
 def _utc(value: datetime) -> None:
     try:
         ensure_utc(value)
@@ -312,4 +399,3 @@ def _positive_decimal(value: Decimal) -> None:
 def _nonnegative_int(value: int, code: str) -> None:
     if isinstance(value, bool) or not isinstance(value, int) or value < 0:
         raise ManifestError(code)
-

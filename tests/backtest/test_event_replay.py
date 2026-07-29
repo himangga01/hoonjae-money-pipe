@@ -183,3 +183,128 @@ def test_unverifiable_volume_tick_or_multiplier_fails_closed(bar: Bar) -> None:
     )
     with pytest.raises(ManifestError, match="unverifiable_market_metadata"):
         replay_ohlcv_fallback(order, (bar,), base_costs=BaseCostModel.zero())
+
+
+def test_replay_input_hash_binds_every_base_cost_rate() -> None:
+    order = ReplayOrder(
+        order_id="cost-bound-input",
+        side=OrderSide.BUY,
+        quantity=Decimal("1"),
+        limit_price=Decimal("100"),
+        signal_bar_index=0,
+    )
+    bars = (_bar(0, low="99", high="101"), _bar(1, low="98", high="102"))
+    baseline = replay_ohlcv_fallback(
+        order,
+        bars,
+        base_costs=BaseCostModel(
+            fee_rate=Decimal("0.001"),
+            slippage_rate=Decimal("0.002"),
+            funding_debit_rate=Decimal("0.003"),
+            funding_credit_rate=Decimal("0.004"),
+        ),
+    )
+    changed_funding = replay_ohlcv_fallback(
+        order,
+        bars,
+        base_costs=BaseCostModel(
+            fee_rate=Decimal("0.001"),
+            slippage_rate=Decimal("0.002"),
+            funding_debit_rate=Decimal("0.009"),
+            funding_credit_rate=Decimal("0.004"),
+        ),
+    )
+
+    assert baseline.input_hash != changed_funding.input_hash
+
+
+def test_funding_debit_and_credit_are_applied_to_replay_events() -> None:
+    scenarios = {scenario.name: scenario for scenario in cost_stress_v1()}
+    order = ReplayOrder(
+        order_id="funding-event",
+        side=OrderSide.BUY,
+        quantity=Decimal("1"),
+        limit_price=Decimal("100"),
+        signal_bar_index=0,
+    )
+    bars = (_bar(0, low="99", high="101"), _bar(1, low="98", high="102"))
+    costs = BaseCostModel(
+        fee_rate=Decimal("0"),
+        slippage_rate=Decimal("0"),
+        funding_debit_rate=Decimal("0.01"),
+        funding_credit_rate=Decimal("0.02"),
+    )
+
+    debit = replay_ohlcv_fallback(
+        order,
+        bars,
+        base_costs=costs,
+        scenario=scenarios[CostScenarioName.B],
+        funding_effect="DEBIT",
+    )
+    credit = replay_ohlcv_fallback(
+        order,
+        bars,
+        base_costs=costs,
+        scenario=scenarios[CostScenarioName.B],
+        funding_effect="CREDIT",
+    )
+
+    assert debit.fills[0].funding == Decimal("1.500")
+    assert credit.fills[0].funding == Decimal("0")
+
+
+def test_cancel_delay_keeps_expiring_order_live_for_late_fill() -> None:
+    scenarios = {scenario.name: scenario for scenario in cost_stress_v1()}
+    order = ReplayOrder(
+        order_id="cancel-delay",
+        side=OrderSide.BUY,
+        quantity=Decimal("1"),
+        limit_price=Decimal("100"),
+        signal_bar_index=0,
+        expires_after_bars=1,
+    )
+    bars = tuple(
+        _bar(index, low="99" if index == 4 else "100", high="102")
+        for index in range(7)
+    )
+
+    result = replay_ohlcv_fallback(
+        order,
+        bars,
+        base_costs=BaseCostModel.zero(),
+        scenario=scenarios[CostScenarioName.C],
+    )
+
+    assert [fill.bar_index for fill in result.fills] == [4]
+
+
+def test_combined_stress_applies_stop_gap_to_exit_event() -> None:
+    from money_pipe.research import replay as replay_module
+
+    factory = getattr(replay_module, "adverse_exit_event", None)
+    assert callable(factory)
+    scenario = {
+        item.name: item for item in cost_stress_v1()
+    }[CostScenarioName.D]
+    event = factory(
+        bar=Bar(
+            opened_at=datetime(2025, 1, 2, tzinfo=UTC),
+            available_at=datetime(2025, 1, 2, tzinfo=UTC),
+            open=Decimal("80"),
+            high=Decimal("111"),
+            low=Decimal("75"),
+            close=Decimal("85"),
+            venue_volume=Decimal("1000"),
+            tick_size=Decimal("1"),
+            quanto_multiplier=Decimal("1"),
+        ),
+        side=OrderSide.BUY,
+        stop_price=Decimal("90"),
+        target_price=Decimal("110"),
+        scenario=scenario,
+    )
+
+    assert event.reason is ExitReason.STOP
+    assert event.execution_price == Decimal("75.0")
+    assert event.stop_gap_multiplier == Decimal("1.5")

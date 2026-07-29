@@ -44,12 +44,15 @@ USDT 블록만 구조화하고, 현물 또는 선물 하나와 총 USDT 금액�
    **Then** 그 금액은 현물 매수 예산이며 레버리지는 적용되지 않는다.
 4. **Given** 사용자가 선물을 선택했을 때, **When** USDT 금액을 입력하면,
    **Then** 그 금액은 증거금 예산이고 주문 규모와 최대 손실 위험이 함께 표시된다.
-5. **Given** 목표가에 별도 비중이 없을 때, **When** 진입 수량이 체결되면,
+5. **Given** 무기한 선물 목표가에 별도 비중이 없을 때, **When** 진입 수량이 체결되면,
    **Then** 실제 체결 수량을 유효 목표가 수로 균등 배분하고 마지막 목표가가 반올림 잔량을 가진다.
-6. **Given** 손절가가 발동했을 때, **When** 보유 잔량이 있으면,
+6. **Given** 현물 진입이 부분 또는 전부 체결됐을 때, **When** 새 보호 generation을 만들면,
+   **Then** 목표가는 미리보기·보고에만 남고 일반 sell-limit TARGET은 만들지 않으며 STOP만
+   영속화·전송한다. 현물 익절은 새 권위 snapshot에 결속된 사용자 명시 종료로만 수행한다.
+7. **Given** 손절가가 발동했을 때, **When** 보유 잔량이 있으면,
    **Then** 미체결 진입과 남은 목표 주문의 취소·동시 체결을 재조정하고 의도 소유 잔여 수량을
    전부 손절해 0으로 만들며, 거래소 장애 시에는 latched critical 상태로 재시도를 계속한다.
-7. **Given** 목표가가 `0.0073` 다음 `0.32`처럼 이상하거나 LONG 손절가가 진입가보다 높을 때,
+8. **Given** 목표가가 `0.0073` 다음 `0.32`처럼 이상하거나 LONG 손절가가 진입가보다 높을 때,
    **When** 검증하면, **Then** 주문 실행을 차단하고 수정할 필드를 알려준다.
 
 ---
@@ -170,7 +173,10 @@ Telegram 리포트와 사용 가능한 제어 동작을 검증한다.
   `min(quoted, best_ask)`, SHORT은 `max(quoted, best_bid)`다. LONG은 `entry1 > entry2 > ... > stop`,
   SHORT은 반대 순서를 다시 만족해야 하며 현재가가 다음 구간·손절·목표를 통과했거나 순서를 깨면
   병합·즉시체결하지 않고 전체 의도를 거부해 새 입력과 미리보기를 요구한다.
-- **FR-014**: 목표 비중이 없으면 실제 체결 수량을 목표 수로 균등 배분해야 한다.
+- **FR-014**: 무기한 선물에서 목표 비중이 없으면 실제 체결 수량을 목표 수로 균등 배분해야 한다.
+  현물 목표는 미리보기·보고 전용이며, 신규 현물 보호 generation은 일반 sell-limit TARGET을
+  영속화·전송하지 않고 STOP만 생성해야 한다. 기존 현물 TARGET은 동일 venue ID의 정확한 취소를
+  권위적으로 확인한 뒤 `CLOSED`로 닫고 다시 생성해서는 안 된다.
 - **FR-015**: 손절이 발동하면 Intent를 EXITING으로 고정하고, 미체결 진입과 남은 목표 주문의
   취소·동시 체결을 재조정한 뒤 권위 계좌에서 의도 소유 잔량을 다시 계산해야 한다. 각 잔량
   손절은 `(intent, protection generation, exit attempt sequence)` 고유 ID를 사용하고 한 번에 하나의
@@ -179,7 +185,9 @@ Telegram 리포트와 사용 가능한 제어 동작을 검증한다.
 - **FR-016**: 서비스는 매수, 매도, SHORT 진입, 익절 종료, 손절, 주문 취소, 잔여 전량 종료와
   긴급 정지를 지원해야 한다. `/cancel`, `/exit`, `/resume`, 실거래 잠금과 위험 변경은 대상·수량·환경·
   영향·권위 snapshot·incident epoch에 결속된 일회용 미리보기/확인을 요구한다. `/stop`의 신규 노출
-  즉시 중지는 확인 없이 실행하되 emergency flatten은 별도 TOTP 작업 확인을 요구한다.
+  즉시 중지는 확인 없이 실행하되 emergency flatten은 별도 TOTP 작업 확인을 요구한다. 현물 익절은
+  새 권위 snapshot과 수량에 결속된 사용자 명시 `/exit` 또는 매도 확인으로만 실행하며 자동 일반
+  TARGET 주문으로 변환해서는 안 된다.
 - **FR-017**: 서비스는 주문, 체결, 잔고, 포지션, 비용, 펀딩, 손익, 위험 한도와 건강 상태를
   Telegram에서 조회·보고해야 한다.
 - **FR-018**: 모든 주문은 제출 전에 영속적인 주문 의도와 고유 상관 식별자를 가져야 한다.
@@ -287,11 +295,18 @@ Telegram 리포트와 사용 가능한 제어 동작을 검증한다.
   매도는 high가 limit보다 한 tick 이상 높을 때만 체결한다. spread proxy는
   `max(one_tick, 0.10*(high-low))`이며 C·D의 50% cap은 이 base 상한에 한 번 적용한다. 거래량·tick·
   multiplier를 검증할 수 없으면 평가는 실패하고, source·timeframe·모델 버전과 입력 해시를 보존한다.
+  입력 해시는 point-in-time base fee·slippage·funding debit/credit 전체와 완전한 named scenario
+  벡터, funding 효과를 결속해야 한다. funding debit/credit은 재생 이벤트 순비용에 부호를 보존해
+  반영하고, cancel delay는 취소 효력 전 주문 수명을 늘리며, stop gap은 손절 실행 가격을 불리하게
+  바꿔야 한다. base/A/B/C/D 결과 집합은 이름과 순서가 정확히 일치하지 않으면 실패한다.
 - **VR-004**: `RESEARCH_PROTOCOL_V1`은 최종 365일을 최종 완전 미사용 검증 구간으로 고정하고,
   그 앞 구간에서 최소 730일 expanding train, 90일 OOS, 90일 step으로 최소 8개 walk-forward fold를
   만든다. 선택 규칙은 각 OOS 전에 동결하고 lookback·최대 보유 기간만큼 purge·embargo한다.
   전략·파라미터·RiskPolicy는 holdout을 열기 전에 동결하며 결과를 본 뒤 변경하면 해당 구간을 다시
-  승격 판정에 사용해서는 안 된다. holdout 거래 30회 미만은 승격 실패다.
+  승격 판정에 사용해서는 안 된다. 공개 연구 실행은 evaluation ID, holdout 경계, 전략 hash와
+  RiskPolicy hash에 결속된 단 한 번의 공개를 원자적으로 기록하는 영속 저장소 포트를 요구하며,
+  프로세스 재시작으로 소비 상태를 초기화할 수 없어야 한다. in-memory 저장소는 명시적 offline/test
+  실행에서만 허용한다. holdout 거래 30회 미만은 승격 실패다.
 - **VR-005**: 전략 점수는 버전 `SCORE_V1`의 100점 공식을 사용해야 한다. 수익성 25점,
   위험 25점, 안정성 20점, 비용 내성 15점, 실행 현실성 10점, 단순성 5점으로 구성하고 아래
   정규화 공식을 적용해 소수 둘째 자리로 반올림해야 한다. RiskPolicy 버전은 점수 입력의 일부다.
@@ -341,8 +356,10 @@ SCORE_V1 = round(sum(all_components), 2)
 - `DSR_V1`은 일별 비연율 Sharpe `SR`, 표본 수 `T`, bias-corrected Fisher-Pearson sample skewness,
   unbiased Pearson non-excess kurtosis, trial Sharpe sample 분산과 정렬된 일별 수익률 Pearson
   correlation eigenvalue의 아래 유효 trial 수를 사용한다. 후보 `SR`, moments, trial Sharpe와
-  correlation은 모두 holdout을 제외한 사전 등록 OOS 일별 행렬에서만 계산한다. `Phi`는 표준정규 CDF이고 결과는
-  `[0,1]` 확률이다. 분모가 0 이하이거나 값이 유한하지 않으면 승격 실패다.
+  correlation은 모두 holdout을 제외한 사전 등록 OOS 일별 행렬에서만 계산한다. 행렬 날짜는
+  evaluation manifest에 승인된 모든 OOS `[start,end)`의 UTC 일별 합집합과 정확히 일치해야 하며
+  누락·추가·중복·holdout 날짜가 하나라도 있으면 DSR/PBO 계산 전에 실패한다. `Phi`는 표준정규
+  CDF이고 결과는 `[0,1]` 확률이다. 분모가 0 이하이거나 값이 유한하지 않으면 승격 실패다.
 
 ```text
 N_eff = clamp_range((sum(eigenvalues))^2 / sum(eigenvalues^2), 1, N)
@@ -553,8 +570,13 @@ opportunity capture. No profitability guarantee is permitted.
 - `BR-002`: `LONGx4-5` resolves to leverage `4`; spot leverage is forbidden.
 - `BR-003`: SHORT is perpetual-only.
 - `BR-004`: manual USDT input is spot purchase budget or perpetual margin budget.
-- `BR-005`: unspecified take-profit allocation is equal over filled quantity; final target absorbs residue.
-- `BR-006`: stop loss cancels outstanding entries and targets, then exits all remaining exposure.
+- `BR-005`: unspecified perpetual take-profit allocation is equal over filled quantity and the final target
+  absorbs residue. Spot targets are preview/report-only; fresh spot protection persists/sends STOP only,
+  never an ordinary sell-limit TARGET. A legacy spot TARGET closes only after exact authoritative cancel
+  of the same venue ID and MUST NOT be recreated.
+- `BR-006`: stop loss cancels and reconciles outstanding entries and applicable perpetual/legacy targets,
+  then exits all remaining exposure. Spot take-profit requires a fresh authority-bound explicit user exit
+  and MUST NOT be converted into an automatic ordinary TARGET.
 - `BR-007`: ambiguous or anomalous values MUST be rejected, never silently repaired and executed.
 - `BR-008`: confirmation expires after 60 seconds or any material account/price/policy change.
 - `BR-009`: price deterioration beyond 0.5% requires a refreshed preview.
@@ -595,7 +617,10 @@ opportunity capture. No profitability guarantee is permitted.
   `min(quoted,best_ask)` and SHORT is `max(quoted,best_bid)`. LONG MUST retain
   `entry1 > entry2 > ... > stop`, with reversed ordering for SHORT. Crossing a later entry, stop, or target,
   or breaking order, rejects the whole intent for new input/preview rather than merging or immediate execution.
-- **FR-014**: Missing target allocation MUST resolve to equal allocation over actually filled quantity.
+- **FR-014**: Missing perpetual target allocation MUST resolve to equal allocation over actually filled
+  quantity. Spot targets are preview/report-only. A fresh spot protection generation MUST persist and send
+  STOP only, never an ordinary sell-limit TARGET. A legacy spot TARGET MUST close only after exact
+  authoritative cancellation of the same venue ID and MUST NOT be recreated.
 - **FR-015**: Stop loss MUST latch the intent in EXITING, cancel and reconcile entries/targets and
   concurrent fills, and recompute intent-owned remaining quantity. Each residual close MUST use a
   unique `(intent, protection generation, exit attempt sequence)` identity with at most one fenced
@@ -604,7 +629,8 @@ opportunity capture. No profitability guarantee is permitted.
   exit remaining exposure, and trigger emergency stop. `/cancel`, `/exit`, `/resume`, live unlock, and risk
   change require a single-use preview bound to target, quantity, environment, impact, authoritative snapshot,
   and incident epoch. `/stop` pauses new exposure immediately without confirmation; emergency flatten requires
-  a separate operation-bound TOTP confirmation.
+  a separate operation-bound TOTP confirmation. Spot take-profit MUST be an explicit user `/exit` or sell
+  confirmation bound to a fresh authoritative snapshot and quantity, never an automatic ordinary TARGET.
 - **FR-017**: Telegram MUST expose orders, fills, balances, positions, costs, funding, PnL, risk, and health.
 - **FR-018**: Every submission MUST originate from a persisted order intent with a unique correlation ID.
 - **FR-019**: Unknown outcomes MUST be reconciled against the venue before any resubmission.
@@ -700,12 +726,18 @@ opportunity capture. No profitability guarantee is permitted.
   caps base fill per bar at 1% of base-equivalent volume converted with point-in-time multipliers, and fills a
   maker buy/sell only when low/high trades through its limit by at least one tick. Spread proxy is
   `max(one_tick, 0.10*(high-low))`; the C/D 50% cap applies once to this base cap. Unverifiable volume, tick, or
-  multiplier fails evaluation. Source, timeframe, model version, and input hashes MUST be retained.
+  multiplier fails evaluation. Source, timeframe, model version, and input hashes MUST be retained. The input
+  hash MUST bind every point-in-time base fee/slippage/funding debit/funding credit rate, the complete named
+  scenario vector, and funding effect. Funding debit/credit MUST affect signed replay-event net cost, cancel
+  delay MUST extend order lifetime until cancellation takes effect, and stop gap MUST worsen stop execution
+  price. Named return sets MUST match exactly A/B/C/D for score inputs and BASE/A/B/C/D for hard gates.
 - **VR-004**: `RESEARCH_PROTOCOL_V1` fixes the final 365 days as untouched holdout and uses the prior
   period for at least eight folds with 730-day minimum expanding train, 90-day OOS, and 90-day step.
   Selection freezes before each OOS and boundaries purge/embargo the lookback and maximum holding period.
-  Strategy, parameters, and RiskPolicy freeze before holdout reveal; post-reveal changes consume it.
-  Fewer than 30 completed holdout trades fails promotion.
+  Strategy, parameters, and RiskPolicy freeze before holdout reveal; post-reveal changes consume it. Public
+  research execution MUST use an atomic durable consumption port bound to evaluation ID, holdout boundaries,
+  strategy hash, and RiskPolicy hash, and process restart MUST NOT reset consumption. An in-memory store is
+  permitted only for explicit offline/test execution. Fewer than 30 completed holdout trades fails promotion.
 - **VR-005**: Score formula `SCORE_V1` MUST be versioned, include RiskPolicy version, use the exact
   25/25/20/15/10/5 component formula defined in the Korean normative section, and round to two decimals.
 
@@ -758,7 +790,9 @@ SCORE_V1 = round(P+R+S+C+E+Y, 2)
   skewness, unbiased Pearson non-excess kurtosis, sample variance of trial Sharpes, and eigenvalues of
   the aligned-daily-return Pearson correlation matrix. Candidate `SR`, moments, trial Sharpes, and
   correlations use only the preregistered pre-holdout OOS daily matrix. `Phi` is the
-  standard-normal CDF and output is a `[0,1]` probability; a non-positive denominator or non-finite value fails.
+  standard-normal CDF and output is a `[0,1]` probability. Matrix dates MUST exactly equal the UTC-daily union
+  of every approved OOS `[start,end)` in the evaluation manifest; any missing, extra, duplicate, or holdout
+  date fails before DSR/PBO. A non-positive denominator or non-finite value fails.
 
 ```text
 N_eff = clamp_range((sum(eigenvalues))^2 / sum(eigenvalues^2), 1, N)

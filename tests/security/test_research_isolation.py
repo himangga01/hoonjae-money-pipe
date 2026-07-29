@@ -124,9 +124,31 @@ def test_research_egress_policy_is_default_deny_and_gate_write_free() -> None:
 def test_research_database_role_is_nonprivileged_and_cannot_reach_operations() -> None:
     sql = (ROOT / "deploy/policies/research-role.sql").read_text(encoding="utf-8")
 
-    assert "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOLOGIN NOREPLICATION NOBYPASSRLS" in sql
+    assert "NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT LOGIN NOREPLICATION NOBYPASSRLS" in sql
     assert "REVOKE ALL ON SCHEMA operational FROM money_pipe_research_only;" in sql
     assert "REVOKE ALL ON TABLE operational.outbox_message" in sql
     assert "REVOKE ALL ON TABLE operational.promotion_decision" in sql
     assert "GRANT SELECT ON ALL TABLES IN SCHEMA research" in sql
     assert "GRANT INSERT" not in sql
+
+
+def test_research_compose_bootstraps_separate_admin_and_login_runtime_role() -> None:
+    compose = (ROOT / "deploy/compose.research.yaml").read_text(encoding="utf-8")
+    sql = (ROOT / "deploy/policies/research-role.sql").read_text(encoding="utf-8")
+
+    assert "POSTGRES_USER: money_pipe_research_bootstrap" in compose
+    assert "/docker-entrypoint-initdb.d/010-research-role.sql" in compose
+    assert "money_pipe_research_only" in compose
+    assert "LOGIN" in sql
+    assert "NOLOGIN" not in sql
+    assert "current_user" in compose
+
+
+def test_testnet_compose_is_standalone_and_unassembled_adapter_is_profile_gated() -> None:
+    compose = (ROOT / "deploy/compose.testnet.yaml").read_text(encoding="utf-8")
+    runbook = (ROOT / "docs/operations/testnet-runbook.md").read_text(encoding="utf-8")
+
+    assert "profiles:" in compose
+    assert "adapter-not-assembled" in compose
+    assert "-f compose.yaml -f deploy/compose.testnet.yaml" not in runbook
+    assert "-f deploy/compose.testnet.yaml" in runbook

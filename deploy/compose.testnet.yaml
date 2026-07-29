@@ -24,6 +24,8 @@ services:
       - no-new-privileges:true
 
   testnet-executor:
+    profiles:
+      - adapter-not-assembled
     image: money-pipe:local
     restart: "no"
     user: "10001:10001"

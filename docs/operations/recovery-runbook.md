@@ -56,28 +56,39 @@ backup 실행 예시는 값이 아닌 provider reference가 준비된 셸에서�
 ```
 
 `deploy/postgres/backup.sh`는 `pg_basebackup --wal-method=stream` 결과를 PBKDF2 기반 암호화 파일로
-만들고 checksum을 함께 보존한다. passphrase 값은 출력하지 않는다.
+만들고 checksum을 함께 보존한다. `archive-wal.sh`와 `restore-wal.sh`는 WAL과 checksum을
+같이 검증하며 passphrase 값은 출력하지 않는다. 이 저장소에서는 실제 PostgreSQL 18 archive
+환경 실행과 35일 보존 검증을 수행하지 않았으므로 상태는 `NOT_RUN`이다.
 
 ## 5. PITR 복원 순서
 
-복원 대상은 기존 PGDATA가 아닌 검증된 빈 절대 경로여야 한다.
+현재 복원 자동화 상태는 `SCAFFOLD`다. 복원 대상은 기존 PGDATA가 아닌 검증된 빈 절대 경로여야
+한다. `restore.sh`는 먼저 `LIVE_LOCKED` sentinel을 만들고 base backup checksum을 확인한 뒤
+복호화하며, 검증된 목표 시각을 `recovery_target_time`으로 기록하고 `recovery.signal`을 만든다.
+그 뒤 의도적으로 종료 코드 78로 멈추므로 PostgreSQL을 시작하거나 복구 성공을 주장하지 않는다.
 
 ```sh
 /opt/money-pipe/restore.sh
 ```
 
-스크립트의 순서는 다음과 같으며 바꾸지 않는다.
+구현된 준비 순서는 다음과 같으며 바꾸지 않는다.
 
 1. `LIVE_LOCKED` sentinel을 먼저 생성한다.
-2. 암호화 base backup을 검증·복호화한다.
-3. continuous WAL로 지정 시각까지 복구한다.
-4. 독립 WORM tombstone catalog를 먼저 적용해 만료 payload 부활을 제거한다.
-5. 전체 audit chain과 WORM anchor를 검증한다.
-6. Gate 주문·체결·잔고·포지션을 read-only로 재조정한다.
-7. 측정 RPO와 RTO를 기록한다.
-8. 사용자 사건 종결 전까지 live lock을 유지한다.
+2. sidecar가 실제 암호화 base backup 파일명을 가리키는지 확인하고 `sha256sum -c`를 수행한다.
+3. 빈 절대 복원 경로에 base backup을 복호화한다.
+4. WAL restore command, `recovery_target_time`, `recovery_target_action=pause`를 기록한다.
+5. `recovery.signal`을 생성한 뒤 `PITR_PREPARED_NOT_STARTED`로 fail-closed 종료한다.
+
+다음 단계는 아직 구현·실행 증거가 없어 모두 `NOT_RUN`이다.
+
+1. 격리 PostgreSQL 18을 시작해 continuous WAL을 지정 시각까지 실제 재생한다.
+2. 독립 WORM tombstone catalog를 먼저 적용해 만료 payload 부활을 제거한다.
+3. 전체 audit chain과 WORM anchor를 검증한다.
+4. Gate 주문·체결·잔고·포지션을 read-only로 재조정한다.
+5. 실제 RPO와 RTO를 측정하고 사용자 사건 종결까지 live lock을 유지한다.
 
 목표는 RPO 5분 이하, RTO 60분 이하다. 목표 초과는 실패 증거로 그대로 기록하며 통과로 표현하지 않는다.
+정적 스크립트 계약이나 in-memory 복구 판정 테스트는 실제 PITR 성공 증거가 아니다.
 
 ## 6. AUDIT_GAP 처리
 
@@ -163,6 +174,8 @@ unknown_order:
   fill_dedupe: trade_identity
   terminal_completion: stable_authoritative_snapshot_required
 pitr:
+  implementation_status: SCAFFOLD
+  real_postgresql_18_restore: NOT_RUN
   encrypted_daily_base_backup: required
   continuous_wal: required
   archive_timeout_seconds: 300
@@ -171,7 +184,12 @@ pitr:
   rto_target_seconds: 3600
 restore_order:
   - create_live_locked_sentinel
+  - bind_and_verify_encrypted_backup_checksum
   - decrypt_and_restore_base_backup
+  - write_recovery_target_time
+  - create_recovery_signal
+  - stop_fail_closed_before_database_start
+remaining_not_run:
   - replay_wal_to_target
   - apply_independent_tombstone_catalog
   - verify_audit_against_worm

@@ -3,6 +3,11 @@
 from dataclasses import dataclass
 from decimal import ROUND_HALF_EVEN, Decimal, localcontext
 
+from money_pipe.research.costs import (
+    REQUIRED_ALL_SCENARIOS,
+    REQUIRED_STRESS_SCENARIOS,
+    CostScenarioName,
+)
 from money_pipe.research.manifest import ManifestError
 
 _ZERO = Decimal(0)
@@ -20,7 +25,7 @@ class ScoreInputs:
     positive_walk_forward_ratio: Decimal | None
     largest_positive_segment_share: Decimal | None
     base_net_return: Decimal | None
-    required_stress_returns: tuple[Decimal, ...]
+    required_stress_returns: tuple[tuple[CostScenarioName, Decimal], ...]
     completed_trades: int
     unfillable_order_ratio: Decimal | None
     free_parameter_count: int
@@ -41,10 +46,10 @@ class ScoreInputs:
                 not isinstance(value, Decimal) or value.is_nan()
             ):
                 raise ManifestError("decimal_score_input_required")
-        if not isinstance(self.required_stress_returns, tuple):
-            raise ManifestError("required_stress_returns_required")
-        for value in self.required_stress_returns:
-            _finite(value)
+        _validate_cost_returns(
+            self.required_stress_returns,
+            REQUIRED_STRESS_SCENARIOS,
+        )
         for value in (self.completed_trades, self.free_parameter_count):
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ManifestError("nonnegative_score_count_required")
@@ -96,9 +101,15 @@ class HardGateMetrics:
     dsr_probability: Decimal | None
     pbo_probability: Decimal | None
     holdout_completed_trades: int
-    base_and_stress_returns: tuple[Decimal, ...]
+    base_and_stress_returns: tuple[tuple[CostScenarioName, Decimal], ...]
     liquidation_count: int
     adl_count: int
+
+    def __post_init__(self) -> None:
+        _validate_cost_returns(
+            self.base_and_stress_returns,
+            REQUIRED_ALL_SCENARIOS,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,18 +205,10 @@ def evaluate_hard_gates(metrics: HardGateMetrics) -> HardGateDecision:
         or metrics.holdout_completed_trades < 30
     ):
         failures.append("holdout_completed_trades_below_minimum")
-    if not isinstance(metrics.base_and_stress_returns, tuple) or not (
-        metrics.base_and_stress_returns
-    ):
-        failures.append("base_and_stress_returns_undefined")
-    else:
-        for value in metrics.base_and_stress_returns:
-            if not isinstance(value, Decimal) or not value.is_finite():
-                failures.append("base_and_stress_returns_undefined")
-                break
-            if value <= 0:
-                failures.append("base_or_stress_return_nonpositive")
-                break
+    for _, value in metrics.base_and_stress_returns:
+        if value <= 0:
+            failures.append("base_or_stress_return_nonpositive")
+            break
     for count, name in (
         (metrics.liquidation_count, "liquidation_count"),
         (metrics.adl_count, "adl_count"),
@@ -275,12 +278,10 @@ def _cost_component(inputs: ScoreInputs, undefined: list[str]) -> Decimal:
     if base is None or not base.is_finite():
         undefined.append("base_net_return")
         return _ZERO
-    if not inputs.required_stress_returns:
-        undefined.append("required_stress_returns")
+    stress_values = tuple(value for _, value in inputs.required_stress_returns)
+    if base <= 0 or any(value <= 0 for value in stress_values):
         return _ZERO
-    if base <= 0 or any(value <= 0 for value in inputs.required_stress_returns):
-        return _ZERO
-    return _clamp01(min(inputs.required_stress_returns) / base)
+    return _clamp01(min(stress_values) / base)
 
 
 def _minimum(
@@ -315,3 +316,22 @@ def _finite(value: Decimal) -> None:
     if not isinstance(value, Decimal) or not value.is_finite():
         raise ManifestError("finite_decimal_required")
 
+
+def _validate_cost_returns(
+    values: object,
+    expected_names: tuple[CostScenarioName, ...],
+) -> None:
+    if not isinstance(values, tuple) or len(values) != len(expected_names):
+        raise ManifestError("required_cost_scenarios_mismatch")
+    names: list[CostScenarioName] = []
+    for item in values:
+        if (
+            not isinstance(item, tuple)
+            or len(item) != 2
+            or not isinstance(item[0], CostScenarioName)
+        ):
+            raise ManifestError("required_cost_scenarios_mismatch")
+        names.append(item[0])
+        _finite(item[1])
+    if tuple(names) != expected_names:
+        raise ManifestError("required_cost_scenarios_mismatch")

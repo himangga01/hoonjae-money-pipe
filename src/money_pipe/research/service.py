@@ -1,6 +1,7 @@
 """Reproducible dataset→registry→folds→holdout→scorecard assembly."""
 
 from dataclasses import dataclass, replace
+from datetime import datetime, timedelta
 
 from money_pipe.research.manifest import (
     DatasetManifest,
@@ -15,7 +16,7 @@ from money_pipe.research.score import (
     evaluate_hard_gates,
     score_v1,
 )
-from money_pipe.research.splits import HoldoutGuard, ResearchPlan
+from money_pipe.research.splits import HoldoutConsumptionStore, ResearchPlan
 from money_pipe.research.statistics import dsr_v1, pbo_cscv_v1
 from money_pipe.research.trials import TrialRegistry
 from money_pipe.reporting.scorecard import ResearchScorecard
@@ -29,7 +30,8 @@ class ResearchRunRequest:
     expected_dataset_id: str
     evaluation_manifest: EvaluationManifest
     plan: ResearchPlan
-    holdout_guard: HoldoutGuard
+    holdout_store: HoldoutConsumptionStore
+    offline_test_only: bool
     registry: TrialRegistry
     candidate_trial_id: str
     holdout_completed_trades: int
@@ -70,8 +72,15 @@ class ReproducibleResearchService:
             raise ManifestError("registry_dataset_mismatch")
         if evaluation.risk_policy_version != request.score_inputs.risk_policy_version:
             raise ManifestError("score_risk_policy_mismatch")
+        if (
+            getattr(request.holdout_store, "durable", None) is not True
+            and request.offline_test_only is not True
+        ):
+            raise ManifestError("durable_holdout_store_required")
         self._verify_plan(request.plan, evaluation)
         matrix = request.registry.build_return_matrix()
+        if matrix.dates != self._approved_oos_dates(evaluation):
+            raise ManifestError("return_matrix_oos_dates_mismatch")
         try:
             candidate_column = matrix.trial_ids.index(request.candidate_trial_id)
         except ValueError:
@@ -79,9 +88,13 @@ class ReproducibleResearchService:
         candidate_returns = tuple(row[candidate_column] for row in matrix.rows)
         dsr = dsr_v1(candidate_returns, matrix.rows)
         pbo = pbo_cscv_v1(matrix.rows, trial_ids=matrix.trial_ids)
-        receipt = request.holdout_guard.reveal(
+        receipt = request.holdout_store.consume_once(
+            evaluation_id=evaluation.evaluation_id,
+            holdout=evaluation.holdout,
             candidate_hash=evaluation.strategy_hash,
+            risk_policy_hash=evaluation.risk_policy_hash,
             completed_trades=request.holdout_completed_trades,
+            minimum_trades=request.plan.protocol.holdout_minimum_trades,
         )
         authoritative_gates = replace(
             request.hard_gates,
@@ -153,3 +166,16 @@ class ReproducibleResearchService:
         ):
             raise ManifestError("evaluation_purge_embargo_mismatch")
 
+    @staticmethod
+    def _approved_oos_dates(
+        evaluation: EvaluationManifest,
+    ) -> tuple[datetime, ...]:
+        dates: list[datetime] = []
+        for segment in evaluation.oos_segments:
+            current = segment.start
+            while current < segment.end:
+                if current >= evaluation.holdout.start:
+                    raise ManifestError("return_matrix_oos_dates_mismatch")
+                dates.append(current)
+                current += timedelta(days=1)
+        return tuple(dates)

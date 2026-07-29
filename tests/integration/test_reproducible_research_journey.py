@@ -1,10 +1,12 @@
 """dataset→trials→folds→holdout→scorecard 재현 연구 여정."""
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 
 import pytest
 
+from money_pipe.research.costs import CostScenarioName
 from money_pipe.research.dataset import MarketKind
 from money_pipe.research.manifest import (
     DatasetFile,
@@ -15,7 +17,10 @@ from money_pipe.research.manifest import (
 )
 from money_pipe.research.score import HardGateMetrics, ScoreInputs
 from money_pipe.research.service import ResearchRunRequest, ReproducibleResearchService
-from money_pipe.research.splits import HoldoutGuard, build_research_plan
+from money_pipe.research.splits import (
+    OfflineInMemoryHoldoutConsumptionStore,
+    build_research_plan,
+)
 from money_pipe.research.trials import TrialDefinition, TrialRegistry
 from money_pipe.reporting.scorecard import render_research_scorecard
 
@@ -29,7 +34,20 @@ def _at(year: int, month: int = 1, day: int = 1) -> datetime:
     return datetime(year, month, day, tzinfo=UTC)
 
 
-def _request() -> ResearchRunRequest:
+def _approved_oos_dates(plan: object) -> tuple[datetime, ...]:
+    dates: list[datetime] = []
+    for fold in plan.folds:
+        current = fold.oos.start
+        while current < fold.oos.end:
+            dates.append(current)
+            current += timedelta(days=1)
+    return tuple(dates)
+
+
+def _request(
+    *,
+    return_dates: tuple[datetime, ...] | None = None,
+) -> ResearchRunRequest:
     file = DatasetFile(
         path="btc/all.parquet",
         byte_length=1000,
@@ -91,7 +109,7 @@ def _request() -> ResearchRunRequest:
         data_hash=dataset.dataset_id,
         registered_at=_at(2024),
     )
-    dates = tuple(_at(2024) + timedelta(days=index) for index in range(200))
+    dates = return_dates or _approved_oos_dates(plan)
     for column, definition in enumerate(definitions):
         attempt_id = f"attempt-{column:02d}"
         registry.start_attempt(
@@ -117,7 +135,8 @@ def _request() -> ResearchRunRequest:
         expected_dataset_id=dataset.dataset_id,
         evaluation_manifest=evaluation,
         plan=plan,
-        holdout_guard=HoldoutGuard(plan.holdout, HASH_C),
+        holdout_store=OfflineInMemoryHoldoutConsumptionStore(),
+        offline_test_only=True,
         registry=registry,
         candidate_trial_id="trial-00",
         holdout_completed_trades=30,
@@ -130,10 +149,10 @@ def _request() -> ResearchRunRequest:
             largest_positive_segment_share=Decimal("0.25"),
             base_net_return=Decimal("0.20"),
             required_stress_returns=(
-                Decimal("0.18"),
-                Decimal("0.15"),
-                Decimal("0.12"),
-                Decimal("0.10"),
+                (CostScenarioName.A, Decimal("0.18")),
+                (CostScenarioName.B, Decimal("0.15")),
+                (CostScenarioName.C, Decimal("0.12")),
+                (CostScenarioName.D, Decimal("0.10")),
             ),
             completed_trades=100,
             unfillable_order_ratio=Decimal("0.05"),
@@ -148,11 +167,11 @@ def _request() -> ResearchRunRequest:
             pbo_probability=None,
             holdout_completed_trades=30,
             base_and_stress_returns=(
-                Decimal("0.20"),
-                Decimal("0.18"),
-                Decimal("0.15"),
-                Decimal("0.12"),
-                Decimal("0.10"),
+                (CostScenarioName.BASE, Decimal("0.20")),
+                (CostScenarioName.A, Decimal("0.18")),
+                (CostScenarioName.B, Decimal("0.15")),
+                (CostScenarioName.C, Decimal("0.12")),
+                (CostScenarioName.D, Decimal("0.10")),
             ),
             liquidation_count=0,
             adl_count=0,
@@ -184,10 +203,9 @@ def test_golden_research_run_is_reproducible_and_scorecard_is_secret_safe() -> N
 
 def test_holdout_reuse_and_incomplete_registry_fail_closed() -> None:
     request = _request()
-    service = ReproducibleResearchService()
-    service.run(request)
+    ReproducibleResearchService().run(request)
     with pytest.raises(ManifestError, match="holdout_already_revealed"):
-        service.run(request)
+        ReproducibleResearchService().run(request)
 
     incomplete = _request()
     incomplete.registry.start_attempt(
@@ -198,3 +216,26 @@ def test_holdout_reuse_and_incomplete_registry_fail_closed() -> None:
     )
     with pytest.raises(ManifestError, match="incomplete_trial_registry"):
         ReproducibleResearchService().run(incomplete)
+
+
+def test_public_research_workflow_rejects_offline_process_local_holdout_store() -> None:
+    request = replace(_request(), offline_test_only=False)
+
+    with pytest.raises(ManifestError, match="durable_holdout_store_required"):
+        ReproducibleResearchService().run(request)
+
+
+@pytest.mark.parametrize("mutation", ["missing_day", "holdout_day"])
+def test_return_matrix_dates_must_exactly_match_approved_pre_holdout_oos(
+    mutation: str,
+) -> None:
+    baseline = _request()
+    dates = baseline.registry.build_return_matrix().dates
+    mutated = (
+        dates[:-1]
+        if mutation == "missing_day"
+        else dates[:-1] + (baseline.plan.holdout.start,)
+    )
+
+    with pytest.raises(ManifestError, match="return_matrix_oos_dates_mismatch"):
+        ReproducibleResearchService().run(_request(return_dates=mutated))

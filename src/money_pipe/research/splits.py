@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from datetime import timedelta
 from enum import StrEnum
+from typing import Protocol
 
 from money_pipe.config import is_canonical_sha256_reference
 from money_pipe.research.manifest import ManifestError, TimeRange
@@ -76,7 +77,7 @@ class HoldoutReceipt:
 
 
 class HoldoutGuard:
-    """Bind a final holdout to one frozen candidate and reveal it at most once."""
+    """Process-local primitive binding one holdout to one frozen candidate."""
 
     __slots__ = ("_candidate_hash", "_holdout", "_minimum_trades", "_state")
 
@@ -143,6 +144,68 @@ class HoldoutGuard:
             raise ManifestError("holdout_consumed_by_candidate_change")
 
 
+class HoldoutConsumptionStore(Protocol):
+    """Atomic durable boundary for one-time holdout consumption."""
+
+    durable: bool
+
+    def consume_once(
+        self,
+        *,
+        evaluation_id: str,
+        holdout: TimeRange,
+        candidate_hash: str,
+        risk_policy_hash: str,
+        completed_trades: int,
+        minimum_trades: int,
+    ) -> HoldoutReceipt:
+        """Atomically persist and return the sole valid reveal receipt."""
+
+
+class OfflineInMemoryHoldoutConsumptionStore:
+    """Explicit offline/test-only store; state is not durable across restarts."""
+
+    durable = False
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[str, str, HoldoutGuard]] = {}
+
+    def consume_once(
+        self,
+        *,
+        evaluation_id: str,
+        holdout: TimeRange,
+        candidate_hash: str,
+        risk_policy_hash: str,
+        completed_trades: int,
+        minimum_trades: int,
+    ) -> HoldoutReceipt:
+        if not isinstance(evaluation_id, str) or not evaluation_id:
+            raise ManifestError("evaluation_id_required")
+        if not is_canonical_sha256_reference(risk_policy_hash):
+            raise ManifestError("canonical_sha256_reference_required")
+        entry = self._entries.get(evaluation_id)
+        if entry is None:
+            guard = HoldoutGuard(
+                holdout=holdout,
+                frozen_candidate_hash=candidate_hash,
+                minimum_trades=minimum_trades,
+            )
+            self._entries[evaluation_id] = (candidate_hash, risk_policy_hash, guard)
+        else:
+            stored_candidate_hash, stored_risk_policy_hash, guard = entry
+            if (
+                candidate_hash != stored_candidate_hash
+                or risk_policy_hash != stored_risk_policy_hash
+                or holdout != guard.holdout
+            ):
+                guard.assert_candidate_unchanged("")
+        return guard.reveal(
+            candidate_hash=candidate_hash,
+            completed_trades=completed_trades,
+        )
+
+
 def build_research_plan(
     *,
     dataset_range: TimeRange,
@@ -187,4 +250,3 @@ def build_research_plan(
     if len(folds) < selected.minimum_folds:
         raise ManifestError("insufficient_walk_forward_folds")
     return ResearchPlan(protocol=selected, folds=tuple(folds), holdout=holdout)
-

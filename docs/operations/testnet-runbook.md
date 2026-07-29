@@ -40,16 +40,20 @@ ASTR `0.32` 이상치와 `/원화` 영향 입력도 quickstart 절차로 별도 
 
 ## 4. 서비스 시작
 
-secret provider가 준비된 운영 셸에서만 실행한다. 값을 `Set-Item Env:` 또는 history에 직접 쓰지 않는다.
+현재 `deploy/compose.testnet.yaml`은 기본 오프라인 stack과 병합하지 않는 독립 경계 정의다.
+PostgreSQL testnet 컨테이너만 조립되어 있으며, `testnet-executor`는 실제 Gate·Telegram adapter가
+애플리케이션에 조립되지 않았으므로 `adapter-not-assembled` profile 뒤에서 기본 비활성화된다.
+따라서 아래 명령은 compose 해석과 빈 testnet DB 시작까지만 허용하며 거래 서비스를 시작했다는
+증거가 아니다. secret provider가 준비된 운영 셸에서만 실행하고 값을 `Set-Item Env:` 또는
+history에 직접 쓰지 않는다.
 
 ```powershell
-docker compose -f compose.yaml -f deploy/compose.testnet.yaml config
-docker compose -f compose.yaml -f deploy/compose.testnet.yaml up -d postgres
-uv run alembic upgrade head
-docker compose -f compose.yaml -f deploy/compose.testnet.yaml up -d
+docker compose -p money-pipe-testnet -f deploy/compose.testnet.yaml config
+docker compose -p money-pipe-testnet -f deploy/compose.testnet.yaml up -d postgres-testnet
 ```
 
-시작 직후 다음을 확인한다.
+현재 adapter 조립 상태는 `NOT_ASSEMBLED`이고 실제 Gate/Telegram 테스트넷 실행은 `NOT_RUN`이다.
+향후 별도 구현·승인 후 executor를 조립할 때 다음 조건을 확인해야 한다.
 
 - Telegram은 webhook 없이 outbound-only long polling을 사용한다.
 - update watermark는 durable commit 뒤에만 전진한다.
@@ -144,6 +148,12 @@ scope:
   exchange: Gate_USDT_testnet
   control: Telegram_private_long_polling
   live_unlock: prohibited
+compose_boundary:
+  base_stack_merge: prohibited
+  postgres_service: assembled
+  executor_profile: adapter-not-assembled
+  adapter_status: NOT_ASSEMBLED
+  real_gate_telegram_execution: NOT_RUN
 startup_gates:
   - immutable_build_and_policy_hashes
   - testnet_scoped_credentials_from_external_provider

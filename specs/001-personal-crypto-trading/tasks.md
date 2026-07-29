@@ -44,7 +44,8 @@
 
 **목표**: USDT block만 결정론적으로 파싱하고 preview·일회용 확인·testnet 주문 의도·부분체결 보호를 제공한다.
 
-**독립 테스트**: VVV는 preview 후보가 되고 ASTR outlier는 거부되며, fake Gate에서 부분체결 후 target 배분과 손절 잔량 0을 검증한다.
+**독립 테스트**: VVV는 preview 후보가 되고 ASTR outlier는 거부되며, fake Gate에서 부분체결 후
+무기한 선물 target 배분, 현물 STOP-only 보호와 손절 잔량 0을 검증한다.
 
 ### US1 테스트 우선
 
@@ -52,7 +53,7 @@
 - [x] T023 [P] [US1] `tests/property/test_signal_invariants.py`에 KRW zero influence, price ladder, leverage, market cardinality와 PRICE_OUTLIER_V1 속성 테스트를 먼저 작성한다. [FR-003, FR-005..FR-008]
 - [x] T024 [P] [US1] `tests/unit/risk/test_manual_policy.py`, `tests/property/test_risk_invariants.py`에 MANUAL_V1 한도·예약·계정 상태 재검사, futures 유지증거금·청산 거리·gap stress·mark-price stop과 보수적 buffer 테스트를 먼저 작성한다. [FR-008..FR-013, SR-011, SR-013]
 - [x] T025 [P] [US1] `tests/unit/execution/test_intent_state.py`, `tests/property/test_execution_state_machine.py`에 허용/금지 intent 전이와 fill dedupe 테스트를 먼저 작성한다. [FR-018, FR-025]
-- [x] T026 [P] [US1] `tests/unit/execution/test_targets_and_stop.py`에 실제 fill 균등 target, residue, cancel/fill race, late fill, 비반전 reduce/stop과 venue 무응답 latched-critical·반복 잔량 보고 테스트를 먼저 작성한다. [FR-014, FR-015, SR-007, RR-003, RR-005, SC-009]
+- [x] T026 [P] [US1] `tests/unit/execution/test_targets_and_stop.py`, `tests/unit/persistence/test_protection_target_persistence.py`, `tests/unit/execution/test_protection_gate_sender.py`에 무기한 선물 실제 fill 균등 target·residue, 현물 일반 TARGET 금지·STOP-only, legacy 현물 TARGET exact cancel, cancel/fill race, late fill, 비반전 reduce/stop과 venue 무응답 latched-critical·반복 잔량 보고 테스트를 먼저 작성한다. [FR-014, FR-015, SR-007, RR-003, RR-005, SC-009]
 - [x] T027 [P] [US1] `tests/contract/gate/test_rest_signing.py`, `tests/contract/gate/test_market_contract.py`, `tests/contract/gate/test_trigger_recovery.py`에 exact body 서명, testnet host, market/leverage/isolated readback, rounding·reduce-only, trigger parent/child timeout fingerprint와 모호 replacement 금지 테스트를 먼저 작성한다. [FR-008, FR-026..FR-030, SR-007, SR-011]
 - [x] T028 [US1] `tests/integration/test_manual_signal_journey.py`, `tests/security/test_order_authority_boundary.py`에 parse→preview→confirm→persist→fake Gate→reconcile→report 여정과 AI/parser/임의 producer의 dispatcher·outbox 직접 호출 거부 테스트를 먼저 작성한다. [US1, SR-002]
 
@@ -63,7 +64,7 @@
 - [x] T031 [P] [US1] `src/money_pipe/risk/policy.py`, `src/money_pipe/risk/reservation.py`에 MANUAL_V1, account-wide open/triggered/fill 예약과 base asset/contract 단일 owner를 구현한다. [SR-012, SR-013]
 - [x] T032 [US1] `src/money_pipe/risk/preview.py`, `src/money_pipe/control/confirmation.py`에 fee/slippage/planned-loss preview, 60초 nonce와 0.5%·state invalidation을 구현한다. [FR-009..FR-013]
 - [x] T033 [P] [US1] `src/money_pipe/execution/models.py`, `src/money_pipe/execution/state_machine.py`에 intent/leg/order/fill 상태와 dedupe를 구현한다. [FR-018, FR-025]
-- [x] T034 [US1] `src/money_pipe/execution/protection.py`, `src/money_pipe/execution/accounting.py`에 target allocation, base fee/rebate ledger, `min(ledger,authoritative free+locked)` 종료 상한, non-reversing protection generation과 exit sequence를 구현한다. [FR-014, FR-015, SR-007, SR-012]
+- [x] T034 [US1] `src/money_pipe/execution/protection.py`, `src/money_pipe/execution/accounting.py`, `src/money_pipe/persistence/repository.py`, `src/money_pipe/execution/gate_sender.py`에 무기한 선물 target allocation, 현물 신규 STOP-only 보호, legacy 현물 TARGET exact cancel 후 미재생성, base fee/rebate ledger, `min(ledger,authoritative free+locked)` 종료 상한, non-reversing protection generation과 exit sequence를 구현한다. [FR-014, FR-015, SR-007, SR-012]
 - [x] T035 [P] [US1] `src/money_pipe/exchange/gate/signing.py`, `src/money_pipe/exchange/gate/models.py`에 Gate REST 서명과 DTO 변환을 구현한다.
 - [x] T036 [US1] `src/money_pipe/exchange/gate/client.py`, `src/money_pipe/exchange/gate/market.py`에 testnet-only REST port, leverage/risk-tier·isolated/auto-add-margin readback, trigger parent/child 조회와 모호 결과 재조정을 구현한다. [FR-008, FR-026..FR-030, SR-011]
 - [x] T037 [US1] `src/money_pipe/execution/manual_service.py`, `src/money_pipe/control/telegram/manual_router.py`에 최소 Telegram auth ingress, confirmation 소비, AI/임의 producer의 dispatcher 직접 접근 차단, intent+outbox atomic persistence와 fake/testnet dispatch를 조립한다. [FR-010..FR-019, SR-002]
@@ -116,12 +117,12 @@
 ### US3 구현
 
 - [x] T058 [P] [US3] `src/money_pipe/research/manifest.py`, `src/money_pipe/research/dataset.py`에 immutable dataset/evaluation manifest와 hash 검증을 구현한다.
-- [x] T059 [P] [US3] `src/money_pipe/research/splits.py`에 expanding walk-forward, purge/embargo와 one-time holdout 상태를 구현한다.
-- [x] T060 [US3] `src/money_pipe/research/replay.py`, `src/money_pipe/research/costs.py`에 결정론적 이벤트·OHLCV_FALLBACK_V1·COST_STRESS_V1 재생을 구현한다.
+- [x] T059 [P] [US3] `src/money_pipe/research/splits.py`에 expanding walk-forward, purge/embargo, 영속 one-time holdout 저장소 port와 명시적 offline/test-only in-memory adapter를 구현한다.
+- [x] T060 [US3] `src/money_pipe/research/replay.py`, `src/money_pipe/research/costs.py`에 base 비용 전체 hash 결속, named BASE/A/B/C/D, funding·cancel delay·stop gap 결과 반영을 포함한 결정론적 이벤트·OHLCV_FALLBACK_V1·COST_STRESS_V1 재생을 구현한다.
 - [x] T061 [P] [US3] `src/money_pipe/research/metrics.py`, `src/money_pipe/research/score.py`에 CAGR/MDD/Calmar/PF/Sharpe와 SCORE_V1을 Decimal로 구현한다.
 - [x] T062 [P] [US3] `src/money_pipe/research/statistics.py`에 DSR_V1과 PBO_CSCV_V1을 구현한다.
 - [x] T063 [P] [US3] `src/money_pipe/research/trials.py`에 append-only registry, attempt completion과 matrix hash를 구현한다.
-- [x] T064 [US3] `src/money_pipe/research/service.py`, `src/money_pipe/reporting/scorecard.py`에 재현 실행 조립과 safe scorecard 출력을 구현한다.
+- [x] T064 [US3] `src/money_pipe/research/service.py`, `src/money_pipe/reporting/scorecard.py`에 승인 OOS UTC 일별 합집합과 return matrix 날짜의 정확 일치, 공개 실행의 durable holdout port 강제, 재현 실행 조립과 safe scorecard 출력을 구현한다.
 
 **검문점**: US3 golden 연구 실행을 두 번 수행한 hash가 동일하며 holdout/registry 위반은 모두 승격 실패다.
 
@@ -151,7 +152,7 @@
 
 ## 7단계: 애플리케이션 조립, 복구와 교차 검증
 
-- [x] T075 `src/money_pipe/app.py`, `src/money_pipe/cli.py`, `src/money_pipe/__main__.py`에 offline 검증·파서·연구·promotion CLI와 testnet 서비스 조립을 구현한다.
+- [ ] T075 `src/money_pipe/app.py`, `src/money_pipe/cli.py`, `src/money_pipe/__main__.py`에 offline 검증·파서·연구·promotion CLI와 testnet 서비스를 조립한다. **미완료 경계**: offline app만 조립되어 있고 실제 Gate·Telegram testnet adapter는 `NOT_ASSEMBLED`이며 executor는 `adapter-not-assembled` profile로 기본 비활성화된다.
 - [x] T076 [P] `tests/replay/test_duplicate_order_replay.py`에 10,000회 update/callback/timeout/restart/DB partition/stale-owner 재생과 duplicate send 0 불변식을 구현한다. [SC-004, SC-012]
 - [x] T077 [P] `tests/replay/test_stop_to_zero_replay.py`에 partial/cancel/late-fill/stop/DB partition 10,000회 재생과 excess spot sale·reverse futures exposure·복수 fenced close 0 불변식을 구현한다. [SR-007, SC-009, SC-012]
 - [ ] T078 [P] `tests/integration/postgres/test_atomic_outbox.py`를 PostgreSQL 18 CI service에서 재실행하고 DB partition·connection loss·claim takeover case를 추가한다. **미완료 경계**: 실제 PostgreSQL 18 실행은 `NOT_RUN`이다.
@@ -171,7 +172,7 @@
 - [x] T087 [P] `tests/integration/test_audit_lifecycle.py`에 source hash→parse→validation→confirmation→RiskPolicy→strategy/data/score→order/fill→reconciliation→promotion/incident의 causal replay, live 변경·TTL 삭제 전 WORM 확정, 1년 tombstone, 7년 archive, 기간 export·무결성과 audit read/export/retention-change 자기감사 테스트를 먼저 작성한다. [AR-001..AR-006]
 - [x] T088 `src/money_pipe/audit/emitter.py`, `src/money_pipe/audit/anchor.py`, `src/money_pipe/audit/retention.py`, `src/money_pipe/audit/export.py`, `src/money_pipe/reporting/audit.py`에 서비스 공통 causal audit emitter, WORM port, TTL worker, archive/export와 Telegram 요약을 구현한다. [AR-001..AR-006]
 - [x] T089 [P] `tests/chaos/test_pitr_restore.py`에 encrypted base backup, continuous WAL, 35일 retention, tombstone-first, anchor mismatch AUDIT_GAP, live-lock·audit verify·Gate reconcile와 측정 RPO/RTO 테스트를 먼저 작성한다. [RR-010, SC-013]
-- [x] T090 `deploy/postgres/backup.sh`, `deploy/postgres/restore.sh`, `deploy/postgres/verify-restore.sh`, `deploy/postgres/postgresql.conf`에 PITR·복원 자동화와 fail-closed 검증을 구현한다. [RR-010, SC-013]
+- [ ] T090 `deploy/postgres/backup.sh`, `deploy/postgres/archive-wal.sh`, `deploy/postgres/restore-wal.sh`, `deploy/postgres/restore.sh`, `deploy/postgres/verify-restore.sh`, `deploy/postgres/postgresql.conf`에 PITR·복원 자동화와 fail-closed 검증을 구현한다. **현재 경계**: checksum·WAL helper·목표 시각·`recovery.signal` 준비까지만 `SCAFFOLD`; 실제 PostgreSQL 18 WAL 재생, tombstone-first, audit/WORM 검증, Gate read-only 재조정과 RPO/RTO 측정은 `NOT_RUN`이다. [RR-010, SC-013]
 - [x] T091 [P] `tests/integration/test_service_level_metrics.py`에 입력→확인 중앙값 60초, 복구 mismatch 2분, Telegram 95%/5초와 지연 표시를 결정론적 clock·표본으로 검증한다. [SC-003, SC-005, SC-006]
 - [x] T092 `src/money_pipe/observability/metrics.py`, `src/money_pipe/reporting/latency.py`에 낮은-cardinality latency/recovery metric과 delayed 상태를 구현한다. [SC-003, SC-005, SC-006]
 - [x] T093 [P] `tests/contract/gate/test_atomic_first_fill_protection.py`, `tests/unit/promotion/test_protection_evidence.py`에 spot/perpetual 첫 부분체결, DB 단절, venue attached/position-bound 보호, mark-price stop·비반전 종료와 미검증 capability의 testnet-only 고정 테스트를 먼저 작성한다. [SR-011, SR-015]
@@ -236,10 +237,16 @@ phases:
 tdd: mandatory_for_trading_critical_paths
 mvp: US1_plus_US2_after_foundation
 live:
-  workflow_implementation: true
+  workflow_implementation: partial
   activation_performed_in_current_repository: false
   external_evidence_still_required: [real_testnet_30_days, 30_trades_or_intents, attestation,
                                      WORM_and_restore_drill, venue_atomic_protection, user_promotion_approval]
+incomplete_tasks:
+  - T075_testnet_adapter_assembly
+  - T078_real_postgresql_18_integration
+  - T084_full_regression
+  - T090_real_pitr_restore_automation_and_drill
+  - T099_final_verification_and_review
 parallel_groups:
   - [T022, T024, T025, T026, T027]
   - [T051, T052, T054, T055, T056]

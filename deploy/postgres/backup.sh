@@ -37,17 +37,23 @@ pg_basebackup \
     --port="$PGPORT" \
     --username="$PGUSER" \
     --pgdata="$plain_dir" \
-    --format=tar \
+    --format=plain \
     --wal-method=stream \
     --checkpoint=fast \
     --manifest-checksums=SHA256 \
     --no-password
 
-tar -C "$plain_dir" -cf - . |
-    openssl enc -aes-256-cbc -pbkdf2 -salt \
-        -pass "file:$BACKUP_ENCRYPTION_PASSPHRASE_FILE" \
-        -out "$work_dir/$backup_name.tar.enc"
-sha256sum "$work_dir/$backup_name.tar.enc" >"$work_dir/$backup_name.tar.enc.sha256"
+plain_archive="$work_dir/$backup_name.tar"
+tar -C "$plain_dir" -cf "$plain_archive" .
+openssl enc -aes-256-cbc -pbkdf2 -salt \
+    -pass "file:$BACKUP_ENCRYPTION_PASSPHRASE_FILE" \
+    -in "$plain_archive" \
+    -out "$work_dir/$backup_name.tar.enc"
+rm -f -- "$plain_archive"
+(
+    cd "$work_dir"
+    sha256sum "$backup_name.tar.enc" >"$backup_name.tar.enc.sha256"
+)
 
 mv "$work_dir/$backup_name.tar.enc" "$BACKUP_ROOT/$backup_name.tar.enc"
 mv "$work_dir/$backup_name.tar.enc.sha256" "$BACKUP_ROOT/$backup_name.tar.enc.sha256"

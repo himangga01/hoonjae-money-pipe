@@ -2,6 +2,10 @@
 
 from decimal import Decimal, ROUND_HALF_EVEN, getcontext
 
+import pytest
+
+from money_pipe.research.costs import CostScenarioName
+from money_pipe.research.manifest import ManifestError
 from money_pipe.research.metrics import (
     annualized_sharpe,
     cagr,
@@ -27,10 +31,10 @@ def _inputs(**overrides: object) -> ScoreInputs:
         "largest_positive_segment_share": Decimal("0.25"),
         "base_net_return": Decimal("0.20"),
         "required_stress_returns": (
-            Decimal("0.18"),
-            Decimal("0.15"),
-            Decimal("0.10"),
-            Decimal("0.05"),
+            (CostScenarioName.A, Decimal("0.18")),
+            (CostScenarioName.B, Decimal("0.15")),
+            (CostScenarioName.C, Decimal("0.10")),
+            (CostScenarioName.D, Decimal("0.05")),
         ),
         "completed_trades": 50,
         "unfillable_order_ratio": Decimal("0.10"),
@@ -68,10 +72,10 @@ def test_nonpositive_base_or_any_required_stress_return_scores_cost_as_zero() ->
     assert score_v1(
         _inputs(
             required_stress_returns=(
-                Decimal("0.1"),
-                Decimal("0"),
-                Decimal("0.1"),
-                Decimal("0.1"),
+                (CostScenarioName.A, Decimal("0.1")),
+                (CostScenarioName.B, Decimal("0")),
+                (CostScenarioName.C, Decimal("0.1")),
+                (CostScenarioName.D, Decimal("0.1")),
             )
         )
     ).components.cost_resilience == 0
@@ -87,7 +91,13 @@ def test_undefined_component_scores_zero_and_undefined_hard_gate_fails() -> None
             dsr_probability=Decimal("0.96"),
             pbo_probability=Decimal("0.1"),
             holdout_completed_trades=30,
-            base_and_stress_returns=(Decimal("0.1"),) * 5,
+            base_and_stress_returns=(
+                (CostScenarioName.BASE, Decimal("0.1")),
+                (CostScenarioName.A, Decimal("0.1")),
+                (CostScenarioName.B, Decimal("0.1")),
+                (CostScenarioName.C, Decimal("0.1")),
+                (CostScenarioName.D, Decimal("0.1")),
+            ),
             liquidation_count=0,
             adl_count=0,
         )
@@ -97,6 +107,35 @@ def test_undefined_component_scores_zero_and_undefined_hard_gate_fails() -> None
     assert result.undefined_components == ("cagr",)
     assert decision.passed is False
     assert "sharpe_undefined" in decision.failures
+
+
+def test_cost_return_sets_require_named_base_a_b_c_d_scenarios() -> None:
+    with pytest.raises(ManifestError, match="required_cost_scenarios_mismatch"):
+        _inputs(
+            required_stress_returns=(
+                (CostScenarioName.A, Decimal("0.1")),
+                (CostScenarioName.B, Decimal("0.1")),
+                (CostScenarioName.C, Decimal("0.1")),
+            )
+        )
+
+    with pytest.raises(ManifestError, match="required_cost_scenarios_mismatch"):
+        evaluate_hard_gates(
+            HardGateMetrics(
+                sharpe=Decimal("1.1"),
+                profit_factor=Decimal("1.3"),
+                max_drawdown=Decimal("0.1"),
+                dsr_probability=Decimal("0.96"),
+                pbo_probability=Decimal("0.1"),
+                holdout_completed_trades=30,
+                base_and_stress_returns=(
+                    (CostScenarioName.BASE, Decimal("0.1")),
+                    (CostScenarioName.A, Decimal("0.1")),
+                ),
+                liquidation_count=0,
+                adl_count=0,
+            )
+        )
 
 
 def test_decimal_metrics_follow_manifest_definitions() -> None:

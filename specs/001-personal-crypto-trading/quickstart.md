@@ -218,9 +218,11 @@ RiskPolicy hash와 build hash를 남긴다. 수익률은 검증 fixture 결과�
 최소 30일·30건 증거가 쌓이기 전까지 결과는 테스트넷 실행 증거가 아니다. 실거래는 이 quickstart의
 어떤 명령으로도 열리지 않으며, 별도 promotion evidence·사용자 승인·TOTP가 필요하다.
 
-실제 상태: 실제 Gate/Telegram 테스트넷과 PITR 복원은 `NOT_RUN`이다. 기본 app에는 외부 send
-권한이 없고 현재 live 상태는 `LOCKED`다. 특히 SPOT stop market의 `price="0"` payload는
-실제 Gate 테스트넷에서 동작을 확인하지 않았다.
+실제 상태: 실제 Gate/Telegram 테스트넷과 PITR 복원은 `NOT_RUN`이다. testnet executor adapter는
+`NOT_ASSEMBLED`이고 독립 compose의 비활성 profile 뒤에 있다. PITR 스크립트는 checksum·WAL
+helper·목표 시각·`recovery.signal` 준비까지만 `SCAFFOLD`다. 기본 app에는 외부 send 권한이 없고
+현재 live 상태는 `LOCKED`다. 특히 SPOT stop market의 `price="0"` payload는 실제 Gate
+테스트넷에서 동작을 확인하지 않았다.
 
 ---
 

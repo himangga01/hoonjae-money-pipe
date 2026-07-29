@@ -111,6 +111,8 @@ Polars는 lazy transformation이 실제로 필요할 때만 optional extra로 �
 - RFC 8785 canonical manifest bytes의 SHA-256을 dataset ID로 사용
 
 DuckDB `hash()`는 버전 간 안정 계약이 아니므로 장기 dataset ID에 사용하지 않는다.
+공개 holdout 소비는 evaluation ID·holdout·strategy hash·RiskPolicy hash에 결속된 원자적 영속
+저장소 포트를 사용한다. 프로세스 메모리 guard는 재시작으로 초기화되므로 명시적 offline/test 전용이다.
 
 **공식 근거**: [DuckDB Parquet](https://duckdb.org/docs/stable/data/parquet/overview),
 [파일 형식 지침](https://duckdb.org/docs/current/guides/performance/file_formats),
@@ -126,7 +128,11 @@ DuckDB `hash()`는 버전 간 안정 계약이 아니므로 장기 dataset ID에
 
 - `OHLCV_FALLBACK_V1`, 다음 bar, 1% volume cap, trade-through, 비용·funding·지연, 부분체결,
   cancel/fill 경합과 adverse stop-first를 동일 엔진에서 재생해야 한다.
+- 입력 hash는 base fee·slippage·funding 전체와 완전한 A/B/C/D 벡터를 결속하고 funding,
+  cancel delay, stop gap이 이벤트 결과를 실제로 바꿔야 한다.
 - DSR/PBO는 명세 공식을 직접 구현하고 고정 행렬·원 논문 예제로 골든 테스트한다.
+- DSR/PBO 행렬 날짜는 승인된 pre-holdout OOS UTC 일별 합집합과 정확히 같아야 하며 누락·추가·
+  중복·holdout 날짜는 통계 계산 전에 거부한다.
 - vectorized 결과나 float 회계는 운영 Decimal 및 주문 수명주기 증거를 대체할 수 없다.
 
 **대안**: vectorbt 1.1은 대량 후보 탐색만, NautilusTrader와 LEAN은 독립 검산 후보만 허용한다.
@@ -160,10 +166,18 @@ network, credential set으로 분리한다. 현재 개발 호스트에는 Docker
 
 - `compose.yaml`에는 obsolete `version` 키를 쓰지 않는다.
 - image digest, service-scoped secret file, DB healthcheck와 one-shot migration을 사용한다.
-- restore는 항상 live locked로 시작하고 audit verification과 Gate reconciliation을 요구한다.
+- 연구 DB bootstrap superuser와 `LOGIN` 가능한 제한 runtime role을 분리하고 worker 시작 전에
+  `current_user`를 검증한다.
+- testnet compose는 기본 offline stack과 병합하지 않는다. 미조립 executor profile은 기본
+  시작에서 제외되지만 명시적 service 지정은 profile을 활성화하므로 보안 경계로 간주하지 않는다.
+- restore는 항상 live locked로 시작한다. 현재 스크립트는 checksum, target time,
+  `recovery.signal` 준비 후 멈추는 `SCAFFOLD`이며 실제 WAL 재생·audit verification·Gate
+  reconciliation은 `NOT_RUN`이다.
 
 **공식 근거**: [Compose services](https://docs.docker.com/reference/compose-file/services/),
 [Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/),
+[Compose profiles](https://docs.docker.com/compose/how-tos/profiles/),
+[PostgreSQL CREATE ROLE](https://www.postgresql.org/docs/18/sql-createrole.html),
 [PostgreSQL PITR](https://www.postgresql.org/docs/18/continuous-archiving.html)
 
 ---
@@ -171,7 +185,7 @@ network, credential set으로 분리한다. 현재 개발 호스트에는 Docker
 ## AI-Structured English Research Decisions
 
 ```yaml
-as_of: 2026-07-12
+as_of: 2026-07-29
 runtime:
   python: ">=3.14,<3.15"
   build: standard_gil
@@ -205,6 +219,15 @@ research:
   dataset_id: sha256_of_rfc8785_manifest
   authoritative_backtest: custom_deterministic_event_replay
   vectorbt_role: optional_candidate_screening_only
+  holdout_consumption:
+    public_store: atomic_durable_port
+    bindings: [evaluation_id, holdout, strategy_hash, risk_policy_hash]
+    in_memory: explicit_offline_test_only
+  oos_matrix_dates: exact_manifest_pre_holdout_utc_daily_union
+  cost_input_hash: [base_fee, base_slippage, funding_debit, funding_credit, complete_named_scenario]
+  required_scenarios:
+    score: [A, B, C, D]
+    hard_gate: [BASE, A, B, C, D]
 testing:
   tools: [pytest, pytest_asyncio, hypothesis, respx, mypy_strict, ruff]
   mandatory: [unit, property, contract, integration, replay, chaos, security, backtest]
@@ -213,6 +236,16 @@ deployment:
   local_docker_available: false
   isolation: [research, testnet, live]
   live_default: locked
+  research_database:
+    bootstrap_role_separate: true
+    limited_runtime_login: true
+    current_user_preflight: required
+  testnet_compose:
+    merge_with_offline_base: prohibited
+    executor_status: NOT_ASSEMBLED
+  pitr:
+    script_status: SCAFFOLD
+    real_postgresql_18_restore: NOT_RUN
 rejected:
   - webhook
   - blind_order_retry

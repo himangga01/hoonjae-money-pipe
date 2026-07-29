@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from enum import StrEnum
 
+from money_pipe.domain.values import canonical_decimal_text
 from money_pipe.research.manifest import ManifestError
 
 _ZERO = Decimal(0)
@@ -18,6 +19,15 @@ class CostScenarioName(StrEnum):
     B = "B"
     C = "C"
     D = "D"
+
+
+REQUIRED_STRESS_SCENARIOS = (
+    CostScenarioName.A,
+    CostScenarioName.B,
+    CostScenarioName.C,
+    CostScenarioName.D,
+)
+REQUIRED_ALL_SCENARIOS = (CostScenarioName.BASE, *REQUIRED_STRESS_SCENARIOS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -58,6 +68,28 @@ class CostScenario:
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ManifestError("nonnegative_bar_delay_required")
 
+    def payload(self) -> dict[str, object]:
+        """Return the complete canonical COST_STRESS_V1 vector."""
+        return {
+            "cancel_delay_bars": self.cancel_delay_bars,
+            "fee_multiplier": _decimal_text(self.fee_multiplier),
+            "fill_depth_cap_multiplier": _decimal_text(
+                self.fill_depth_cap_multiplier
+            ),
+            "funding_credit_multiplier": _decimal_text(
+                self.funding_credit_multiplier
+            ),
+            "funding_debit_multiplier": _decimal_text(
+                self.funding_debit_multiplier
+            ),
+            "name": self.name.value,
+            "new_order_delay_bars": self.new_order_delay_bars,
+            "signal_delay_bars": self.signal_delay_bars,
+            "slippage_multiplier": _decimal_text(self.slippage_multiplier),
+            "stop_gap_multiplier": _decimal_text(self.stop_gap_multiplier),
+            "version": self.version,
+        }
+
 
 @dataclass(frozen=True, slots=True)
 class BaseCostModel:
@@ -76,6 +108,15 @@ class BaseCostModel:
             self.funding_credit_rate,
         ):
             _nonnegative_decimal(value)
+
+    def payload(self) -> dict[str, str]:
+        """Return every point-in-time base rate in canonical form."""
+        return {
+            "fee_rate": _decimal_text(self.fee_rate),
+            "funding_credit_rate": _decimal_text(self.funding_credit_rate),
+            "funding_debit_rate": _decimal_text(self.funding_debit_rate),
+            "slippage_rate": _decimal_text(self.slippage_rate),
+        }
 
     @classmethod
     def zero(cls) -> "BaseCostModel":
@@ -177,3 +218,6 @@ def _nonnegative_decimal(value: Decimal) -> None:
     if not isinstance(value, Decimal) or not value.is_finite() or value < 0:
         raise ManifestError("nonnegative_finite_decimal_required")
 
+
+def _decimal_text(value: Decimal) -> str:
+    return canonical_decimal_text(value)

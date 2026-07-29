@@ -3,8 +3,9 @@
 ## 한국어
 
 Gate의 USDT 현물과 무기한 선물을 Telegram에서 통제하기 위한 개인용 Python 자동거래
-서비스다. 현재 명세·설계·주요 구현 산출물이 있으며, 오프라인 검증 CLI와 fail-closed
-TESTNET-only 서비스 조립을 제공한다.
+서비스다. 현재 명세·설계·주요 구현 산출물과 오프라인 검증 CLI를 제공한다. 실제 Gate·Telegram
+testnet adapter는 아직 조립되지 않았고 executor는 `adapter-not-assembled` profile로 기본
+비활성화되어 있다.
 
 실거래는 기본 잠금이다. 현재 조립된 기본 애플리케이션은 promotion evidence, 사용자 승인과
 TOTP를 주입하지 않으며 `LOCKED` 또는 비활성 `CANDIDATE` 상태까지만 표현한다. `CANDIDATE`는
@@ -51,8 +52,8 @@ live 구성과 ASTR `0.32` 이상치 및 불완전한 승격 증거는 종료 �
 - PERPETUAL TARGET 교체는 revision별 drain, 같은 venue ID의 정확한 취소, `UNKNOWN` 차단,
   terminal fill 안정화와 현재 bot-owned 수량 재계산 뒤 재생성 순서를 따른다.
 - 실제 PostgreSQL 18, 전체 pytest/coverage, Ruff, mypy, 실제 Gate/Telegram, 실제 PITR 복원은
-  `NOT_RUN`이다. 실제 Gate 테스트넷에서 SPOT stop market payload의 `price="0"` 동작도
-  검증하지 않았다.
+  `NOT_RUN`이다. PITR 스크립트는 준비 `SCAFFOLD`일 뿐이며 실제 Gate 테스트넷에서 SPOT stop
+  market payload의 `price="0"` 동작도 검증하지 않았다.
 - 전체 Markdown lint는 최종 문서 병합 뒤 재실행해 24개 파일, 0 issues로 통과했다.
 - 실행되지 않은 항목을 통과나 운영 준비 완료로 표현하지 않는다.
 
@@ -80,7 +81,9 @@ project: hoonjae-money-pipe
 status: implementation_present_targeted_validation_recorded
 runtime:
   offline_cli: implemented
-  service_assembly: testnet_only_fail_closed
+  service_assembly: offline_only
+  testnet_adapter: NOT_ASSEMBLED
+  testnet_executor_profile: adapter-not-assembled
   external_send_authority_in_default_app: false
 live_trading:
   default: LOCKED
@@ -120,6 +123,9 @@ validation:
     - real_gate
     - real_telegram
     - real_pitr_restore
+pitr:
+  script_status: SCAFFOLD
+  real_restore_status: NOT_RUN
 protection_dispatch:
   spot_new_target_orders: disabled
   spot_priority: STOP

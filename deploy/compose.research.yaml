@@ -6,12 +6,14 @@ services:
     restart: unless-stopped
     environment:
       POSTGRES_DB: money_pipe_research
-      POSTGRES_USER: money_pipe_research_only
-      POSTGRES_PASSWORD_FILE: /run/secrets/research_postgres_password
+      POSTGRES_USER: money_pipe_research_bootstrap
+      POSTGRES_PASSWORD_FILE: /run/secrets/research_postgres_bootstrap_password
     secrets:
+      - research_postgres_bootstrap_password
       - research_postgres_password
     volumes:
       - research_postgres:/var/lib/postgresql
+      - ./policies/research-role.sql:/docker-entrypoint-initdb.d/010-research-role.sql:ro
     networks:
       - research_internal
     healthcheck:
@@ -20,6 +22,24 @@ services:
       timeout: 3s
       retries: 12
       start_period: 10s
+    security_opt:
+      - no-new-privileges:true
+
+  research-role-check:
+    image: postgres:18
+    restart: "no"
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        dsn="$$(cat /run/secrets/research_database_url)"
+        [ "$$(psql "$$dsn" -Atqc 'SELECT current_user')" = "money_pipe_research_only" ]
+    secrets:
+      - research_database_url
+    networks:
+      - research_internal
+    depends_on:
+      postgres-research:
+        condition: service_healthy
     security_opt:
       - no-new-privileges:true
 
@@ -42,7 +62,7 @@ services:
       MONEY_PIPE_LIVE_LOCKED: "true"
       MONEY_PIPE_EXCHANGE_EGRESS_ENABLED: "false"
       MONEY_PIPE_PROMOTION_WRITE_ENABLED: "false"
-      MONEY_PIPE_DATABASE_ROLE: research_only
+      MONEY_PIPE_DATABASE_ROLE: money_pipe_research_only
       MONEY_PIPE_DATABASE_URL_FILE: /run/secrets/research_database_url
       MONEY_PIPE_DATASET_ROOT: /research/input
       MONEY_PIPE_RESEARCH_OUTPUT: /research/output
@@ -68,9 +88,8 @@ services:
     networks:
       - research_internal
     depends_on:
-      postgres-research:
-        condition: service_healthy
-        restart: true
+      research-role-check:
+        condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "python", "-c", "import money_pipe"]
       interval: 30s
@@ -102,6 +121,9 @@ configs:
     file: ./research/verify-research-artifact.sh
 
 secrets:
+  research_postgres_bootstrap_password:
+    external: true
+    name: money_pipe_research_postgres_bootstrap_password
   research_postgres_password:
     external: true
     name: money_pipe_research_postgres_password

@@ -113,9 +113,11 @@ def test_backup_restore_scripts_encode_encryption_wal_and_safe_ordering() -> Non
     backup = (ROOT / "deploy/postgres/backup.sh").read_text(encoding="utf-8")
     restore = (ROOT / "deploy/postgres/restore.sh").read_text(encoding="utf-8")
     verify = (ROOT / "deploy/postgres/verify-restore.sh").read_text(encoding="utf-8")
+    archive_wal = (ROOT / "deploy/postgres/archive-wal.sh").read_text(encoding="utf-8")
+    restore_wal = (ROOT / "deploy/postgres/restore-wal.sh").read_text(encoding="utf-8")
     config = (ROOT / "deploy/postgres/postgresql.conf").read_text(encoding="utf-8")
 
-    for script in (backup, restore, verify):
+    for script in (backup, restore, verify, archive_wal, restore_wal):
         assert "set -eu" in script
         assert "set -x" not in script
         assert "|| true" not in script
@@ -127,10 +129,16 @@ def test_backup_restore_scripts_encode_encryption_wal_and_safe_ordering() -> Non
     assert "archive_mode = on" in config
     assert "archive_timeout = 300s" in config
     assert "restore_command" in config
+    assert "sha256sum -c" in restore
+    assert "recovery_target_time" in restore
+    assert "recovery.signal" in restore
+    assert "money-pipe recovery" not in restore
+    assert "money-pipe recovery" not in verify
+    assert "WAL_ARCHIVE_ROOT" in archive_wal
+    assert "sha256sum -c" in restore_wal
 
     lock = restore.index("LIVE_LOCKED")
-    tombstones = restore.index("apply-tombstones")
-    audit = restore.index("verify-audit")
-    gate = restore.index("reconcile-gate")
-    assert lock < tombstones < audit < gate
+    checksum = restore.index("sha256sum -c")
+    recovery_signal = restore.index("recovery.signal")
+    assert lock < checksum < recovery_signal
     assert "AUDIT_GAP" in verify
