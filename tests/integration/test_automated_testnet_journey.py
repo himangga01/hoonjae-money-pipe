@@ -160,6 +160,49 @@ class _FailingPromotionRepository(InMemoryPromotionRepository):
             raise RuntimeError("synthetic_lifecycle_write_failure")
 
 
+class _CrashBeforeSchedulerApply(AutomationScheduler):
+    def activate(
+        self,
+        artifact: ImmutableStrategyArtifact,
+        *,
+        promotion_decision_hash: str,
+        now: datetime,
+        _capability: object | None = None,
+    ) -> ActiveAutomation:
+        raise RuntimeError("synthetic_crash_before_scheduler_apply")
+
+
+def test_durable_activation_request_replays_into_recreated_scheduler() -> None:
+    lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
+    lock.bind_attestation(_hash("9"))
+    repository = InMemoryPromotionRepository()
+    crashing = _CrashBeforeSchedulerApply()
+    first_service = PromotionService(lock, crashing, repository)
+    decision = first_service.evaluate_automated(
+        _evidence(),
+        target=PromotionStage.TESTNET_CANDIDATE,
+        now=NOW,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="synthetic_crash_before_scheduler_apply",
+    ):
+        first_service.activate_testnet(decision, _artifact(), now=NOW)
+
+    requested = repository.current_desired_activation()
+    assert requested is not None
+    assert requested.artifact_hash == _artifact().artifact_hash
+    assert crashing.active is None
+
+    restarted_scheduler = AutomationScheduler()
+    PromotionService(lock, restarted_scheduler, repository)
+
+    assert restarted_scheduler.active is not None
+    assert restarted_scheduler.active.activation_hash == requested.activation_hash
+    assert restarted_scheduler.live_send_count == 0
+
+
 @pytest.mark.parametrize("failure", ("decision", "activation", "lifecycle"))
 def test_promotion_record_failure_never_leaves_scheduler_active(
     failure: str,
@@ -196,8 +239,21 @@ def test_promotion_record_failure_never_leaves_scheduler_active(
 
     assert scheduler.active is None
     assert scheduler.live_send_count == 0
-    assert repository.activations == []
     assert repository.lifecycle_events == []
+    if failure != "lifecycle":
+        assert repository.activations == []
+        assert repository.current_desired_activation() is None
+    else:
+        requested = repository.current_desired_activation()
+        assert requested is not None
+        assert requested.artifact_hash == _artifact().artifact_hash
+
+        repository.fail_on = None
+        recreated_scheduler = AutomationScheduler()
+        PromotionService(lock, recreated_scheduler, repository)
+
+        assert recreated_scheduler.active is not None
+        assert recreated_scheduler.active.activation_hash == requested.activation_hash
 
 
 def _two_version_service() -> tuple[

@@ -16,7 +16,11 @@ from money_pipe.execution.automation import (
     ImmutableStrategyArtifact,
 )
 from money_pipe.promotion.demotion import DemotionAction, DemotionDecision
-from money_pipe.promotion.evidence import AutomatedPromotionEvidence, EvidenceHashes
+from money_pipe.promotion.evidence import (
+    AutomatedPromotionEvidence,
+    EvidenceHashes,
+    content_hash,
+)
 from money_pipe.promotion.gates import (
     AutomatedPromotionGate,
     GateDecision,
@@ -51,6 +55,7 @@ class ActivationRecord:
     promotion_decision_hash: str
     activated_at: datetime
     rollback: bool
+    artifact: ImmutableStrategyArtifact
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,6 +67,30 @@ class AutomationLifecycleEvent:
     environment: Environment
     recorded_at: datetime
     reason: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class AutomationTransitionRequest:
+    """Durable desired-state command applied idempotently by the scheduler."""
+
+    action: str
+    activation_hash: str | None
+    environment: Environment
+    requested_at: datetime
+    reason: str | None
+
+    @property
+    def transition_ref(self) -> str:
+        return content_hash(
+            (
+                "AUTOMATION_TRANSITION_V1",
+                self.action,
+                self.activation_hash,
+                self.environment,
+                self.requested_at.isoformat(),
+                self.reason,
+            )
+        )
 
 
 class PromotionRepository(Protocol):
@@ -83,6 +112,26 @@ class PromotionRepository(Protocol):
     ) -> None:
         ...
 
+    def request_activation(
+        self,
+        activation: ActivationRecord,
+        transition: AutomationTransitionRequest,
+    ) -> None:
+        ...
+
+    def request_inactive(self, transition: AutomationTransitionRequest) -> None:
+        ...
+
+    def mark_transition_applied(
+        self,
+        transition: AutomationTransitionRequest,
+        lifecycle: AutomationLifecycleEvent,
+    ) -> None:
+        ...
+
+    def current_desired_activation(self) -> ActivationRecord | None:
+        ...
+
     def contains_decision(self, decision: GateDecision) -> bool:
         ...
 
@@ -102,14 +151,24 @@ class PromotionRepository(Protocol):
 
 
 class InMemoryPromotionRepository:
-    """Deterministic adapter used until the application supplies PostgreSQL."""
+    """Explicit offline adapter implementing the durable desired-state contract."""
 
-    __slots__ = ("decisions", "activations", "lifecycle_events")
+    __slots__ = (
+        "_applied_transition_refs",
+        "_desired_activation_hash",
+        "activations",
+        "decisions",
+        "lifecycle_events",
+        "transition_requests",
+    )
 
     def __init__(self) -> None:
         self.decisions: list[PersistedPromotionDecision] = []
         self.activations: list[ActivationRecord] = []
         self.lifecycle_events: list[AutomationLifecycleEvent] = []
+        self.transition_requests: list[AutomationTransitionRequest] = []
+        self._applied_transition_refs: set[str] = set()
+        self._desired_activation_hash: str | None = None
 
     def append_decision(self, record: PersistedPromotionDecision) -> None:
         self.decisions.append(record)
@@ -130,10 +189,62 @@ class InMemoryPromotionRepository:
         try:
             self.append_activation(activation)
             self.append_lifecycle(lifecycle)
+            self._desired_activation_hash = activation.activation_hash
         except BaseException:
             del self.activations[activation_count:]
             del self.lifecycle_events[lifecycle_count:]
             raise
+
+    def request_activation(
+        self,
+        activation: ActivationRecord,
+        transition: AutomationTransitionRequest,
+    ) -> None:
+        activation_count = len(self.activations)
+        transition_count = len(self.transition_requests)
+        previous_desired = self._desired_activation_hash
+        try:
+            self.append_activation(activation)
+            self.transition_requests.append(transition)
+            self._desired_activation_hash = activation.activation_hash
+        except BaseException:
+            del self.activations[activation_count:]
+            del self.transition_requests[transition_count:]
+            self._desired_activation_hash = previous_desired
+            raise
+
+    def request_inactive(self, transition: AutomationTransitionRequest) -> None:
+        self.transition_requests.append(transition)
+        self._desired_activation_hash = None
+
+    def mark_transition_applied(
+        self,
+        transition: AutomationTransitionRequest,
+        lifecycle: AutomationLifecycleEvent,
+    ) -> None:
+        transition_ref = transition.transition_ref
+        if transition_ref in self._applied_transition_refs:
+            return
+        lifecycle_count = len(self.lifecycle_events)
+        try:
+            self.append_lifecycle(lifecycle)
+        except BaseException:
+            del self.lifecycle_events[lifecycle_count:]
+            raise
+        self._applied_transition_refs.add(transition_ref)
+
+    def current_desired_activation(self) -> ActivationRecord | None:
+        desired_hash = self._desired_activation_hash
+        if desired_hash is None:
+            return None
+        return next(
+            (
+                record
+                for record in reversed(self.activations)
+                if record.activation_hash == desired_hash
+            ),
+            None,
+        )
 
     def contains_decision(self, decision: GateDecision) -> bool:
         return any(record.decision == decision for record in self.decisions)
@@ -187,6 +298,7 @@ class PromotionService:
         self._gate = gate or AutomatedPromotionGate()
         self._scheduler_capability = object()
         self._scheduler._bind_service(self._scheduler_capability)
+        self._reconcile_scheduler_from_repository()
 
     def evaluate_automated(
         self,
@@ -247,33 +359,50 @@ class PromotionService:
             promotion_decision_hash=decision.decision_hash,
             now=now,
         )
-        self._repository.commit_activation(
-            ActivationRecord(
-                activation_hash=active.activation_hash,
-                artifact_hash=artifact.artifact_hash,
-                environment=artifact.environment,
-                hashes=artifact.hashes,
-                execution_attestation_id=artifact.execution_attestation_id,
-                live_epoch=artifact.live_epoch,
-                risk_policy_epoch=artifact.risk_policy_epoch,
-                promotion_decision_hash=decision.decision_hash,
-                activated_at=now,
-                rollback=rollback,
-            ),
-            AutomationLifecycleEvent(
-                action="ROLLBACK" if rollback else "ACTIVATE",
-                activation_hash=active.activation_hash,
-                environment=Environment.TESTNET,
-                recorded_at=now,
-                reason=None,
-            ),
-        )
-        return self._scheduler.activate(
-            artifact,
+        action = "ROLLBACK" if rollback else "ACTIVATE"
+        activation = ActivationRecord(
+            activation_hash=active.activation_hash,
+            artifact_hash=artifact.artifact_hash,
+            environment=artifact.environment,
+            hashes=artifact.hashes,
+            execution_attestation_id=artifact.execution_attestation_id,
+            live_epoch=artifact.live_epoch,
+            risk_policy_epoch=artifact.risk_policy_epoch,
             promotion_decision_hash=decision.decision_hash,
-            now=now,
-            _capability=self._scheduler_capability,
+            activated_at=now,
+            rollback=rollback,
+            artifact=artifact,
         )
+        transition = AutomationTransitionRequest(
+            action=action,
+            activation_hash=active.activation_hash,
+            environment=Environment.TESTNET,
+            requested_at=now,
+            reason=None,
+        )
+        lifecycle = AutomationLifecycleEvent(
+            action=action,
+            activation_hash=active.activation_hash,
+            environment=Environment.TESTNET,
+            recorded_at=now,
+            reason=None,
+        )
+        self._repository.request_activation(activation, transition)
+        try:
+            applied = self._scheduler.activate(
+                artifact,
+                promotion_decision_hash=decision.decision_hash,
+                now=now,
+                _capability=self._scheduler_capability,
+            )
+            self._repository.mark_transition_applied(
+                transition,
+                lifecycle,
+            )
+        except BaseException:
+            self._scheduler.stop(_capability=self._scheduler_capability)
+            raise
+        return applied
 
     def rollback_testnet(
         self,
@@ -297,18 +426,24 @@ class PromotionService:
 
     def stop(self, *, now: datetime) -> ActiveAutomation | None:
         ensure_utc(now)
-        previous = self._scheduler.stop(_capability=self._scheduler_capability)
-        self._repository.append_lifecycle(
-            AutomationLifecycleEvent(
-                action="STOP",
-                activation_hash=(
-                    previous.activation_hash if previous is not None else None
-                ),
-                environment=Environment.TESTNET,
-                recorded_at=now,
-                reason="user_stop",
-            )
+        previous = self._scheduler.active
+        transition = AutomationTransitionRequest(
+            action="STOP",
+            activation_hash=(previous.activation_hash if previous is not None else None),
+            environment=Environment.TESTNET,
+            requested_at=now,
+            reason="user_stop",
         )
+        lifecycle = AutomationLifecycleEvent(
+            action="STOP",
+            activation_hash=(previous.activation_hash if previous is not None else None),
+            environment=Environment.TESTNET,
+            recorded_at=now,
+            reason="user_stop",
+        )
+        self._repository.request_inactive(transition)
+        self._scheduler.stop(_capability=self._scheduler_capability)
+        self._repository.mark_transition_applied(transition, lifecycle)
         return previous
 
     def create_automated_intent(
@@ -392,18 +527,24 @@ class PromotionService:
         ensure_utc(now)
         if decision.action is DemotionAction.KEEP:
             return
-        active = self._scheduler.stop(_capability=self._scheduler_capability)
-        self._repository.append_lifecycle(
-            AutomationLifecycleEvent(
-                action=decision.action.value,
-                activation_hash=(
-                    active.activation_hash if active is not None else None
-                ),
-                environment=Environment.TESTNET,
-                recorded_at=now,
-                reason=decision.reason,
-            )
+        active = self._scheduler.active
+        transition = AutomationTransitionRequest(
+            action=decision.action.value,
+            activation_hash=(active.activation_hash if active is not None else None),
+            environment=Environment.TESTNET,
+            requested_at=now,
+            reason=decision.reason,
         )
+        lifecycle = AutomationLifecycleEvent(
+            action=decision.action.value,
+            activation_hash=(active.activation_hash if active is not None else None),
+            environment=Environment.TESTNET,
+            recorded_at=now,
+            reason=decision.reason,
+        )
+        self._repository.request_inactive(transition)
+        self._scheduler.stop(_capability=self._scheduler_capability)
+        self._repository.mark_transition_applied(transition, lifecycle)
         try:
             self._live_lock.relock(f"promotion_{decision.action.value.lower()}")
         except LiveAuthorityError:
@@ -412,3 +553,27 @@ class PromotionService:
     def _require_persisted_decision(self, decision: GateDecision) -> None:
         if not self._repository.contains_decision(decision):
             raise PromotionServiceError("persisted_promotion_decision_required")
+
+    def _reconcile_scheduler_from_repository(self) -> None:
+        """Replay the persisted desired state into one recreated scheduler."""
+        desired = self._repository.current_desired_activation()
+        if desired is None:
+            self._scheduler.stop(_capability=self._scheduler_capability)
+            return
+        if (
+            desired.execution_attestation_id
+            != self._live_lock.execution_attestation_id
+            or desired.live_epoch != self._live_lock.live_epoch
+            or desired.risk_policy_epoch != self._live_lock.risk_policy_epoch
+            or not self._repository.contains_decision_hash(
+                desired.promotion_decision_hash
+            )
+        ):
+            self._scheduler.stop(_capability=self._scheduler_capability)
+            return
+        self._scheduler.activate(
+            desired.artifact,
+            promotion_decision_hash=desired.promotion_decision_hash,
+            now=desired.activated_at,
+            _capability=self._scheduler_capability,
+        )
