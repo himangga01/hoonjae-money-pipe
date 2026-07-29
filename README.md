@@ -71,7 +71,8 @@ live 구성과 ASTR `0.32` 이상치 및 불완전한 승격 증거는 종료 �
 - [로컬 검증 기록](docs/evidence/2026-07-12-local-verification.md)
 - [요구사항 품질 체크리스트](specs/001-personal-crypto-trading/checklists/requirements.md)
 - [상세 설계](docs/superpowers/specs/2026-07-10-personal-crypto-trading-design.md)
-- [2회 비판 검토 및 수용 기록](docs/reviews/2026-07-12-two-pass-critical-review.md)
+- [명세 2회 비판 검토 및 수용 기록](docs/reviews/2026-07-12-two-pass-critical-review.md)
+- [구현 2회 병렬 비판 검토 및 수용 기록](docs/reviews/2026-07-29-implementation-two-pass-critical-review.md)
 - [사용자 명시 승인 기록](docs/approvals/2026-07-12-personal-crypto-trading-spec-approval.md)
 
 자세한 실행·skip 기준과 검증 결과는 Quickstart와 로컬 검증 기록을 함께 확인한다.
@@ -156,6 +157,7 @@ primary_docs:
   local_evidence: docs/evidence/2026-07-12-local-verification.md
   requirements_checklist: specs/001-personal-crypto-trading/checklists/requirements.md
   design: docs/superpowers/specs/2026-07-10-personal-crypto-trading-design.md
-  critical_review: docs/reviews/2026-07-12-two-pass-critical-review.md
+  specification_critical_review: docs/reviews/2026-07-12-two-pass-critical-review.md
+  implementation_critical_review: docs/reviews/2026-07-29-implementation-two-pass-critical-review.md
   approval_record: docs/approvals/2026-07-12-personal-crypto-trading-spec-approval.md
 ```
