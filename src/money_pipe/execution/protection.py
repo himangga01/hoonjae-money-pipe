@@ -355,10 +355,9 @@ def _allocate_targets(
     if quotient != integral:
         raise ProtectionError("valid_target_allocation_required")
     units = int(integral)
-    per_target = units // target_count
-    if per_target <= 0:
-        raise ProtectionError("target_allocation_dust")
-    final_target = units - per_target * (target_count - 1)
+    effective_target_count = min(target_count, units)
+    per_target = units // effective_target_count
+    final_target = units - per_target * (effective_target_count - 1)
     ordinary = _exact_quantity_add(
         Decimal(0),
         quantity_quantum * per_target,
@@ -367,7 +366,7 @@ def _allocate_targets(
         Decimal(0),
         quantity_quantum * final_target,
     )
-    return (ordinary,) * (target_count - 1) + (final,)
+    return (ordinary,) * (effective_target_count - 1) + (final,)
 
 
 def _sum_exact(values: tuple[Decimal, ...]) -> Decimal:

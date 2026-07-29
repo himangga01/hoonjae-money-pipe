@@ -40,6 +40,16 @@ _PAYLOAD_REF = re.compile(
     r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z"
 )
 _POISON_REASON = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
+SAFE_PROTECTION_POISON_REASONS = frozenset(
+    {
+        "position_closed_before_send",
+        "stale_target_revision",
+        "stop_superseded_before_send",
+        "superseded_before_send",
+        "target_revision_superseded",
+        "unsafe_protection_order",
+    }
+)
 
 
 class OutboxState(StrEnum):
@@ -889,17 +899,16 @@ class InMemoryOutboxRepository:
     def _predecessors_acked(self, candidate: OutboxMessage) -> bool:
         if candidate.kind is not OutboxKind.GATE_ORDER:
             return True
-        terminal_predecessors = (
-            (OutboxState.ACKED,)
-            if candidate.exposure_increasing
-            else (OutboxState.ACKED, OutboxState.POISON)
-        )
         return not any(
             item.kind is OutboxKind.GATE_ORDER
             and item.intent_id == candidate.intent_id
             and item.submission_sequence < candidate.submission_sequence
             and item.exposure_increasing is candidate.exposure_increasing
-            and item.state not in terminal_predecessors
+            and (
+                item.state is not OutboxState.ACKED
+                if candidate.exposure_increasing
+                else not _safe_protection_predecessor_terminal(item)
+            )
             for item in self._messages.values()
         )
 
@@ -938,6 +947,17 @@ class InMemoryOutboxRepository:
                 claim_owner=None,
                 claim_until=None,
             )
+
+
+def _safe_protection_predecessor_terminal(message: OutboxMessage) -> bool:
+    return message.state is OutboxState.ACKED or (
+        message.state is OutboxState.POISON
+        and message.poison_reason is not None
+        and (
+            message.poison_reason in SAFE_PROTECTION_POISON_REASONS
+            or message.poison_reason.startswith("pre_send_")
+        )
+    )
 
 
 def _claim_priority(message: OutboxMessage) -> int:

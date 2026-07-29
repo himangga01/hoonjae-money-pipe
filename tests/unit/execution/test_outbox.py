@@ -268,6 +268,29 @@ async def test_memory_safe_poisoned_protection_predecessor_does_not_block_replac
 
 
 @pytest.mark.unit
+async def test_memory_unsafe_poisoned_protection_predecessor_blocks_replacement() -> None:
+    uncertain_stop = replace(
+        ordered_submission(sequence=2),
+        exposure_increasing=False,
+        state=OutboxState.POISON,
+        poison_reason="gate_submission_unknown",
+    )
+    replacement_stop = replace(
+        ordered_submission(sequence=3),
+        exposure_increasing=False,
+    )
+    repository = InMemoryOutboxRepository((replacement_stop, uncertain_stop))
+
+    claim = await repository.claim_next(
+        "protection-worker",
+        now=T0,
+        lease=timedelta(seconds=30),
+    )
+
+    assert claim is None
+
+
+@pytest.mark.unit
 async def test_memory_entry_rejection_preserves_later_protection_order() -> None:
     first = replace(
         ordered_submission(sequence=0),

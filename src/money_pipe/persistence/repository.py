@@ -67,6 +67,7 @@ from money_pipe.execution.outbox import (
     OutboxState,
     LockedSendFence,
     RepositoryUnavailableError,
+    SAFE_PROTECTION_POISON_REASONS,
     SendReceipt,
     StaleClaimError,
 )
@@ -470,11 +471,16 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                         predecessor.exposure_increasing.is_(False),
                         predecessor.submission_sequence
                         < OutboxMessageRow.submission_sequence,
-                        predecessor.state.notin_(
-                            (
-                                OutboxState.ACKED.value,
-                                OutboxState.POISON.value,
-                            )
+                        predecessor.state != OutboxState.ACKED.value,
+                        or_(
+                            predecessor.state != OutboxState.POISON.value,
+                            predecessor.poison_reason.is_(None),
+                            and_(
+                                predecessor.poison_reason.notin_(
+                                    tuple(SAFE_PROTECTION_POISON_REASONS)
+                                ),
+                                predecessor.poison_reason.not_like("pre_send_%"),
+                            ),
                         ),
                     )
                 )
@@ -1696,10 +1702,39 @@ async def _target_send_fence_allows(
         )
         .with_for_update()
     )
+    if (
+        protection is None
+        or leg.target_revision != protection.target_revision
+        or protection.target_state not in {"CREATING", "ACTIVE"}
+        or protection.active_stop_exchange_order_id is None
+    ):
+        return False
+    active_stop = await session.get(
+        ExchangeOrderRow,
+        protection.active_stop_exchange_order_id,
+        with_for_update=True,
+    )
+    if (
+        active_stop is None
+        or active_stop.intent_id != row.intent_id
+        or active_stop.leg_id is None
+        or active_stop.gate_order_id is None
+        or active_stop.state
+        not in {
+            VenueOrderState.WORKING.value,
+            VenueOrderState.PARTIALLY_FILLED.value,
+        }
+    ):
+        return False
+    active_stop_leg = await session.get(
+        OrderLegRow,
+        active_stop.leg_id,
+        with_for_update=True,
+    )
     return (
-        protection is not None
-        and leg.target_revision == protection.target_revision
-        and protection.target_state in {"CREATING", "ACTIVE"}
+        active_stop_leg is not None
+        and active_stop_leg.intent_id == row.intent_id
+        and active_stop_leg.leg_type == OrderLegType.STOP.value
     )
 
 
@@ -2714,6 +2749,135 @@ async def _current_protection_generation(
     return None if row is None else row.generation
 
 
+async def _prepare_pending_stop_replan(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    protection: ProtectionGenerationRow,
+    authoritative_owned: Decimal,
+    now: datetime,
+) -> bool:
+    """Supersede proven-unsent STOPs or durably defer an uncertain replacement."""
+    pending_id = protection.pending_stop_exchange_order_id
+    if pending_id is None:
+        return False
+    order = await session.get(
+        ExchangeOrderRow,
+        pending_id,
+        with_for_update=True,
+    )
+    if (
+        order is None
+        or order.intent_id != intent.intent_id
+        or order.leg_id is None
+    ):
+        raise PersistenceContractError("pending_stop_order_binding_required")
+    leg = await session.get(OrderLegRow, order.leg_id, with_for_update=True)
+    if (
+        leg is None
+        or leg.intent_id != intent.intent_id
+        or leg.leg_type != OrderLegType.STOP.value
+    ):
+        raise PersistenceContractError("pending_stop_order_binding_required")
+    outboxes = tuple(
+        await session.scalars(
+            select(OutboxMessageRow)
+            .where(OutboxMessageRow.intent_id == intent.intent_id)
+            .with_for_update()
+        )
+    )
+    gate_outbox = next(
+        (
+            row
+            for row in outboxes
+            if row.kind == OutboxKind.GATE_ORDER.value
+            and row.exchange_order_id == pending_id
+        ),
+        None,
+    )
+    if gate_outbox is None:
+        raise PersistenceContractError("pending_stop_outbox_binding_required")
+    proven_unsent = (
+        order.gate_order_id is None
+        and gate_outbox.state
+        in {OutboxState.PENDING.value, OutboxState.CLAIMED.value}
+    )
+    safely_poisoned = (
+        order.gate_order_id is None
+        and gate_outbox.state == OutboxState.POISON.value
+        and gate_outbox.poison_reason is not None
+        and (
+            gate_outbox.poison_reason in SAFE_PROTECTION_POISON_REASONS
+            or gate_outbox.poison_reason.startswith("pre_send_")
+        )
+    )
+    if proven_unsent or safely_poisoned:
+        gate_outbox.state = OutboxState.POISON.value
+        gate_outbox.poison_reason = "superseded_before_send"
+        gate_outbox.claim_owner = None
+        gate_outbox.claim_until = None
+        order.state = VenueOrderState.CANCELLED.value
+        order.finish_as = "superseded_before_send"
+        order.terminal_at = now
+        leg.state = VenueOrderState.CANCELLED.value
+        protection.pending_stop_exchange_order_id = None
+        protection.updated_at = now
+        return False
+    if order.state in _TARGET_TERMINAL_STATES:
+        protection.pending_stop_exchange_order_id = None
+        protection.updated_at = now
+        return False
+
+    # The fill/ledger mutation is authoritative even while STOP submission
+    # authority is unresolved. Persist the desired quantity and recovery gap,
+    # then let reconciliation decide whether this STOP became WORKING.
+    protection.protected_quantity = authoritative_owned
+    protection.state = "REPLAN_REQUIRED"
+    protection.updated_at = now
+    await _begin_target_drain(
+        session,
+        intent=intent,
+        protection=protection,
+        now=now,
+    )
+    await _schedule_order_reconciliation(
+        session,
+        pending_id,
+        next_poll_at=now,
+    )
+    await _latch_intent_critical(
+        session,
+        intent=intent,
+        correlation_material=f"pending-stop:{pending_id}",
+        reason="pending_stop_replan_required",
+        now=now,
+    )
+    await _poison_pending_account_exposure(
+        session,
+        intent=intent,
+        reason="critical_execution_latch",
+        now=now,
+    )
+    return True
+
+
+async def _active_stop_requested_quantity(
+    session: AsyncSession,
+    protection: ProtectionGenerationRow,
+) -> Decimal:
+    active_id = protection.active_stop_exchange_order_id
+    if active_id is None:
+        return _db_decimal(protection.protected_quantity)
+    order = await session.get(
+        ExchangeOrderRow,
+        active_id,
+        with_for_update=True,
+    )
+    if order is None or order.intent_id != protection.intent_id:
+        raise PersistenceContractError("active_stop_order_binding_required")
+    return _db_decimal(order.requested_venue_quantity)
+
+
 async def _persist_protection_plan(
     session: AsyncSession,
     *,
@@ -2746,17 +2910,34 @@ async def _persist_protection_plan(
         )
         .with_for_update()
     )
+    if (
+        current_row is not None
+        and await _prepare_pending_stop_replan(
+            session,
+            intent=intent,
+            protection=current_row,
+            authoritative_owned=authoritative_owned,
+            now=now,
+        )
+    ):
+        return current_row.generation
+    current_protected_quantity = (
+        Decimal(0)
+        if current_row is None
+        else await _active_stop_requested_quantity(session, current_row)
+    )
     current = (
         None
         if current_row is None
         else ProtectionSnapshot(
             intent_id=current_row.intent_id,
             generation=current_row.generation,
-            protected_quantity=_db_decimal(current_row.protected_quantity),
+            protected_quantity=current_protected_quantity,
             next_exit_sequence=current_row.next_exit_sequence,
             active_stop_exchange_order_id=current_row.active_stop_exchange_order_id,
             pending_stop_exchange_order_id=current_row.pending_stop_exchange_order_id,
-            latched_critical=intent.state == "LATCHED_CRITICAL",
+            # A critical latch blocks new exposure, not risk-reducing protection.
+            latched_critical=False,
         )
     )
     plan = ProtectionCoordinator(intent.intent_id).plan_owned_quantity(
@@ -2769,7 +2950,7 @@ async def _persist_protection_plan(
     )
     if (
         current_row is not None
-        and current_row.protected_quantity == plan.desired_quantity
+        and current_protected_quantity == plan.desired_quantity
         and (
             current_row.active_stop_exchange_order_id is not None
             or current_row.pending_stop_exchange_order_id is not None
@@ -2781,6 +2962,10 @@ async def _persist_protection_plan(
             now=now,
         )
         return current_row.generation
+    targets_installable = (
+        intent.market_type == MarketType.PERPETUAL.value
+        and len(plan.target_quantities) == len(envelope.preview.targets)
+    )
     stop_exchange_order_id = await _persist_protection_order_plan(
         session,
         intent=intent,
@@ -2810,18 +2995,18 @@ async def _persist_protection_plan(
             next_exit_sequence=1,
             active_stop_exchange_order_id=None,
             pending_stop_exchange_order_id=stop_exchange_order_id,
-            target_revision=(
-                1 if intent.market_type == MarketType.PERPETUAL.value else 0
-            ),
+            target_revision=1 if targets_installable else 0,
             target_state=(
                 "CREATING"
-                if intent.market_type == MarketType.PERPETUAL.value
-                else "CLOSED"
+                if targets_installable
+                else (
+                    "CLOSED"
+                    if intent.market_type == MarketType.SPOT.value
+                    else "NONE"
+                )
             ),
             target_sized_quantity=(
-                plan.desired_quantity
-                if intent.market_type == MarketType.PERPETUAL.value
-                else Decimal(0)
+                plan.desired_quantity if targets_installable else Decimal(0)
             ),
             updated_at=now,
         )
@@ -3229,6 +3414,7 @@ async def _persist_protection_order_plan(
     if (
         intent.market_type == MarketType.PERPETUAL.value
         and not prior_targets_exist
+        and len(plan.target_quantities) == len(envelope.preview.targets)
     ):
         await _persist_target_revision(
             session,
@@ -3888,23 +4074,42 @@ async def _activate_pending_stop_if_working(
     protection.pending_stop_exchange_order_id = None
     protection.state = "ACTIVE"
     protection.updated_at = now
-    if prior_active is None or prior_active == order.exchange_order_id:
-        return
-    payload = await session.scalar(
-        select(ManualOrderPayloadRow).where(
-            ManualOrderPayloadRow.intent_id == order.intent_id
+    desired_quantity = _db_decimal(protection.protected_quantity)
+    requires_latest_rearm = (
+        desired_quantity > 0
+        and _db_decimal(order.requested_venue_quantity) != desired_quantity
+    )
+    intent: OrderIntentRow | None = None
+    if (
+        prior_active is not None
+        and prior_active != order.exchange_order_id
+    ):
+        payload = await session.scalar(
+            select(ManualOrderPayloadRow).where(
+                ManualOrderPayloadRow.intent_id == order.intent_id
+            )
         )
-    )
-    intent = await session.get(OrderIntentRow, order.intent_id)
-    if payload is None or intent is None:
-        raise PersistenceContractError("protection_cancel_context_required")
-    await _enqueue_exact_protection_cancel(
-        session,
-        intent=intent,
-        exchange_order_id=prior_active,
-        replacement_exchange_order_id=order.exchange_order_id,
-        now=now,
-    )
+        intent = await session.get(OrderIntentRow, order.intent_id)
+        if payload is None or intent is None:
+            raise PersistenceContractError("protection_cancel_context_required")
+        await _enqueue_exact_protection_cancel(
+            session,
+            intent=intent,
+            exchange_order_id=prior_active,
+            replacement_exchange_order_id=order.exchange_order_id,
+            now=now,
+        )
+    if requires_latest_rearm:
+        if intent is None:
+            intent = await session.get(OrderIntentRow, order.intent_id)
+        if intent is None:
+            raise PersistenceContractError("intent_not_found")
+        await _persist_protection_plan(
+            session,
+            intent=intent,
+            authoritative_owned=desired_quantity,
+            now=now,
+        )
 
 
 def _gate_trade_evidence_hash(
@@ -4084,6 +4289,103 @@ async def _has_prior_accepted_exposure(
     return False
 
 
+async def _repair_poisoned_stop_before_send(
+    session: AsyncSession,
+    *,
+    row: OutboxMessageRow,
+    intent: OrderIntentRow,
+    reservation: RiskReservationRow | None,
+    order: ExchangeOrderRow,
+    reason: str,
+    now: datetime,
+) -> None:
+    """Retain the original poison evidence while restoring the STOP safety lane."""
+    protection = await session.scalar(
+        select(ProtectionGenerationRow)
+        .where(
+            ProtectionGenerationRow.intent_id == intent.intent_id,
+            ProtectionGenerationRow.state.notin_(("CLOSED", "SUPERSEDED")),
+        )
+        .with_for_update()
+    )
+    proven_pre_send = reason.startswith("pre_send_") or reason in {
+        "authority_epoch_mismatch",
+        "stale_target_revision",
+        "unsafe_protection_order",
+    }
+    order.finish_as = reason
+    order.terminal_at = now
+    if proven_pre_send:
+        row.poison_reason = "stop_superseded_before_send"
+    else:
+        await _schedule_order_reconciliation(
+            session,
+            order.exchange_order_id,
+            next_poll_at=now,
+        )
+    if protection is not None:
+        if (
+            protection.pending_stop_exchange_order_id
+            == order.exchange_order_id
+        ):
+            protection.pending_stop_exchange_order_id = None
+        if protection.active_stop_exchange_order_id == order.exchange_order_id:
+            protection.active_stop_exchange_order_id = None
+        protection.state = (
+            "ACTIVE"
+            if protection.active_stop_exchange_order_id is not None
+            else "REPLAN_REQUIRED"
+        )
+        protection.updated_at = now
+        await _begin_target_drain(
+            session,
+            intent=intent,
+            protection=protection,
+            now=now,
+        )
+
+    owned = await _authoritative_owned_quantity(
+        session,
+        intent_id=intent.intent_id,
+    )
+    if owned < 0:
+        await _latch_intent_critical(
+            session,
+            intent=intent,
+            correlation_material=f"stop-poison:{order.exchange_order_id}",
+            reason="negative_owned_quantity",
+            now=now,
+        )
+    elif owned == 0:
+        await _drain_protection_after_zero(
+            session,
+            intent=intent,
+            completed_order=order,
+            now=now,
+        )
+    else:
+        await _persist_protection_plan(
+            session,
+            intent=intent,
+            authoritative_owned=owned,
+            now=now,
+        )
+    await _latch_intent_critical(
+        session,
+        intent=intent,
+        correlation_material=f"stop-poison:{order.exchange_order_id}",
+        reason="stop_pre_send_poisoned",
+        now=now,
+    )
+    await _poison_pending_account_exposure(
+        session,
+        intent=intent,
+        reason="critical_execution_latch",
+        now=now,
+    )
+    _preserve_submitted_reservation(reservation)
+
+
 async def _poison_exposure_attempt(
     session: AsyncSession,
     row: OutboxMessageRow,
@@ -4109,6 +4411,24 @@ async def _poison_exposure_attempt(
         return
 
     intent, reservation, order, leg, siblings = await _lock_gate_context(session, row)
+    if leg.leg_type == OrderLegType.STOP.value:
+        row.state = OutboxState.POISON.value
+        row.poison_reason = reason
+        row.claim_owner = None
+        row.claim_until = None
+        order.state = "FAILED" if leg.owned_quantity == 0 else "PARTIALLY_FILLED"
+        order.version += 1
+        leg.state = "FAILED" if leg.owned_quantity == 0 else "PARTIALLY_FILLED"
+        await _repair_poisoned_stop_before_send(
+            session,
+            row=row,
+            intent=intent,
+            reservation=reservation,
+            order=order,
+            reason=reason,
+            now=now,
+        )
+        return
     prior_exposure = await _has_prior_accepted_exposure(session, row, siblings)
     if (
         reservation.state == "SUBMITTED"

@@ -73,3 +73,18 @@ def test_pending_stop_must_be_reconciled_before_another_replacement() -> None:
             quantity_quantum=Decimal("0.1"),
             quantity_unit=VenueQuantityUnit.BASE_ASSET,
         )
+
+
+def test_target_count_shrinks_to_available_quantity_units() -> None:
+    coordinator = ProtectionCoordinator("intent-1")
+
+    plan = coordinator.plan_owned_quantity(
+        None,
+        intent_id="intent-1",
+        authoritative_owned=Decimal("2"),
+        target_count=3,
+        quantity_quantum=Decimal("1"),
+        quantity_unit=VenueQuantityUnit.CONTRACT,
+    )
+
+    assert plan.target_quantities == (Decimal("1"), Decimal("1"))
