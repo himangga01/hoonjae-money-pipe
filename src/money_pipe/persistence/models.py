@@ -332,6 +332,55 @@ Index(
 )
 
 
+class GatePositionReceiptApplicationRow(Base):
+    """Last authoritative Gate position receipt applied to one intent."""
+
+    __tablename__ = "gate_position_receipt_application"
+
+    intent_id: Mapped[str] = mapped_column(
+        ID,
+        ForeignKey("order_intent.intent_id", ondelete="RESTRICT"),
+        primary_key=True,
+    )
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    hashed_account: Mapped[str] = mapped_column(HASH, nullable=False)
+    market_type: Mapped[str] = mapped_column(String(16), nullable=False)
+    symbol: Mapped[str] = mapped_column(String(64), nullable=False)
+    side: Mapped[str] = mapped_column(String(16), nullable=False)
+    venue_position_quantity: Mapped[Decimal] = mapped_column(AMOUNT, nullable=False)
+    quantity_unit: Mapped[str] = mapped_column(String(16), nullable=False)
+    observed_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    source_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    source_sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    receipt_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    applied_target_revision: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    applied_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "receipt_hash",
+            name="uq_gate_position_receipt_hash",
+        ),
+        CheckConstraint(
+            "environment IN ('TESTNET', 'LIVE')",
+            name="environment",
+        ),
+        CheckConstraint(
+            "market_type = 'PERPETUAL' AND quantity_unit = 'CONTRACT'",
+            name="perpetual_contract",
+        ),
+        CheckConstraint(
+            "side IN ('LONG', 'SHORT')",
+            name="side",
+        ),
+        CheckConstraint(
+            "venue_position_quantity >= 0 AND source_sequence >= 0 "
+            "AND applied_target_revision >= 0",
+            name="nonnegative_values",
+        ),
+    )
+
+
 class ExitAttemptRow(Base):
     __tablename__ = "exit_attempt"
 
@@ -1559,6 +1608,7 @@ CORE_TABLE_NAMES = frozenset(
         "exchange_order_update",
         "exit_attempt",
         "fill",
+        "gate_position_receipt_application",
         "holdout_consumption",
         "live_activation_candidate",
         "live_activation_current",

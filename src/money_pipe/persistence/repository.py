@@ -17,7 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from sqlalchemy.orm import aliased
 
 from money_pipe.audit.models import AuditEventDraft
-from money_pipe.config import Environment
+from money_pipe.config import Environment, is_canonical_sha256_reference
 from money_pipe.domain.values import canonical_decimal_text, decimal_from, ensure_utc
 from money_pipe.domain.enums import (
     MarketType,
@@ -83,6 +83,11 @@ from money_pipe.execution.reconciliation import (
     ReconciliationMergeResult,
     StaleReconciliationClaimError,
 )
+from money_pipe.exchange.gate.position_receipt import (
+    GatePositionReceipt,
+    GatePositionReceiptAuthorityError,
+    GatePositionReceiptVerifier,
+)
 from money_pipe.persistence.audit import SqlAlchemyAuditWriter
 from money_pipe.persistence.models import (
     ACTIVE_INTENT_STATES,
@@ -93,6 +98,7 @@ from money_pipe.persistence.models import (
     ExecutionIncidentRow,
     ExitAttemptRow,
     FillRow,
+    GatePositionReceiptApplicationRow,
     ManualOrderPayloadRow,
     OrderIntentRow,
     OrderLegRow,
@@ -155,6 +161,19 @@ class OrderMergeResult:
     new_fill_ids: tuple[str, ...]
     authoritative_owned_quantity: Decimal
     protection_generation: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class TargetPositionReceiptMergeResult:
+    """Outcome of one sequence-fenced authoritative position receipt merge."""
+
+    receipt_hash: str
+    source_sequence: int
+    venue_position_quantity: Decimal
+    target_revision: int
+    applied: bool
+    duplicate: bool
+    rebuilt: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -1234,6 +1253,75 @@ class SqlAlchemyOutboxRepository:  # pragma: no cover - PostgreSQL 18 integratio
                 )
                 await session.flush()
         except OutboxNotFoundError, StaleClaimError:
+            raise
+        except SQLAlchemyError:
+            raise RepositoryUnavailableError("repository_unavailable") from None
+
+    async def merge_authoritative_position_receipt(
+        self,
+        *,
+        intent_id: str,
+        receipt: GatePositionReceipt,
+        verifier: GatePositionReceiptVerifier,
+        now: datetime,
+    ) -> TargetPositionReceiptMergeResult:
+        """Apply one trusted Gate position read to a fenced TARGET drain."""
+        _require_utc(now)
+        if (
+            not isinstance(intent_id, str)
+            or not intent_id
+            or intent_id != intent_id.strip()
+        ):
+            raise PersistenceContractError("intent_id_required")
+        if type(verifier) is not GatePositionReceiptVerifier:
+            raise GatePositionReceiptAuthorityError(
+                "gate_position_receipt_verifier_required"
+            )
+        receipt = verifier.verify(receipt)
+        try:
+            async with self._sessions() as session, session.begin():
+                seed = await session.get(OrderIntentRow, intent_id)
+                if seed is None:
+                    raise PersistenceContractError("intent_not_found")
+                await _lock_account_for_intent(session, intent_id)
+                intent = await session.get(
+                    OrderIntentRow,
+                    intent_id,
+                    with_for_update=True,
+                )
+                if intent is None:
+                    raise PersistenceContractError("intent_not_found")
+                control = await session.scalar(
+                    select(ExecutionControlRow)
+                    .where(
+                        ExecutionControlRow.environment == intent.environment,
+                        ExecutionControlRow.hashed_account == intent.hashed_account,
+                    )
+                    .with_for_update()
+                )
+                if (
+                    control is None
+                    or control.environment != intent.environment
+                    or control.hashed_account != intent.hashed_account
+                ):
+                    raise PersistenceContractError(
+                        "position_receipt_account_lock_required"
+                    )
+                prior = await session.get(
+                    GatePositionReceiptApplicationRow,
+                    intent_id,
+                    with_for_update=True,
+                )
+                result = await _merge_authoritative_position_receipt(
+                    session,
+                    intent=intent,
+                    prior=prior,
+                    receipt=receipt,
+                    now=now,
+                )
+                await session.flush()
+                return result
+        except PersistenceContractError:
             raise
         except SQLAlchemyError:
             raise RepositoryUnavailableError("repository_unavailable") from None
@@ -3442,7 +3530,8 @@ async def _persist_target_revision(
     if (
         intent.market_type != MarketType.PERPETUAL.value
         or target_revision <= 0
-        or len(target_quantities) != len(envelope.preview.targets)
+        or not target_quantities
+        or len(target_quantities) > len(envelope.preview.targets)
     ):
         raise PersistenceContractError("valid_perpetual_target_revision_required")
     existing_legs = tuple(
@@ -3495,7 +3584,11 @@ async def _persist_target_revision(
     )
     registry = LogicalSubmissionRegistry()
     for offset, (price, quantity) in enumerate(
-        zip(envelope.preview.targets, target_quantities, strict=True)
+        zip(
+            envelope.preview.targets[: len(target_quantities)],
+            target_quantities,
+            strict=True,
+        )
     ):
         identity = registry.register(
             LogicalSubmission(
@@ -3718,6 +3811,515 @@ async def _begin_target_drain(
                 )
             )
         )
+
+
+async def _merge_authoritative_position_receipt(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    prior: GatePositionReceiptApplicationRow | None,
+    receipt: GatePositionReceipt,
+    now: datetime,
+) -> TargetPositionReceiptMergeResult:
+    """Apply a verified position read without claiming externally owned quantity."""
+    _require_position_receipt_intent_binding(intent, receipt)
+    if prior is not None:
+        if (
+            prior.source_sequence == receipt.source_sequence
+            and prior.receipt_hash == receipt.receipt_hash
+        ):
+            if not _position_receipt_application_matches(prior, receipt):
+                raise PersistenceContractError(
+                    "position_receipt_application_corrupt"
+                )
+            quantity = _db_decimal(prior.venue_position_quantity)
+            return TargetPositionReceiptMergeResult(
+                receipt_hash=receipt.receipt_hash,
+                source_sequence=receipt.source_sequence,
+                venue_position_quantity=quantity,
+                target_revision=prior.applied_target_revision,
+                applied=False,
+                duplicate=True,
+                rebuilt=quantity > 0,
+            )
+        if prior.source_sequence == receipt.source_sequence:
+            raise PersistenceContractError(
+                "position_receipt_sequence_conflict"
+            )
+        if receipt.source_sequence < prior.source_sequence:
+            raise PersistenceContractError("position_receipt_stale_sequence")
+        if prior.receipt_hash == receipt.receipt_hash:
+            raise PersistenceContractError(
+                "position_receipt_sequence_conflict"
+            )
+
+    protection = await session.scalar(
+        select(ProtectionGenerationRow)
+        .where(
+            ProtectionGenerationRow.intent_id == intent.intent_id,
+            ProtectionGenerationRow.state.notin_(("CLOSED", "SUPERSEDED")),
+        )
+        .with_for_update()
+    )
+    if protection is None:
+        raise PersistenceContractError("active_protection_generation_required")
+    if protection.intent_id != intent.intent_id:
+        raise PersistenceContractError("protection_intent_mismatch")
+    if (
+        protection.target_state != "DRAINING"
+        or protection.target_revision <= 0
+    ):
+        return _deferred_position_receipt(receipt, protection.target_revision)
+
+    drain_ready, freshness_cutoff = await _target_drain_receipt_cutoff(
+        session,
+        intent=intent,
+        protection=protection,
+    )
+    if (
+        not drain_ready
+        or freshness_cutoff is None
+        or receipt.observed_at < freshness_cutoff
+        or receipt.observed_at > now
+    ):
+        return _deferred_position_receipt(receipt, protection.target_revision)
+
+    venue_quantity = receipt.venue_position_quantity
+    if venue_quantity == 0:
+        protection.target_state = "CLOSED"
+        protection.target_sized_quantity = Decimal(0)
+        protection.updated_at = now
+        _persist_position_receipt_application(
+            session,
+            prior=prior,
+            intent=intent,
+            receipt=receipt,
+            target_revision=protection.target_revision,
+            now=now,
+        )
+        return TargetPositionReceiptMergeResult(
+            receipt_hash=receipt.receipt_hash,
+            source_sequence=receipt.source_sequence,
+            venue_position_quantity=venue_quantity,
+            target_revision=protection.target_revision,
+            applied=True,
+            duplicate=False,
+            rebuilt=False,
+        )
+
+    if intent.state in _TARGET_REBUILD_BLOCKED_INTENT_STATES:
+        return _deferred_position_receipt(receipt, protection.target_revision)
+    intent_owned = await _intent_owned_contract_quantity(
+        session,
+        intent=intent,
+    )
+    if intent_owned is None or intent_owned <= 0:
+        return _deferred_position_receipt(receipt, protection.target_revision)
+    target_quantity = min(venue_quantity, intent_owned)
+    if target_quantity <= 0:
+        return _deferred_position_receipt(receipt, protection.target_revision)
+    if not await _authoritative_working_stop_matches_position(
+        session,
+        intent=intent,
+        protection=protection,
+        receipt=receipt,
+        protected_quantity=target_quantity,
+        now=now,
+    ):
+        return _deferred_position_receipt(receipt, protection.target_revision)
+
+    payload = await session.scalar(
+        select(ManualOrderPayloadRow)
+        .where(ManualOrderPayloadRow.intent_id == intent.intent_id)
+        .with_for_update()
+    )
+    if payload is None:
+        raise PersistenceContractError("manual_protection_payload_required")
+    envelope = _verified_payload_envelope(payload)
+    if (
+        envelope.intent_id != intent.intent_id
+        or envelope.environment.value.casefold()
+        != str(intent.environment).casefold()
+        or envelope.market is not MarketType.PERPETUAL
+        or envelope.market.value != intent.market_type
+        or envelope.symbol != intent.symbol
+        or envelope.direction.value != intent.direction
+        or envelope.preview.venue_quantity_unit
+        is not VenueQuantityUnit.CONTRACT
+        or not envelope.preview.targets
+    ):
+        raise PersistenceContractError("position_receipt_payload_binding_mismatch")
+    plan = ProtectionCoordinator(intent.intent_id).plan_owned_quantity(
+        ProtectionSnapshot(
+            intent_id=intent.intent_id,
+            generation=protection.generation,
+            protected_quantity=target_quantity,
+            next_exit_sequence=protection.next_exit_sequence,
+            active_stop_exchange_order_id=(
+                protection.active_stop_exchange_order_id
+            ),
+            pending_stop_exchange_order_id=None,
+            latched_critical=False,
+        ),
+        intent_id=intent.intent_id,
+        authoritative_owned=target_quantity,
+        target_count=len(envelope.preview.targets),
+        quantity_quantum=envelope.preview.venue_quantity_quantum,
+        quantity_unit=VenueQuantityUnit.CONTRACT,
+    )
+    next_revision = protection.target_revision + 1
+    await _persist_target_revision(
+        session,
+        intent=intent,
+        envelope=envelope,
+        protection_generation=protection.generation,
+        target_revision=next_revision,
+        target_quantities=plan.target_quantities,
+        now=now,
+    )
+    protection.target_revision = next_revision
+    protection.target_state = "CREATING"
+    protection.target_sized_quantity = target_quantity
+    protection.updated_at = now
+    _persist_position_receipt_application(
+        session,
+        prior=prior,
+        intent=intent,
+        receipt=receipt,
+        target_revision=next_revision,
+        now=now,
+    )
+    return TargetPositionReceiptMergeResult(
+        receipt_hash=receipt.receipt_hash,
+        source_sequence=receipt.source_sequence,
+        venue_position_quantity=venue_quantity,
+        target_revision=next_revision,
+        applied=True,
+        duplicate=False,
+        rebuilt=True,
+    )
+
+
+def _require_position_receipt_intent_binding(
+    intent: OrderIntentRow,
+    receipt: GatePositionReceipt,
+) -> None:
+    if receipt.environment.value.casefold() != str(intent.environment).casefold():
+        raise PersistenceContractError(
+            "position_receipt_environment_mismatch"
+        )
+    if receipt.hashed_account != intent.hashed_account:
+        raise PersistenceContractError("position_receipt_account_mismatch")
+    if (
+        receipt.market_type is not MarketType.PERPETUAL
+        or intent.market_type != MarketType.PERPETUAL.value
+    ):
+        raise PersistenceContractError("position_receipt_market_mismatch")
+    if receipt.symbol != intent.symbol:
+        raise PersistenceContractError("position_receipt_symbol_mismatch")
+    if receipt.side.value != intent.direction:
+        raise PersistenceContractError("position_receipt_side_mismatch")
+    if receipt.quantity_unit is not VenueQuantityUnit.CONTRACT:
+        raise PersistenceContractError("position_receipt_unit_mismatch")
+
+
+def _position_receipt_application_matches(
+    row: GatePositionReceiptApplicationRow,
+    receipt: GatePositionReceipt,
+) -> bool:
+    return (
+        row.environment == receipt.environment.value.upper()
+        and row.hashed_account == receipt.hashed_account
+        and row.market_type == receipt.market_type.value
+        and row.symbol == receipt.symbol
+        and row.side == receipt.side.value
+        and _db_decimal(row.venue_position_quantity)
+        == receipt.venue_position_quantity
+        and row.quantity_unit == receipt.quantity_unit.value
+        and row.observed_at == receipt.observed_at
+        and row.source_hash == receipt.source_hash
+        and row.source_sequence == receipt.source_sequence
+        and row.receipt_hash == receipt.receipt_hash
+        and row.applied_target_revision >= 0
+    )
+
+
+def _persist_position_receipt_application(
+    session: AsyncSession,
+    *,
+    prior: GatePositionReceiptApplicationRow | None,
+    intent: OrderIntentRow,
+    receipt: GatePositionReceipt,
+    target_revision: int,
+    now: datetime,
+) -> None:
+    values = {
+        "environment": receipt.environment.value.upper(),
+        "hashed_account": receipt.hashed_account,
+        "market_type": receipt.market_type.value,
+        "symbol": receipt.symbol,
+        "side": receipt.side.value,
+        "venue_position_quantity": receipt.venue_position_quantity,
+        "quantity_unit": receipt.quantity_unit.value,
+        "observed_at": receipt.observed_at,
+        "source_hash": receipt.source_hash,
+        "source_sequence": receipt.source_sequence,
+        "receipt_hash": receipt.receipt_hash,
+        "applied_target_revision": target_revision,
+        "applied_at": now,
+    }
+    if prior is None:
+        session.add(
+            GatePositionReceiptApplicationRow(
+                intent_id=intent.intent_id,
+                **values,
+            )
+        )
+        return
+    for name, value in values.items():
+        setattr(prior, name, value)
+
+
+def _deferred_position_receipt(
+    receipt: GatePositionReceipt,
+    target_revision: int,
+) -> TargetPositionReceiptMergeResult:
+    return TargetPositionReceiptMergeResult(
+        receipt_hash=receipt.receipt_hash,
+        source_sequence=receipt.source_sequence,
+        venue_position_quantity=receipt.venue_position_quantity,
+        target_revision=target_revision,
+        applied=False,
+        duplicate=False,
+        rebuilt=False,
+    )
+
+
+async def _target_drain_receipt_cutoff(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    protection: ProtectionGenerationRow,
+) -> tuple[bool, datetime | None]:
+    """Return the latest durable old-target terminal/cancel observation."""
+    if protection.target_state != "DRAINING":
+        return False, None
+    legs = tuple(
+        row
+        for row in await session.scalars(
+            select(OrderLegRow)
+            .where(
+                OrderLegRow.intent_id == intent.intent_id,
+                OrderLegRow.leg_type == OrderLegType.TARGET.value,
+                OrderLegRow.target_revision == protection.target_revision,
+            )
+            .with_for_update()
+        )
+        if row.intent_id == intent.intent_id
+        and row.leg_type == OrderLegType.TARGET.value
+        and row.target_revision == protection.target_revision
+    )
+    if not legs:
+        return False, None
+    leg_ids = tuple(row.leg_id for row in legs)
+    orders = tuple(
+        row
+        for row in await session.scalars(
+            select(ExchangeOrderRow)
+            .where(ExchangeOrderRow.leg_id.in_(leg_ids))
+            .with_for_update()
+        )
+        if row.leg_id in leg_ids
+    )
+    if len(orders) != len(legs):
+        return False, None
+    outboxes = tuple(
+        await session.scalars(
+            select(OutboxMessageRow)
+            .where(OutboxMessageRow.intent_id == intent.intent_id)
+            .with_for_update()
+        )
+    )
+    cutoff_candidates = [
+        protection.updated_at,
+    ]
+    for order in orders:
+        related = tuple(
+            row
+            for row in outboxes
+            if row.exchange_order_id == order.exchange_order_id
+        )
+        cancels = tuple(
+            row
+            for row in related
+            if row.kind == OutboxKind.GATE_CANCEL.value
+        )
+        if any(
+            row.state != OutboxState.ACKED.value or row.acked_at is None
+            for row in cancels
+        ):
+            return False, None
+        if (
+            order.gate_order_id is not None
+            and order.state != VenueOrderState.FILLED.value
+            and not cancels
+        ):
+            return False, None
+        if any(
+            row.kind == OutboxKind.GATE_ORDER.value
+            and row.state
+            not in {OutboxState.ACKED.value, OutboxState.POISON.value}
+            for row in related
+        ):
+            return False, None
+        if order.state not in _TARGET_TERMINAL_STATES or order.terminal_at is None:
+            return False, None
+        cutoff_candidates.append(order.terminal_at)
+        cutoff_candidates.extend(row.acked_at for row in cancels)
+        if order.gate_order_id is not None:
+            reconciliation = await session.get(
+                OrderReconciliationRow,
+                order.exchange_order_id,
+                with_for_update=True,
+            )
+            if reconciliation is None or reconciliation.completed_at is None:
+                return False, None
+            cutoff_candidates.append(reconciliation.completed_at)
+    complete = tuple(value for value in cutoff_candidates if value is not None)
+    if not complete:
+        return False, None
+    return True, max(complete)
+
+
+async def _intent_owned_contract_quantity(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+) -> Decimal | None:
+    """Return a locked intent-only quantity proof or fail closed on ambiguity."""
+    rows = tuple(
+        await session.scalars(
+            select(OwnedQuantityLedgerRow)
+            .where(OwnedQuantityLedgerRow.intent_id == intent.intent_id)
+            .with_for_update()
+        )
+    )
+    if not rows:
+        return None
+    total = Decimal(0)
+    entry_seen = False
+    for row in rows:
+        quantity = _db_decimal(row.signed_quantity)
+        if (
+            row.intent_id != intent.intent_id
+            or row.currency != intent.symbol
+            or row.source_kind not in {"FILL", "EXIT"}
+            or (row.source_kind == "FILL" and quantity <= 0)
+            or (row.source_kind == "EXIT" and quantity >= 0)
+        ):
+            return None
+        if row.source_kind == "FILL":
+            entry_seen = True
+        total += quantity
+    if not entry_seen or total < 0:
+        return None
+    return total
+
+
+async def _authoritative_working_stop_matches_position(
+    session: AsyncSession,
+    *,
+    intent: OrderIntentRow,
+    protection: ProtectionGenerationRow,
+    receipt: GatePositionReceipt,
+    protected_quantity: Decimal,
+    now: datetime,
+) -> bool:
+    """Require the exact current STOP and its latest authoritative WORKING read."""
+    active_id = protection.active_stop_exchange_order_id
+    if (
+        protection.state != "ACTIVE"
+        or active_id is None
+        or protection.pending_stop_exchange_order_id is not None
+        or protection.quantity_unit != VenueQuantityUnit.CONTRACT.value
+        or _db_decimal(protection.protected_quantity) != protected_quantity
+    ):
+        return False
+    order = await session.get(
+        ExchangeOrderRow,
+        active_id,
+        with_for_update=True,
+    )
+    if (
+        order is None
+        or order.intent_id != intent.intent_id
+        or order.leg_id is None
+    ):
+        return False
+    leg = await session.get(
+        OrderLegRow,
+        order.leg_id,
+        with_for_update=True,
+    )
+    expected_side = (
+        OrderSide.SELL.value
+        if receipt.side is PositionDirection.LONG
+        else OrderSide.BUY.value
+    )
+    if (
+        leg is None
+        or leg.intent_id != intent.intent_id
+        or leg.leg_type != OrderLegType.STOP.value
+        or leg.target_revision is not None
+        or leg.state != VenueOrderState.WORKING.value
+        or _db_decimal(leg.requested_quantity) != protected_quantity
+        or order.gate_order_id is None
+        or order.side != expected_side
+        or order.action != SubmissionAction.CLOSE.value
+        or order.venue_quantity_unit != VenueQuantityUnit.CONTRACT.value
+        or order.state != VenueOrderState.WORKING.value
+        or _db_decimal(order.requested_venue_quantity) != protected_quantity
+        or _db_decimal(order.cumulative_venue_fill) != 0
+        or order.terminal_at is not None
+        or order.last_reconciled_at is None
+    ):
+        return False
+    update = await session.scalar(
+        select(ExchangeOrderUpdateRow)
+        .where(ExchangeOrderUpdateRow.exchange_order_id == active_id)
+        .order_by(ExchangeOrderUpdateRow.exchange_version.desc())
+        .with_for_update()
+        .limit(1)
+    )
+    if (
+        update is None
+        or update.exchange_order_id != active_id
+        or update.evidence_source
+        != OrderEvidenceSource.AUTHORITATIVE_READ.value
+        or update.state != VenueOrderState.WORKING.value
+        or update.exchange_version != order.version
+        or _db_decimal(update.cumulative_fill)
+        != _db_decimal(order.cumulative_venue_fill)
+        or update.event_at != order.last_reconciled_at
+        or update.event_at < receipt.observed_at
+        or update.event_at > now
+        or not isinstance(update.result_hash, str)
+        or not is_canonical_sha256_reference(update.result_hash)
+    ):
+        return False
+    outboxes = tuple(
+        await session.scalars(
+            select(OutboxMessageRow)
+            .where(OutboxMessageRow.intent_id == intent.intent_id)
+            .with_for_update()
+        )
+    )
+    return any(
+        row.kind == OutboxKind.GATE_ORDER.value
+        and row.exchange_order_id == active_id
+        and row.state == OutboxState.ACKED.value
+        for row in outboxes
+    )
 
 
 async def _advance_target_replacement_if_safe(
