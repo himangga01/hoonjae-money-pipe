@@ -29,7 +29,11 @@ from money_pipe.promotion.step_up import (
     StepUpError,
     StepUpOperation,
 )
-from money_pipe.security.recovery import RestoreEvidenceError, RestoreEvaluation
+from money_pipe.security.recovery import (
+    RestoreEvidence,
+    RestoreEvidenceError,
+    RestoreEvaluation,
+)
 
 NOW = datetime(2026, 7, 29, 12, 0, tzinfo=UTC)
 HASH = "sha256:" + "a" * 64
@@ -99,6 +103,32 @@ def test_restore_evaluation_cannot_be_caller_constructed() -> None:
             audit_gap_latched=False,
             live_state="LOCKED",
             user_closure_required=True,
+        )
+
+
+def test_restore_source_evidence_cannot_be_caller_constructed() -> None:
+    with pytest.raises(
+        RestoreEvidenceError,
+        match="restore_evidence_factory_required",
+    ):
+        RestoreEvidence(
+            base_backup_encrypted=True,
+            continuous_wal_verified=True,
+            pitr_retention_days=35,
+            failure_at=NOW,
+            latest_recoverable_at=NOW,
+            restore_started_at=NOW,
+            restore_completed_at=NOW,
+            tombstones_applied_at=NOW,
+            payload_access_enabled_at=NOW,
+            expected_audit_head=HASH,
+            restored_audit_head=HASH,
+            expected_tombstone_catalog=HASH,
+            restored_tombstone_catalog=HASH,
+            resurrected_payload_refs=(),
+            live_state="LOCKED",
+            audit_verified=True,
+            gate_reconciled_read_only=True,
         )
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime
 
 import pytest
@@ -19,12 +20,35 @@ from money_pipe.control.telegram.models import TelegramUpdate, TelegramUpdateKin
 from money_pipe.control.telegram.poller import (
     InMemoryTelegramUpdateLedger,
     TelegramPoller,
+    TelegramPollingError,
     UpdateDisposition,
 )
 
 pytestmark = pytest.mark.contract
 
 NOW = datetime(2026, 7, 29, 1, 0, tzinfo=UTC)
+IDENTITY_PEPPER = hashlib.sha256(b"telegram-contract-test-fixture").digest()
+LEDGER_PEPPER = hashlib.sha256(b"telegram-ledger-contract-fixture").digest()
+
+
+def _authenticator() -> TelegramAuthenticator:
+    return TelegramAuthenticator(
+        authorized_user_id=101,
+        authorized_chat_id=202,
+        identity_pepper=IDENTITY_PEPPER,
+        identity_key_version="test-v1",
+    )
+
+
+def _ledger(
+    *,
+    receipt_pepper: bytes = LEDGER_PEPPER,
+    receipt_key_version: str = "test-v1",
+) -> InMemoryTelegramUpdateLedger:
+    return InMemoryTelegramUpdateLedger(
+        receipt_pepper=receipt_pepper,
+        receipt_key_version=receipt_key_version,
+    )
 
 
 def _message(update_id: int = 10, *, user_id: int = 101, chat_id: int = 202) -> TelegramUpdate:
@@ -91,7 +115,7 @@ class FakeBotTransport:
 
 
 def test_authentication_uses_exact_numeric_user_and_private_chat_without_repr_leak() -> None:
-    authenticator = TelegramAuthenticator(authorized_user_id=101, authorized_chat_id=202)
+    authenticator = _authenticator()
 
     authorized = authenticator.authorize(_message())
 
@@ -102,6 +126,39 @@ def test_authentication_uses_exact_numeric_user_and_private_chat_without_repr_le
     assert "202" not in repr(authenticator)
     assert "101" not in repr(authorized)
     assert "202" not in repr(authorized)
+
+
+def test_identity_refs_are_peppered_and_key_version_bound() -> None:
+    first = _authenticator().authorize(_message())
+    rotated_key = TelegramAuthenticator(
+        authorized_user_id=101,
+        authorized_chat_id=202,
+        identity_pepper=hashlib.sha256(
+            b"telegram-contract-rotated-test-fixture"
+        ).digest(),
+        identity_key_version="test-v1",
+    ).authorize(_message())
+    rotated_version = TelegramAuthenticator(
+        authorized_user_id=101,
+        authorized_chat_id=202,
+        identity_pepper=IDENTITY_PEPPER,
+        identity_key_version="test-v2",
+    ).authorize(_message())
+
+    assert len(
+        {
+            first.principal_ref,
+            rotated_key.principal_ref,
+            rotated_version.principal_ref,
+        }
+    ) == 3
+    assert len(
+        {
+            first.chat_ref,
+            rotated_key.chat_ref,
+            rotated_version.chat_ref,
+        }
+    ) == 3
 
 
 @pytest.mark.parametrize(
@@ -148,7 +205,7 @@ def test_authentication_uses_exact_numeric_user_and_private_chat_without_repr_le
     ],
 )
 def test_forged_or_noncanonical_updates_never_authorize(update: TelegramUpdate) -> None:
-    authenticator = TelegramAuthenticator(authorized_user_id=101, authorized_chat_id=202)
+    authenticator = _authenticator()
 
     with pytest.raises(TelegramAuthError):
         authenticator.authorize(update)
@@ -181,7 +238,7 @@ async def test_handler_failure_cannot_advance_durable_offset() -> None:
     update = _message()
     transport = FakeBotTransport(batches=[(update,), (update,)])
     client = LongPollingTelegramClient(transport=transport)
-    ledger = InMemoryTelegramUpdateLedger()
+    ledger = _ledger()
     attempts = 0
 
     async def handler(_authorized: object) -> None:
@@ -192,7 +249,7 @@ async def test_handler_failure_cannot_advance_durable_offset() -> None:
 
     poller = TelegramPoller(
         client=client,
-        authenticator=TelegramAuthenticator(authorized_user_id=101, authorized_chat_id=202),
+        authenticator=_authenticator(),
         ledger=ledger,
         handler=handler,
     )
@@ -212,7 +269,7 @@ async def test_update_and_callback_replays_do_not_repeat_domain_transition_but_a
     replay = _callback(12, "callback-1")
     transport = FakeBotTransport(batches=[(first, replay)])
     client = LongPollingTelegramClient(transport=transport)
-    ledger = InMemoryTelegramUpdateLedger()
+    ledger = _ledger()
     handled: list[int] = []
 
     async def handler(authorized: object) -> None:
@@ -220,7 +277,7 @@ async def test_update_and_callback_replays_do_not_repeat_domain_transition_but_a
 
     poller = TelegramPoller(
         client=client,
-        authenticator=TelegramAuthenticator(authorized_user_id=101, authorized_chat_id=202),
+        authenticator=_authenticator(),
         ledger=ledger,
         handler=handler,
     )
@@ -236,3 +293,75 @@ async def test_update_and_callback_replays_do_not_repeat_domain_transition_but_a
     assert transport.callback_acks == ["callback-1", "callback-1"]
     assert await ledger.next_offset() == 13
 
+
+async def test_update_ledger_retains_only_digest_receipts_not_raw_updates() -> None:
+    update = _message(update_id=23, user_id=123_456_789, chat_id=987_654_321)
+    ledger = _ledger()
+
+    async def transition() -> None:
+        return None
+
+    assert await ledger.commit(update, transition) is UpdateDisposition.APPLIED
+
+    assert ledger.receipts
+    assert not any(
+        isinstance(value, TelegramUpdate) for value in ledger.receipts
+    )
+    retained = repr(ledger.receipts)
+    assert "123456789" not in retained
+    assert "987654321" not in retained
+    assert "/status" not in retained
+
+
+async def test_update_ledger_receipts_are_peppered_and_key_version_bound() -> None:
+    update = _callback(24, "low-entropy-callback-1")
+    first = _ledger()
+    rotated_key = _ledger(
+        receipt_pepper=hashlib.sha256(
+            b"telegram-ledger-rotated-contract-fixture"
+        ).digest()
+    )
+    rotated_version = _ledger(receipt_key_version="test-v2")
+
+    async def transition() -> None:
+        return None
+
+    for ledger in (first, rotated_key, rotated_version):
+        assert (
+            await ledger.commit(update, transition)
+            is UpdateDisposition.APPLIED
+        )
+
+    receipts = tuple(ledger.receipts[0] for ledger in (
+        first,
+        rotated_key,
+        rotated_version,
+    ))
+    assert len({receipt.payload_hash for receipt in receipts}) == 3
+    assert len({receipt.callback_ref for receipt in receipts}) == 3
+    assert receipts[0].payload_hash.startswith("hmac-sha256:test-v1:")
+    assert receipts[0].callback_ref is not None
+    assert receipts[0].callback_ref.startswith("hmac-sha256:test-v1:")
+    rendered = repr(first) + repr(receipts)
+    assert repr(LEDGER_PEPPER) not in rendered
+    assert LEDGER_PEPPER.hex() not in rendered
+    assert "low-entropy-callback-1" not in rendered
+
+
+@pytest.mark.parametrize(
+    ("receipt_pepper", "receipt_key_version"),
+    [
+        (b"too-short", "test-v1"),
+        (LEDGER_PEPPER, ""),
+        (LEDGER_PEPPER, "contains spaces"),
+    ],
+)
+def test_update_ledger_rejects_invalid_receipt_key_material(
+    receipt_pepper: bytes,
+    receipt_key_version: str,
+) -> None:
+    with pytest.raises(TelegramPollingError):
+        InMemoryTelegramUpdateLedger(
+            receipt_pepper=receipt_pepper,
+            receipt_key_version=receipt_key_version,
+        )

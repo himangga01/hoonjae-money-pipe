@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -31,6 +32,8 @@ from money_pipe.promotion.step_up import (
 pytestmark = pytest.mark.security
 
 NOW = datetime(2026, 7, 29, 7, 0, tzinfo=UTC)
+IDENTITY_PEPPER = hashlib.sha256(b"telegram-security-test-fixture").digest()
+LEDGER_PEPPER = hashlib.sha256(b"telegram-ledger-security-fixture").digest()
 
 
 class MutationRecorder:
@@ -124,15 +127,66 @@ def _message(
     )
 
 
+async def test_foreign_authenticator_cannot_authorize_for_another_router() -> None:
+    victim = TelegramAuthenticator(
+        authorized_user_id=100_000_001,
+        authorized_chat_id=200_000_001,
+        identity_pepper=IDENTITY_PEPPER,
+        identity_key_version="test-v1",
+    )
+    foreign = TelegramAuthenticator(
+        authorized_user_id=100_000_001,
+        authorized_chat_id=200_000_001,
+        identity_pepper=IDENTITY_PEPPER,
+        identity_key_version="test-v1",
+    )
+    recorder = MutationRecorder()
+    router = TelegramCommandRouter(
+        control=RecordingControlPort(recorder),
+        update_verifier=victim.verifier,
+    )
+    update = foreign.authorize(
+        _message(
+            update_id=99,
+            user_id=100_000_001,
+            chat_id=200_000_001,
+        )
+    )
+
+    with pytest.raises(
+        TelegramCommandRouterError,
+        match="authorized_telegram_update_required",
+    ):
+        await router.route(update)
+
+    assert victim is not foreign
+    assert recorder.approved_state_changes == 0
+
+
+def test_router_requires_an_explicit_authenticator_verifier() -> None:
+    with pytest.raises(
+        TelegramCommandRouterError,
+        match="authorized_telegram_verifier_required",
+    ):
+        TelegramCommandRouter(  # type: ignore[call-arg]
+            control=RecordingControlPort(MutationRecorder()),
+        )
+
+
 async def test_complete_authorization_attack_matrix_has_zero_approved_state_changes() -> None:
     authorized_user_id = 100_000_001
     authorized_chat_id = 200_000_001
     authenticator = TelegramAuthenticator(
         authorized_user_id=authorized_user_id,
         authorized_chat_id=authorized_chat_id,
+        identity_pepper=IDENTITY_PEPPER,
+        identity_key_version="test-v1",
     )
     recorder = MutationRecorder()
-    router = TelegramCommandRouter(control=RecordingControlPort(recorder))
+    router = TelegramCommandRouter(
+        control=RecordingControlPort(recorder),
+        update_verifier=authenticator.verifier,
+    )
     safe_errors: list[str] = []
 
     forged_updates = (
@@ -173,7 +227,10 @@ async def test_complete_authorization_attack_matrix_has_zero_approved_state_chan
         except (TelegramAuthError, CommandError, TelegramCommandRouterError) as exc:
             safe_errors.append(f"{type(exc).__name__}:{exc!s}:{exc!r}")
 
-    ledger = InMemoryTelegramUpdateLedger()
+    ledger = InMemoryTelegramUpdateLedger(
+        receipt_pepper=LEDGER_PEPPER,
+        receipt_key_version="test-v1",
+    )
     callback_ref = "opaque-callback-replay"
     first_callback = TelegramUpdate(
         update_id=10,

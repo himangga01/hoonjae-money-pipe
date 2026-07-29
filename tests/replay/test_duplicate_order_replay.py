@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -31,6 +32,7 @@ AUTHORITY = AuthorityEpochs("sha256:" + "a" * 64, 7, 11)
 PAYLOAD_FINGERPRINT = "sha256:" + "b" * 64
 CAPABILITY = _mint_order_authority()
 REPLAY_COUNT = 10_000
+LEDGER_PEPPER = hashlib.sha256(b"telegram-ledger-replay-fixture").digest()
 
 
 def _message(sequence: int) -> OutboxMessage:
@@ -178,7 +180,10 @@ async def test_ten_thousand_deterministic_fault_replays_have_zero_duplicate_exte
 
         if fault in {0, 1}:
             repository = InMemoryOutboxRepository()
-            ledger = InMemoryTelegramUpdateLedger()
+            ledger = InMemoryTelegramUpdateLedger(
+                receipt_pepper=LEDGER_PEPPER,
+                receipt_key_version="test-v1",
+            )
 
             async def persist_once(
                 current: OutboxMessage = message,

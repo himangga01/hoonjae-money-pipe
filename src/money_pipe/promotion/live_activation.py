@@ -21,6 +21,7 @@ from money_pipe.promotion.gates import GateDecision, PromotionStage
 from money_pipe.promotion.live_lock import LiveLock
 from money_pipe.promotion.protection_evidence import (
     ProtectionEvidenceDecision,
+    ProtectionEvidenceDecisionVerifier,
     ProtectionEvidenceError,
     ProtectionEligibility,
     require_protection_evidence_decision,
@@ -36,6 +37,7 @@ from money_pipe.promotion.step_up import (
 from money_pipe.security.recovery import (
     RestoreEvaluation,
     RestoreEvidenceError,
+    RestoreEvidenceVerifier,
     require_restore_evaluation,
 )
 
@@ -397,7 +399,9 @@ class LiveActivationService:
         "_commit_permit_issuer",
         "_live_lock",
         "_promotion_repository",
+        "_protection_evidence_verifier",
         "_receipt_verifier",
+        "_restore_evidence_verifier",
     )
 
     def __init__(
@@ -409,6 +413,10 @@ class LiveActivationService:
         activation_repository: DurableLiveActivationRepository | None = None,
         receipt_verifier: LiveActivationReceiptVerifier | None = None,
         commit_permit_issuer: LiveActivationCommitPermitIssuer | None = None,
+        protection_evidence_verifier: (
+            ProtectionEvidenceDecisionVerifier | None
+        ) = None,
+        restore_evidence_verifier: RestoreEvidenceVerifier | None = None,
     ) -> None:
         self._live_lock = live_lock
         self._promotion_repository = promotion_repository
@@ -416,6 +424,8 @@ class LiveActivationService:
         self._activation_repository = activation_repository
         self._receipt_verifier = receipt_verifier
         self._commit_permit_issuer = commit_permit_issuer
+        self._protection_evidence_verifier = protection_evidence_verifier
+        self._restore_evidence_verifier = restore_evidence_verifier
 
     @property
     def current_candidate(self) -> BoundedLiveCandidate | None:
@@ -650,11 +660,14 @@ class LiveActivationService:
             missing.append("restore_evidence_required")
         elif request.restore_evidence_hash is None:
             missing.append("restore_evidence_hash_required")
+        elif self._restore_evidence_verifier is None:
+            missing.append("trusted_restore_evaluation_required")
         else:
             try:
                 restore = require_restore_evaluation(
                     restore,
                     evidence_hash=request.restore_evidence_hash,
+                    verifier=self._restore_evidence_verifier,
                 )
             except RestoreEvidenceError as error:
                 missing.append(str(error))
@@ -670,9 +683,14 @@ class LiveActivationService:
         protection = request.protection_evidence
         if protection is None:
             missing.append("atomic_protection_evidence_required")
+        elif self._protection_evidence_verifier is None:
+            missing.append("trusted_protection_evidence_required")
         else:
             try:
-                protection = require_protection_evidence_decision(protection)
+                protection = require_protection_evidence_decision(
+                    protection,
+                    verifier=self._protection_evidence_verifier,
+                )
             except ProtectionEvidenceError:
                 missing.append("trusted_protection_evidence_required")
             else:

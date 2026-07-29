@@ -14,6 +14,7 @@ from money_pipe.control.telegram.router import (
     TelegramCommandRouter,
     TelegramControlPort,
 )
+from money_pipe.control.telegram.models import AuthorizedTelegramUpdateVerifier
 from money_pipe.execution.automation import AutomationScheduler
 from money_pipe.promotion.gates import AutomatedPromotionGate, ManualPromotionGate
 from money_pipe.promotion.live_activation import LiveActivationService
@@ -78,10 +79,12 @@ class OfflineApplication:
         self,
         *,
         control: TelegramControlPort,
+        update_verifier: AuthorizedTelegramUpdateVerifier,
     ) -> TelegramCommandRouter:
         """Build a pure router whose live-unlock path has no injected evidence."""
         return TelegramCommandRouter(
             control=control,
+            update_verifier=update_verifier,
             live_activation=self.live_activation_service,
         )
 

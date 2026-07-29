@@ -26,7 +26,7 @@ class TelegramUpdateKind(StrEnum):
     BUSINESS_MESSAGE = "BUSINESS_MESSAGE"
 
 
-_AUTHORIZED_UPDATE_SEAL: Final = object()
+_AUTHORIZED_UPDATE_FACTORY_SEAL: Final = object()
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -97,7 +97,7 @@ class AuthorizedTelegramUpdate:
     text: str | None = None
     callback_query_id: str | None = None
     callback_data: str | None = None
-    _seal: object | None = field(default=None, repr=False, compare=False)
+    _issuer_seal: object | None = field(default=None, repr=False, compare=False)
 
     def __new__(cls, *args: object, **kwargs: object) -> Self:
         del args, kwargs
@@ -107,7 +107,8 @@ class AuthorizedTelegramUpdate:
     def _mint(
         cls,
         *,
-        seal: object,
+        factory_seal: object,
+        issuer_seal: object,
         update_id: int,
         kind: TelegramUpdateKind,
         principal_ref: str,
@@ -117,7 +118,7 @@ class AuthorizedTelegramUpdate:
         callback_query_id: str | None,
         callback_data: str | None,
     ) -> Self:
-        if seal is not _AUTHORIZED_UPDATE_SEAL:
+        if factory_seal is not _AUTHORIZED_UPDATE_FACTORY_SEAL:
             raise TypeError("authorized_telegram_factory_required")
         if (
             isinstance(update_id, bool)
@@ -142,7 +143,7 @@ class AuthorizedTelegramUpdate:
             ("text", text),
             ("callback_query_id", callback_query_id),
             ("callback_data", callback_data),
-            ("_seal", seal),
+            ("_issuer_seal", issuer_seal),
         ):
             object.__setattr__(instance, name, value)
         return instance
@@ -155,20 +156,128 @@ class AuthorizedTelegramUpdate:
         )
 
 
-def require_authorized_telegram_update(update: object) -> AuthorizedTelegramUpdate:
-    """Accept only a DTO minted by the trusted authenticator boundary."""
-    if (
-        type(update) is not AuthorizedTelegramUpdate
-        or getattr(update, "_seal", None) is not _AUTHORIZED_UPDATE_SEAL
-    ):
-        raise TelegramModelError("authorized_telegram_update_required")
-    return update
+class AuthorizedTelegramUpdateIssuer:
+    """Mint updates for one exact authenticated principal/chat composition."""
+
+    __slots__ = ("_chat_ref", "_issuer_seal", "_principal_ref")
+
+    def __init__(
+        self,
+        *,
+        factory_seal: object,
+        issuer_seal: object,
+        principal_ref: str,
+        chat_ref: str,
+    ) -> None:
+        if (
+            factory_seal is not _AUTHORIZED_UPDATE_FACTORY_SEAL
+            or not is_canonical_sha256_reference(principal_ref)
+            or not is_canonical_sha256_reference(chat_ref)
+        ):
+            raise TypeError("authorized_telegram_authority_factory_required")
+        self._issuer_seal = issuer_seal
+        self._principal_ref = principal_ref
+        self._chat_ref = chat_ref
+
+    def issue(self, update: TelegramUpdate) -> AuthorizedTelegramUpdate:
+        if not isinstance(update, TelegramUpdate):
+            raise TelegramModelError("telegram_update_required")
+        return AuthorizedTelegramUpdate._mint(
+            factory_seal=_AUTHORIZED_UPDATE_FACTORY_SEAL,
+            issuer_seal=self._issuer_seal,
+            update_id=update.update_id,
+            kind=update.kind,
+            principal_ref=self._principal_ref,
+            chat_ref=self._chat_ref,
+            received_at=update.received_at,
+            text=update.text,
+            callback_query_id=update.callback_query_id,
+            callback_data=update.callback_data,
+        )
+
+
+class AuthorizedTelegramUpdateVerifier:
+    """Verify one exact authenticator issuer and expected identity references."""
+
+    __slots__ = ("_chat_ref", "_issuer_seal", "_principal_ref")
+
+    def __init__(
+        self,
+        *,
+        factory_seal: object,
+        issuer_seal: object,
+        principal_ref: str,
+        chat_ref: str,
+    ) -> None:
+        if (
+            factory_seal is not _AUTHORIZED_UPDATE_FACTORY_SEAL
+            or not is_canonical_sha256_reference(principal_ref)
+            or not is_canonical_sha256_reference(chat_ref)
+        ):
+            raise TypeError("authorized_telegram_authority_factory_required")
+        self._issuer_seal = issuer_seal
+        self._principal_ref = principal_ref
+        self._chat_ref = chat_ref
+
+    def verify(self, update: object) -> AuthorizedTelegramUpdate:
+        if (
+            type(update) is not AuthorizedTelegramUpdate
+            or getattr(update, "_issuer_seal", None) is not self._issuer_seal
+            or update.principal_ref != self._principal_ref
+            or update.chat_ref != self._chat_ref
+        ):
+            raise TelegramModelError("authorized_telegram_update_required")
+        return update
+
+
+@dataclass(frozen=True, slots=True)
+class AuthorizedTelegramUpdateAuthorityPair:
+    issuer: AuthorizedTelegramUpdateIssuer
+    verifier: AuthorizedTelegramUpdateVerifier
+
+
+def create_authorized_telegram_update_authority(
+    *,
+    principal_ref: str,
+    chat_ref: str,
+) -> AuthorizedTelegramUpdateAuthorityPair:
+    """Create one authenticator/router authority pair for exact identity refs."""
+    issuer_seal = object()
+    return AuthorizedTelegramUpdateAuthorityPair(
+        issuer=AuthorizedTelegramUpdateIssuer(
+            factory_seal=_AUTHORIZED_UPDATE_FACTORY_SEAL,
+            issuer_seal=issuer_seal,
+            principal_ref=principal_ref,
+            chat_ref=chat_ref,
+        ),
+        verifier=AuthorizedTelegramUpdateVerifier(
+            factory_seal=_AUTHORIZED_UPDATE_FACTORY_SEAL,
+            issuer_seal=issuer_seal,
+            principal_ref=principal_ref,
+            chat_ref=chat_ref,
+        ),
+    )
+
+
+def require_authorized_telegram_update(
+    update: object,
+    *,
+    verifier: AuthorizedTelegramUpdateVerifier,
+) -> AuthorizedTelegramUpdate:
+    """Accept only a DTO minted for the router's exact authenticator pair."""
+    if not isinstance(verifier, AuthorizedTelegramUpdateVerifier):
+        raise TelegramModelError("authorized_telegram_verifier_required")
+    return verifier.verify(update)
 
 
 __all__ = [
     "AuthorizedTelegramUpdate",
+    "AuthorizedTelegramUpdateAuthorityPair",
+    "AuthorizedTelegramUpdateIssuer",
+    "AuthorizedTelegramUpdateVerifier",
     "TelegramModelError",
     "TelegramUpdate",
     "TelegramUpdateKind",
+    "create_authorized_telegram_update_authority",
     "require_authorized_telegram_update",
 ]

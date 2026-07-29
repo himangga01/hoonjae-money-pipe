@@ -9,9 +9,9 @@ import pytest
 from money_pipe.config import Environment
 from money_pipe.domain.enums import MarketType
 from money_pipe.exchange.gate.capabilities import (
-    AtomicProtectionContractEvidence,
     ProtectionBinding,
     StopPriceSource,
+    create_atomic_protection_authority_pair,
     verify_atomic_protection,
 )
 from money_pipe.audit.anchor import (
@@ -71,11 +71,17 @@ from money_pipe.promotion.step_up import (
     StepUpService,
     TotpVerification,
 )
-from money_pipe.security.recovery import RestoreEvidence, evaluate_restore
+from money_pipe.security.recovery import (
+    create_restore_evidence_authority_pair,
+    evaluate_restore,
+)
 
 pytestmark = pytest.mark.integration
 
 NOW = datetime(2026, 7, 29, 12, 0, tzinfo=UTC)
+PROTECTION_AUTHORITY = create_atomic_protection_authority_pair()
+RESTORE_AUTHORITY = create_restore_evidence_authority_pair()
+_PROTECTION_GATE: ProtectionEvidenceGate | None = None
 
 
 def _hash(marker: str) -> str:
@@ -154,10 +160,10 @@ def _manual_evidence(
     )
 
 
-def _restore():
+def _restore(*, authority=RESTORE_AUTHORITY):
     start = NOW - timedelta(hours=1)
     return evaluate_restore(
-        RestoreEvidence(
+        authority.issuer.issue(
             base_backup_encrypted=True,
             continuous_wal_verified=True,
             pitr_retention_days=35,
@@ -175,13 +181,39 @@ def _restore():
             live_state="LOCKED",
             audit_verified=True,
             gate_reconciled_read_only=True,
+        ),
+        verifier=authority.verifier,
+    )
+
+
+def _protection(
+    gate: ProtectionEvidenceGate | None = None,
+) -> ProtectionEvidenceDecision:
+    return (gate or _protection_gate()).evaluate(
+        ProtectionEvidenceRequest(
+            market_type=MarketType.PERPETUAL,
+            adapter_hash=_hash("a"),
+            schema_hash=_hash("b"),
+            policy_hash=_hash("c"),
         )
     )
 
 
-def _protection() -> ProtectionEvidenceDecision:
-    attestation = verify_atomic_protection(
-        AtomicProtectionContractEvidence(
+def _protection_gate() -> ProtectionEvidenceGate:
+    global _PROTECTION_GATE
+    if _PROTECTION_GATE is not None:
+        return _PROTECTION_GATE
+    attestation = _protection_attestation()
+    _PROTECTION_GATE = ProtectionEvidenceGate(
+        (attestation,),
+        attestation_verifier=PROTECTION_AUTHORITY.verifier,
+    )
+    return _PROTECTION_GATE
+
+
+def _protection_attestation():
+    return verify_atomic_protection(
+        PROTECTION_AUTHORITY.issuer.issue(
             environment=Environment.TESTNET,
             market_type=MarketType.PERPETUAL,
             binding=ProtectionBinding.POSITION_BOUND,
@@ -197,15 +229,8 @@ def _protection() -> ProtectionEvidenceDecision:
             schema_hash=_hash("b"),
             policy_hash=_hash("c"),
             contract_run_hash=_hash("d"),
-        )
-    )
-    return ProtectionEvidenceGate((attestation,)).evaluate(
-        ProtectionEvidenceRequest(
-            market_type=MarketType.PERPETUAL,
-            adapter_hash=_hash("a"),
-            schema_hash=_hash("b"),
-            policy_hash=_hash("c"),
-        )
+        ),
+        verifier=PROTECTION_AUTHORITY.verifier,
     )
 
 
@@ -333,6 +358,8 @@ def _harness() -> _Harness:
             activation_repository=activation_repository,
             receipt_verifier=receipts.verifier,
             commit_permit_issuer=commit_permits.issuer,
+            protection_evidence_verifier=_protection_gate().verifier,
+            restore_evidence_verifier=RESTORE_AUTHORITY.verifier,
         ),
         step_up=StepUpService(
             _TotpProvider(),
@@ -623,6 +650,46 @@ def test_restore_evaluation_must_match_the_exact_source_evidence_hash() -> None:
     assert result.status is LiveActivationStatus.LOCKED
     assert result.candidate is None
     assert "restore_evidence_hash_mismatch" in result.missing_evidence
+
+
+def test_foreign_restore_evaluator_cannot_supply_live_evidence() -> None:
+    harness = _harness()
+    foreign = create_restore_evidence_authority_pair()
+    foreign_evaluation = _restore(authority=foreign)
+    request = replace(
+        _request(harness),
+        restore_evaluation=foreign_evaluation,
+        restore_evidence_hash=foreign_evaluation.evidence_hash,
+    )
+
+    result = harness.service.request_candidate(request, now=NOW)
+
+    assert result.status is LiveActivationStatus.LOCKED
+    assert result.candidate is None
+    assert "trusted_restore_evaluation_required" in result.missing_evidence
+
+
+def test_foreign_protection_gate_cannot_supply_live_evidence() -> None:
+    harness = _harness()
+    foreign_gate = ProtectionEvidenceGate(
+        (_protection_attestation(),),
+        attestation_verifier=PROTECTION_AUTHORITY.verifier,
+    )
+    foreign_decision = _protection(foreign_gate)
+    assert (
+        foreign_decision.eligibility.value
+        == "LIVE_EVIDENCE_ELIGIBLE"
+    )
+    request = replace(
+        _request(harness),
+        protection_evidence=foreign_decision,
+    )
+
+    result = harness.service.request_candidate(request, now=NOW)
+
+    assert result.status is LiveActivationStatus.LOCKED
+    assert result.candidate is None
+    assert "trusted_protection_evidence_required" in result.missing_evidence
 
 
 def test_step_up_authorization_from_another_state_store_is_rejected() -> None:

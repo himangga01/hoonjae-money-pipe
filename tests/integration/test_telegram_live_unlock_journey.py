@@ -1,5 +1,6 @@
 """Telegram live-unlock preview, step-up, activation, and final send fencing."""
 
+import hashlib
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -24,6 +25,7 @@ from money_pipe.control.telegram.router import (
     LiveUnlockPreview,
     LiveUnlockSnapshot,
     TelegramCommandRouter,
+    TelegramCommandRouterError,
     TelegramLiveUnlockWorkflow,
 )
 from money_pipe.execution.authority import _mint_order_authority
@@ -49,6 +51,9 @@ from tests.integration.test_bounded_live_activation import (
 )
 
 pytestmark = pytest.mark.integration
+IDENTITY_PEPPER = hashlib.sha256(
+    b"telegram-live-unlock-test-fixture"
+).digest()
 
 
 @dataclass(slots=True)
@@ -172,41 +177,47 @@ class _RecordingSender:
         return ()
 
 
+def _authenticator(
+    *,
+    user_id: int = 101,
+    chat_id: int = 202,
+) -> TelegramAuthenticator:
+    return TelegramAuthenticator(
+        authorized_user_id=user_id,
+        authorized_chat_id=chat_id,
+        identity_pepper=IDENTITY_PEPPER,
+        identity_key_version="test-v1",
+    )
+
+
 def _message(
+    authenticator: TelegramAuthenticator,
     text: str,
     *,
     update_id: int,
-    principal_ref: str | None = None,
-    chat_ref: str | None = None,
 ) -> AuthorizedTelegramUpdate:
-    user_id = 303 if principal_ref is not None else 101
-    chat_id = 404 if chat_ref is not None else 202
     raw = TelegramUpdate(
         update_id=update_id,
         kind=TelegramUpdateKind.MESSAGE,
-        user_id=user_id,
-        chat_id=chat_id,
+        user_id=101,
+        chat_id=202,
         chat_type="private",
         received_at=NOW,
         text=text,
     )
-    return TelegramAuthenticator(
-        authorized_user_id=user_id,
-        authorized_chat_id=chat_id,
-    ).authorize(raw)
+    return authenticator.authorize(raw)
 
 
 def _callback(
+    authenticator: TelegramAuthenticator,
     preview: LiveUnlockPreview,
     *,
     update_id: int,
     callback_ref: str,
     at=NOW,
-    principal_ref: str | None = None,
-    chat_ref: str | None = None,
+    user_id: int = 101,
+    chat_id: int = 202,
 ) -> AuthorizedTelegramUpdate:
-    user_id = 303 if principal_ref is not None else 101
-    chat_id = 404 if chat_ref is not None else 202
     raw = TelegramUpdate(
         update_id=update_id,
         kind=TelegramUpdateKind.CALLBACK_QUERY,
@@ -217,14 +228,12 @@ def _callback(
         callback_query_id=callback_ref,
         callback_data=preview.callback_data,
     )
-    return TelegramAuthenticator(
-        authorized_user_id=user_id,
-        authorized_chat_id=chat_id,
-    ).authorize(raw)
+    return authenticator.authorize(raw)
 
 
 async def test_live_unlock_journey_binds_preview_totp_activation_and_final_epochs() -> None:
     harness = _harness()
+    authenticator = _authenticator()
     clock = _Clock()
     snapshot = LiveUnlockSnapshot(
         snapshot_ref=_hash("4"),
@@ -252,11 +261,14 @@ async def test_live_unlock_journey_binds_preview_totp_activation_and_final_epoch
     control = _RecordingControlPort()
     router = TelegramCommandRouter(
         control=control,
+        update_verifier=authenticator.verifier,
         live_activation=harness.service,
         live_unlock=workflow,
     )
 
-    preview = await router.route(_message("/unlock_live", update_id=1))
+    preview = await router.route(
+        _message(authenticator, "/unlock_live", update_id=1)
+    )
 
     assert isinstance(preview, LiveUnlockPreview)
     assert preview.execution_attestation_id == _hash("9")
@@ -279,14 +291,20 @@ async def test_live_unlock_journey_binds_preview_totp_activation_and_final_epoch
         activation_request=request,
     )
 
-    with pytest.raises(CommandError, match="challenge_owner_mismatch"):
+    foreign = _authenticator(user_id=303, chat_id=404)
+    with pytest.raises(
+        TelegramCommandRouterError,
+        match="authorized_telegram_update_required",
+    ):
         await router.route(
             _callback(
+                foreign,
                 preview,
                 update_id=2,
                 callback_ref="callback-wrong-owner",
                 at=clock.now,
-                principal_ref=_hash("3"),
+                user_id=303,
+                chat_id=404,
             )
         )
     assert evidence.calls == 0
@@ -294,6 +312,7 @@ async def test_live_unlock_journey_binds_preview_totp_activation_and_final_epoch
 
     activated = await router.route(
         _callback(
+            authenticator,
             preview,
             update_id=3,
             callback_ref="callback-live-unlock",
@@ -311,6 +330,7 @@ async def test_live_unlock_journey_binds_preview_totp_activation_and_final_epoch
     with pytest.raises(CommandError, match="challenge_replayed"):
         await router.route(
             _callback(
+                authenticator,
                 preview,
                 update_id=4,
                 callback_ref="callback-live-unlock-replay",
@@ -321,7 +341,9 @@ async def test_live_unlock_journey_binds_preview_totp_activation_and_final_epoch
     assert harness.service.current_candidate is not None
     assert harness.service.current_candidate.activation_hash == activation_hash
 
-    stale_preview = await router.route(_message("/unlock_live", update_id=5))
+    stale_preview = await router.route(
+        _message(authenticator, "/unlock_live", update_id=5)
+    )
     assert isinstance(stale_preview, LiveUnlockPreview)
     snapshots.snapshot = replace(
         snapshot,
@@ -331,6 +353,7 @@ async def test_live_unlock_journey_binds_preview_totp_activation_and_final_epoch
     with pytest.raises(CommandError, match="challenge_context_changed"):
         await router.route(
             _callback(
+                authenticator,
                 stale_preview,
                 update_id=6,
                 callback_ref="callback-stale-snapshot",
@@ -384,13 +407,16 @@ async def test_live_unlock_journey_binds_preview_totp_activation_and_final_epoch
 async def test_default_app_unlock_route_stays_locked_without_injected_evidence() -> None:
     app = assemble_testnet_application()
     control = _RecordingControlPort()
-    router = app.create_telegram_router(control=control)
+    authenticator = _authenticator()
+    router = app.create_telegram_router(
+        control=control,
+        update_verifier=authenticator.verifier,
+    )
 
-    locked = await router.route(_message("/unlock_live", update_id=10))
-    callback_update = TelegramAuthenticator(
-        authorized_user_id=101,
-        authorized_chat_id=202,
-    ).authorize(
+    locked = await router.route(
+        _message(authenticator, "/unlock_live", update_id=10)
+    )
+    callback_update = authenticator.authorize(
         TelegramUpdate(
             update_id=11,
             kind=TelegramUpdateKind.CALLBACK_QUERY,
@@ -405,8 +431,12 @@ async def test_default_app_unlock_route_stays_locked_without_injected_evidence()
     locked_callback = await router.route(
         callback_update
     )
-    query = await router.route(_message("/status", update_id=12))
-    control_result = await router.route(_message("/resume", update_id=13))
+    query = await router.route(
+        _message(authenticator, "/status", update_id=12)
+    )
+    control_result = await router.route(
+        _message(authenticator, "/resume", update_id=13)
+    )
 
     assert isinstance(locked, LiveActivationDecision)
     assert locked.status is LiveActivationStatus.LOCKED

@@ -25,6 +25,7 @@ from money_pipe.control.telegram.commands import (
 )
 from money_pipe.control.telegram.models import (
     AuthorizedTelegramUpdate,
+    AuthorizedTelegramUpdateVerifier,
     TelegramModelError,
     TelegramUpdateKind,
     require_authorized_telegram_update,
@@ -337,22 +338,36 @@ class TelegramLiveUnlockWorkflow:
 class TelegramCommandRouter:
     """Classify authenticated commands and delegate to deterministic services."""
 
-    __slots__ = ("_control", "_live_activation", "_live_unlock")
+    __slots__ = (
+        "_control",
+        "_live_activation",
+        "_live_unlock",
+        "_update_verifier",
+    )
 
     def __init__(
         self,
         *,
         control: TelegramControlPort,
+        update_verifier: AuthorizedTelegramUpdateVerifier | None = None,
         live_activation: LiveActivationService | None = None,
         live_unlock: TelegramLiveUnlockWorkflow | None = None,
     ) -> None:
+        if not isinstance(update_verifier, AuthorizedTelegramUpdateVerifier):
+            raise TelegramCommandRouterError(
+                "authorized_telegram_verifier_required"
+            )
         self._control = control
+        self._update_verifier = update_verifier
         self._live_activation = live_activation
         self._live_unlock = live_unlock
 
     async def route(self, update: AuthorizedTelegramUpdate) -> object:
         try:
-            update = require_authorized_telegram_update(update)
+            update = require_authorized_telegram_update(
+                update,
+                verifier=self._update_verifier,
+            )
         except TelegramModelError:
             raise TelegramCommandRouterError("authorized_telegram_update_required")
         if update.kind is TelegramUpdateKind.CALLBACK_QUERY:

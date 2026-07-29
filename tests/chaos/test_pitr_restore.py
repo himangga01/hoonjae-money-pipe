@@ -1,6 +1,4 @@
 """Deterministic PITR and fail-closed restore-drill contracts."""
-
-from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -9,41 +7,60 @@ import pytest
 from money_pipe.security.recovery import (
     AUDIT_GAP,
     RestoreEvidence,
+    RestoreEvidenceAuthorityPair,
     RestoreEvidenceError,
+    create_restore_evidence_authority_pair,
     evaluate_restore,
+    require_restore_evaluation,
 )
 
 ROOT = Path(__file__).resolve().parents[2]
 HASH_A = "sha256:" + ("a" * 64)
 HASH_B = "sha256:" + ("b" * 64)
 START = datetime(2026, 7, 29, 0, 0, tzinfo=UTC)
+RESTORE_AUTHORITY = create_restore_evidence_authority_pair()
 
 
-def _evidence() -> RestoreEvidence:
-    return RestoreEvidence(
-        base_backup_encrypted=True,
-        continuous_wal_verified=True,
-        pitr_retention_days=35,
-        failure_at=START + timedelta(minutes=30),
-        latest_recoverable_at=START + timedelta(minutes=28),
-        restore_started_at=START + timedelta(minutes=31),
-        restore_completed_at=START + timedelta(minutes=56),
-        tombstones_applied_at=START + timedelta(minutes=45),
-        payload_access_enabled_at=START + timedelta(minutes=46),
-        expected_audit_head=HASH_A,
-        restored_audit_head=HASH_A,
-        expected_tombstone_catalog=HASH_B,
-        restored_tombstone_catalog=HASH_B,
-        resurrected_payload_refs=(),
-        live_state="LOCKED",
-        audit_verified=True,
-        gate_reconciled_read_only=True,
+def _evidence(
+    *,
+    authority: RestoreEvidenceAuthorityPair = RESTORE_AUTHORITY,
+    **overrides: object,
+) -> RestoreEvidence:
+    values: dict[str, object] = {
+        "base_backup_encrypted": True,
+        "continuous_wal_verified": True,
+        "pitr_retention_days": 35,
+        "failure_at": START + timedelta(minutes=30),
+        "latest_recoverable_at": START + timedelta(minutes=28),
+        "restore_started_at": START + timedelta(minutes=31),
+        "restore_completed_at": START + timedelta(minutes=56),
+        "tombstones_applied_at": START + timedelta(minutes=45),
+        "payload_access_enabled_at": START + timedelta(minutes=46),
+        "expected_audit_head": HASH_A,
+        "restored_audit_head": HASH_A,
+        "expected_tombstone_catalog": HASH_B,
+        "restored_tombstone_catalog": HASH_B,
+        "resurrected_payload_refs": (),
+        "live_state": "LOCKED",
+        "audit_verified": True,
+        "gate_reconciled_read_only": True,
+    }
+    values.update(overrides)
+    return authority.issuer.issue(
+        **values,  # type: ignore[arg-type]
+    )
+
+
+def _evaluate(evidence: RestoreEvidence):
+    return evaluate_restore(
+        evidence,
+        verifier=RESTORE_AUTHORITY.verifier,
     )
 
 
 @pytest.mark.chaos
 def test_valid_restore_measures_targets_but_remains_live_locked() -> None:
-    result = evaluate_restore(_evidence())
+    result = _evaluate(_evidence())
 
     assert result.measured_rpo == timedelta(minutes=2)
     assert result.measured_rto == timedelta(minutes=25)
@@ -60,7 +77,7 @@ def test_anchor_or_tombstone_mismatch_permanently_latches_audit_gap() -> None:
         {"restored_audit_head": HASH_B},
         {"restored_tombstone_catalog": HASH_A},
     ):
-        result = evaluate_restore(replace(_evidence(), **mutation))
+        result = _evaluate(_evidence(**mutation))
 
         assert result.incident_code == AUDIT_GAP
         assert result.audit_gap_latched is True
@@ -90,22 +107,65 @@ def test_restore_fails_closed_on_missing_recovery_control(
     code: str,
 ) -> None:
     with pytest.raises(RestoreEvidenceError, match=code):
-        evaluate_restore(replace(_evidence(), **mutation))
+        _evaluate(_evidence(**mutation))
 
 
 @pytest.mark.chaos
 def test_slow_drill_is_measured_without_claiming_the_target_passed() -> None:
-    evidence = replace(
-        _evidence(),
+    evidence = _evidence(
         latest_recoverable_at=START + timedelta(minutes=20),
         restore_completed_at=START + timedelta(hours=2),
     )
 
-    result = evaluate_restore(evidence)
+    result = _evaluate(evidence)
 
     assert result.rpo_target_met is False
     assert result.rto_target_met is False
     assert result.live_state == "LOCKED"
+
+
+@pytest.mark.chaos
+def test_foreign_restore_receipts_cannot_cross_the_trusted_verifier() -> None:
+    foreign = create_restore_evidence_authority_pair()
+    foreign_evidence = _evidence(authority=foreign)
+
+    with pytest.raises(
+        RestoreEvidenceError,
+        match="trusted_restore_evidence_required",
+    ):
+        evaluate_restore(
+            foreign_evidence,
+            verifier=RESTORE_AUTHORITY.verifier,
+        )
+
+    foreign_evaluation = evaluate_restore(
+        foreign_evidence,
+        verifier=foreign.verifier,
+    )
+    with pytest.raises(
+        RestoreEvidenceError,
+        match="trusted_restore_evaluation_required",
+    ):
+        require_restore_evaluation(
+            foreign_evaluation,
+            evidence_hash=foreign_evidence.evidence_hash,
+            verifier=RESTORE_AUTHORITY.verifier,
+        )
+
+
+@pytest.mark.chaos
+def test_malformed_restore_receipt_fails_closed_at_hash_revalidation() -> None:
+    evidence = _evidence()
+    object.__setattr__(evidence, "failure_at", "not-a-timestamp")
+
+    with pytest.raises(
+        RestoreEvidenceError,
+        match="trusted_restore_evidence_required",
+    ):
+        evaluate_restore(
+            evidence,
+            verifier=RESTORE_AUTHORITY.verifier,
+        )
 
 
 @pytest.mark.chaos
@@ -123,8 +183,14 @@ def test_backup_restore_scripts_encode_encryption_wal_and_safe_ordering() -> Non
         assert "|| true" not in script
 
     assert "pg_basebackup" in backup
-    assert "--wal-method=stream" in backup
+    assert "--wal-method=fetch" in backup
+    assert "--pgdata=-" in backup
+    assert "--format=tar" in backup
+    assert "mkfifo" in backup
     assert "openssl enc -aes-256-cbc -pbkdf2" in backup
+    assert "--format=plain" not in backup
+    assert "plain_dir" not in backup
+    assert "plain_archive" not in backup
     assert "PITR_RETENTION_DAYS:=35" in backup
     assert "archive_mode = on" in config
     assert "archive_timeout = 300s" in config

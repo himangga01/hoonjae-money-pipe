@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
+import json
+import re
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from enum import StrEnum
 
 from money_pipe.control.telegram.auth import TelegramAuthError, TelegramAuthenticator
@@ -24,16 +28,76 @@ class UpdateDisposition(StrEnum):
     REJECTED = "REJECTED"
 
 
+@dataclass(frozen=True, slots=True)
+class TelegramUpdateDigestReceipt:
+    """Secret-free process receipt retaining no raw Telegram payload fields."""
+
+    update_id: int
+    payload_hash: str
+    callback_ref: str | None
+
+
 class InMemoryTelegramUpdateLedger:
     """Reference transaction boundary for receipt, callback, and watermark state."""
 
-    __slots__ = ("_callbacks", "_lock", "_updates", "_watermark")
+    __slots__ = (
+        "_callback_key",
+        "_callbacks",
+        "_lock",
+        "_payload_key",
+        "_receipt_key_version",
+        "_updates",
+        "_watermark",
+    )
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        receipt_pepper: bytes,
+        receipt_key_version: str,
+    ) -> None:
+        if (
+            not isinstance(receipt_pepper, bytes)
+            or len(receipt_pepper) < 32
+        ):
+            raise TelegramPollingError("telegram_receipt_pepper_required")
+        if (
+            not isinstance(receipt_key_version, str)
+            or re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]{0,31}",
+                receipt_key_version,
+            )
+            is None
+        ):
+            raise TelegramPollingError(
+                "telegram_receipt_key_version_required"
+            )
+        self._payload_key = hmac.new(
+            receipt_pepper,
+            (
+                "money-pipe:telegram-ledger:"
+                f"{receipt_key_version}:payload-key"
+            ).encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+        self._callback_key = hmac.new(
+            receipt_pepper,
+            (
+                "money-pipe:telegram-ledger:"
+                f"{receipt_key_version}:callback-key"
+            ).encode("ascii"),
+            hashlib.sha256,
+        ).digest()
+        self._receipt_key_version = receipt_key_version
         self._callbacks: set[str] = set()
-        self._updates: dict[int, TelegramUpdate] = {}
+        self._updates: dict[int, TelegramUpdateDigestReceipt] = {}
         self._watermark: int | None = None
         self._lock = asyncio.Lock()
+
+    @property
+    def receipts(self) -> tuple[TelegramUpdateDigestReceipt, ...]:
+        """Expose only canonical digest receipts for deterministic inspection."""
+        return tuple(self._updates[key] for key in sorted(self._updates))
 
     async def commit(
         self,
@@ -45,27 +109,25 @@ class InMemoryTelegramUpdateLedger:
         """Commit transition and receipt together; failures leave no watermark."""
         if not isinstance(update, TelegramUpdate):
             raise TelegramPollingError("telegram_update_required")
+        receipt = _digest_receipt(
+            update,
+            payload_key=self._payload_key,
+            callback_key=self._callback_key,
+            key_version=self._receipt_key_version,
+        )
         async with self._lock:
             existing = self._updates.get(update.update_id)
             if existing is not None:
-                if existing != update:
+                if existing != receipt:
                     raise TelegramPollingError("telegram_update_identity_conflict")
                 return UpdateDisposition.DUPLICATE_UPDATE
-            callback_id = update.callback_query_id
-            callback_ref = (
-                None
-                if callback_id is None
-                else "sha256:"
-                + hashlib.sha256(
-                    ("money-pipe:telegram-callback:" + callback_id).encode("utf-8")
-                ).hexdigest()
-            )
+            callback_ref = receipt.callback_ref
             if callback_ref is not None and callback_ref in self._callbacks:
-                self._record(update)
+                self._record(receipt)
                 return UpdateDisposition.DUPLICATE_CALLBACK
             if not rejected:
                 await transition()
-            self._record(update)
+            self._record(receipt)
             if callback_ref is not None:
                 self._callbacks.add(callback_ref)
             return UpdateDisposition.REJECTED if rejected else UpdateDisposition.APPLIED
@@ -74,10 +136,57 @@ class InMemoryTelegramUpdateLedger:
         async with self._lock:
             return 0 if self._watermark is None else self._watermark + 1
 
-    def _record(self, update: TelegramUpdate) -> None:
-        self._updates[update.update_id] = update
-        if self._watermark is None or update.update_id > self._watermark:
-            self._watermark = update.update_id
+    def _record(self, receipt: TelegramUpdateDigestReceipt) -> None:
+        self._updates[receipt.update_id] = receipt
+        if self._watermark is None or receipt.update_id > self._watermark:
+            self._watermark = receipt.update_id
+
+
+def _digest_receipt(
+    update: TelegramUpdate,
+    *,
+    payload_key: bytes,
+    callback_key: bytes,
+    key_version: str,
+) -> TelegramUpdateDigestReceipt:
+    callback_ref = (
+        None
+        if update.callback_query_id is None
+        else f"hmac-sha256:{key_version}:"
+        + hmac.new(
+            callback_key,
+            (
+                "money-pipe:telegram-callback:"
+                + update.callback_query_id
+            ).encode("utf-8"),
+            hashlib.sha256,
+        ).hexdigest()
+    )
+    canonical = json.dumps(
+        (
+            "TELEGRAM_UPDATE_DIGEST_V1",
+            update.update_id,
+            update.kind.value,
+            update.user_id,
+            update.chat_id,
+            update.chat_type,
+            update.received_at.isoformat(),
+            update.text,
+            update.callback_query_id,
+            update.callback_data,
+        ),
+        ensure_ascii=True,
+        allow_nan=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return TelegramUpdateDigestReceipt(
+        update_id=update.update_id,
+        payload_hash=(
+            f"hmac-sha256:{key_version}:"
+            + hmac.new(payload_key, canonical, hashlib.sha256).hexdigest()
+        ),
+        callback_ref=callback_ref,
+    )
 
 
 class TelegramPoller:
@@ -135,6 +244,7 @@ class TelegramPoller:
 
 __all__ = [
     "InMemoryTelegramUpdateLedger",
+    "TelegramUpdateDigestReceipt",
     "TelegramPoller",
     "TelegramPollingError",
     "UpdateDisposition",
