@@ -1760,7 +1760,7 @@ async def test_trigger_reconciliation_reads_parent_without_reposting() -> None:
     assert client.created == []
 
 
-async def test_protection_resize_does_not_duplicate_targets_or_open_exit_attempt() -> None:
+async def test_spot_protection_resize_keeps_stop_only_and_no_open_exit_attempt() -> None:
     envelope = _envelope()
     session = FakeSession()
     intent = _intent_row(_intent(envelope))
@@ -1801,7 +1801,7 @@ async def test_protection_resize_does_not_duplicate_targets_or_open_exit_attempt
         row for row in session.added if isinstance(row, ExitAttemptRow)
     ]
     assert len([row for row in legs if row.leg_type == "STOP"]) == 2
-    assert len([row for row in legs if row.leg_type == "TARGET"]) == 1
+    assert len([row for row in legs if row.leg_type == "TARGET"]) == 0
     assert len(attempts) == 2
     assert all(attempt.state == "ARMED" for attempt in attempts)
     assert not any(attempt.state == "OPEN" for attempt in attempts)
