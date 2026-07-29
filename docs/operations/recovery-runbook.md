@@ -17,7 +17,7 @@
 ## 2. 장애 분류
 
 | 상태 | 신규 위험 | 기존 보호 | 필수 복구 |
-|---|---:|---:|---|
+| --- | ---: | ---: | --- |
 | Gate timeout/unknown | 차단 | 유지 | client text/Gate ID read reconciliation |
 | PostgreSQL 단절 | 차단 | venue 보호 유지 | DB 복구 후 audit·Gate 재조정 |
 | 디스크 고갈 | 차단 | 유지 | 쓰기 중단, 용량 복구, transaction 검증 |

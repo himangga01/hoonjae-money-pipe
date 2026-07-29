@@ -42,14 +42,14 @@ account advisory lock
 
 ### Task 1: `0001` 동결과 `0002` 안전 스키마
 
-**Files**
+#### Files
 
 - Modify: `alembic/versions/0001_core_schema.py`
 - Create: `alembic/versions/0002_manual_execution_safety.py`
 - Modify: `src/money_pipe/persistence/models.py`
 - Modify: `tests/contract/persistence/test_schema_contract.py`
 
-**Interfaces**
+#### Interfaces
 
 ```python
 revision = "0002_manual_execution_safety"
@@ -171,7 +171,7 @@ Run:
 
 ### Task 2: venue 수량과 경제적 base 수량 분리
 
-**Files**
+#### Files
 
 - Create: `src/money_pipe/domain/quantity.py`
 - Modify: `src/money_pipe/domain/enums.py`
@@ -185,7 +185,7 @@ Run:
 - Modify: `tests/unit/execution/test_pre_send.py`
 - Modify: `tests/unit/execution/test_gate_sender.py`
 
-**Interfaces**
+#### Interfaces
 
 `VenueQuantityUnit`은 `domain/enums.py`, `FuturesExecutionTerms`는 `domain/quantity.py`에 정의한다.
 
@@ -304,7 +304,7 @@ Run:
 
 ### Task 3: POST와 권위 조회 결과의 typed 분리
 
-**Files**
+#### Files
 
 - Modify: `src/money_pipe/exchange/gate/models.py`
 - Modify: `src/money_pipe/exchange/gate/client.py`
@@ -315,7 +315,7 @@ Run:
 - Modify: `tests/contract/gate/test_trigger_recovery.py`
 - Modify: `tests/contract/gate/test_spot_recovery.py`
 
-**Interfaces**
+#### Interfaces
 
 `GateSubmissionOutcome`, `VenueOrderState`, `GateAuthoritativeOrderSnapshot`, `GateOrderReadResult`는 `execution/gate_result.py`의 canonical normalized 타입으로 정의하고 Gate adapter가 이를 안쪽 경계 타입으로 사용한다.
 
@@ -430,7 +430,7 @@ Run:
 
 ### Task 4: canonical 체결, 통화별 회계와 보고
 
-**Files**
+#### Files
 
 - Modify: `src/money_pipe/exchange/gate/models.py`
 - Modify: `src/money_pipe/exchange/gate/client.py`
@@ -445,7 +445,7 @@ Run:
 - Modify: `tests/unit/reporting/test_preview_report.py`
 - Modify: `tests/unit/reporting/test_trade_report.py`
 
-**Interfaces**
+#### Interfaces
 
 ```python
 class GateCostKind(StrEnum):
@@ -572,7 +572,7 @@ Run:
 
 ### Task 5: account execution control과 locked send fence
 
-**Files**
+#### Files
 
 - Create: `src/money_pipe/execution/execution_control.py`
 - Modify: `src/money_pipe/execution/outbox.py`
@@ -583,7 +583,7 @@ Run:
 - Modify: `tests/unit/persistence/test_durable_manual_uow.py`
 - Modify: `tests/chaos/test_outbox_crash_boundaries.py`
 
-**Interfaces**
+#### Interfaces
 
 ```python
 class ExecutionControlState(StrEnum):
@@ -710,7 +710,7 @@ Run:
 
 ### Task 6: durable open-order reconciliation
 
-**Files**
+#### Files
 
 - Create: `src/money_pipe/execution/reconciliation.py`
 - Modify: `src/money_pipe/exchange/gate/client.py`
@@ -720,7 +720,7 @@ Run:
 - Create: `tests/unit/execution/test_reconciliation.py`
 - Modify: `tests/unit/persistence/test_durable_manual_uow.py`
 
-**Interfaces**
+#### Interfaces
 
 ```python
 @dataclass(frozen=True, slots=True)
@@ -879,7 +879,7 @@ Run:
 
 ### Task 7: 첫 부분체결 atomic merge와 persisted protection
 
-**Files**
+#### Files
 
 - Modify: `src/money_pipe/execution/protection.py`
 - Modify: `src/money_pipe/execution/reconciliation.py`
@@ -888,7 +888,7 @@ Run:
 - Create: `tests/unit/execution/test_partial_fill_protection.py`
 - Modify: `tests/unit/persistence/test_durable_manual_uow.py`
 
-**Interfaces**
+#### Interfaces
 
 ```python
 @dataclass(frozen=True, slots=True)
@@ -1031,7 +1031,7 @@ Run:
 
 ### Task 8: transaction-local audit와 durable confirmation UoW
 
-**Files**
+#### Files
 
 - Create: `src/money_pipe/persistence/audit.py`
 - Create: `src/money_pipe/persistence/confirmation.py`
@@ -1043,7 +1043,7 @@ Run:
 - Create: `tests/unit/persistence/test_durable_confirmation.py`
 - Modify: `tests/unit/risk/test_manual_policy.py`
 
-**Interfaces**
+#### Interfaces
 
 ```python
 class ConfirmationNonceIssuer(Protocol):
@@ -1256,7 +1256,7 @@ Run:
 
 ### Task 9: Telegram router, service와 구조적 authority 조립
 
-**Files**
+#### Files
 
 - Modify: `src/money_pipe/control/telegram/manual_router.py`
 - Modify: `src/money_pipe/execution/manual_service.py`
@@ -1265,7 +1265,7 @@ Run:
 - Modify: `tests/security/test_order_authority_boundary.py`
 - Create: `tests/unit/control/test_manual_receipt_router.py`
 
-**Interfaces**
+#### Interfaces
 
 Task 8의 `persistence.confirmation.TelegramUpdateReceipt`를 router와 service가 그대로 재사용한다. ingress는 raw callback query ID를 즉시 SHA-256 ref로 바꾸고 service에는 이 DTO만 전달한다.
 
@@ -1324,13 +1324,13 @@ Run:
 
 ### Task 10: 승인 범위 통합 여정과 작업 상태 반영
 
-**Files**
+#### Files
 
 - Modify: `tests/integration/test_manual_signal_journey.py`
 - Create: `tests/integration/test_manual_order_reconciliation_journey.py`
 - Modify: `specs/001-personal-crypto-trading/tasks.md`
 
-**검증 여정**
+#### 검증 여정
 
 ```text
 authenticated Telegram receipt
