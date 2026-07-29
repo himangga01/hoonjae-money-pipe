@@ -170,6 +170,7 @@ class TestnetEvidence:
     execution_attestation_id: str
     live_epoch: int
     risk_policy_epoch: int
+    audit_hash: str
     scenarios: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
@@ -179,6 +180,7 @@ class TestnetEvidence:
         _require_hash(self.execution_attestation_id)
         _require_nonnegative_integer(self.live_epoch)
         _require_nonnegative_integer(self.risk_policy_epoch)
+        _require_hash(self.audit_hash)
         if any(not item for item in self.scenarios):
             raise ValueError("nonempty_scenario_required")
 

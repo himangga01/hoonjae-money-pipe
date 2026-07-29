@@ -24,6 +24,8 @@ from money_pipe.promotion.demotion import (
 )
 from money_pipe.promotion.authority import (
     create_promotion_evidence_authority_pair,
+    create_research_source_authority_pair,
+    create_testnet_audit_authority_pair,
 )
 from money_pipe.promotion.evidence import (
     ApprovalEvidence,
@@ -52,7 +54,12 @@ from money_pipe.promotion.service import (
 pytestmark = pytest.mark.integration
 
 NOW = datetime(2026, 7, 29, 0, 5, tzinfo=UTC)
-EVIDENCE_AUTHORITY = create_promotion_evidence_authority_pair()
+RESEARCH_SOURCE_AUTHORITY = create_research_source_authority_pair()
+TESTNET_AUDIT_AUTHORITY = create_testnet_audit_authority_pair()
+EVIDENCE_AUTHORITY = create_promotion_evidence_authority_pair(
+    research_source_verifier=RESEARCH_SOURCE_AUTHORITY.verifier,
+    testnet_audit_verifier=TESTNET_AUDIT_AUTHORITY.verifier,
+)
 
 
 def _hash(marker: str) -> str:
@@ -105,6 +112,7 @@ def _evidence() -> AutomatedPromotionEvidence:
             execution_attestation_id=_hash("9"),
             live_epoch=4,
             risk_policy_epoch=2,
+            audit_hash=_hash("d"),
         ),
         bounded_exposure_usdt=Decimal("100"),
         approval=ApprovalEvidence(_hash("a")),
@@ -114,10 +122,21 @@ def _evidence() -> AutomatedPromotionEvidence:
 def _receipt(evidence: AutomatedPromotionEvidence) -> object:
     return EVIDENCE_AUTHORITY.issuer.issue_automated(
         evidence,
-        research_run_hash=_hash("a"),
-        research_scorecard_hash=evidence.hashes.scorecard_hash,
-        registry_snapshot_hash=evidence.hashes.registry_hash,
-        testnet_audit_hash=_hash("d"),
+        research_source=RESEARCH_SOURCE_AUTHORITY.issuer.issue(
+            dataset_hash=evidence.hashes.dataset_hash,
+            strategy_hash=evidence.hashes.strategy_hash,
+            risk_policy_hash=evidence.hashes.risk_policy_hash,
+            research_run_hash=evidence.hashes.backtest_hash,
+            research_scorecard_hash=evidence.hashes.scorecard_hash,
+            registry_snapshot_hash=evidence.hashes.registry_hash,
+        ),
+        testnet_audit=(
+            None
+            if evidence.testnet is None
+            else TESTNET_AUDIT_AUTHORITY.issuer.issue(
+                audit_hash=evidence.testnet.audit_hash,
+            )
+        ),
     )
 
 

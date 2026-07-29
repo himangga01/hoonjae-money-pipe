@@ -1,5 +1,6 @@
 """승격 증거·결정·자동화 desired state의 영속 경계를 검증한다."""
 
+import json
 from collections.abc import Iterator
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -28,6 +29,8 @@ from money_pipe.persistence.promotion import (
 )
 from money_pipe.promotion.authority import (
     create_promotion_evidence_authority_pair,
+    create_research_source_authority_pair,
+    create_testnet_audit_authority_pair,
 )
 from money_pipe.promotion.evidence import (
     ApprovalEvidence,
@@ -47,7 +50,12 @@ from money_pipe.promotion.service import (
 )
 
 NOW = datetime(2026, 7, 29, 8, 30, tzinfo=UTC)
-EVIDENCE_AUTHORITY = create_promotion_evidence_authority_pair()
+RESEARCH_SOURCE_AUTHORITY = create_research_source_authority_pair()
+TESTNET_AUDIT_AUTHORITY = create_testnet_audit_authority_pair()
+EVIDENCE_AUTHORITY = create_promotion_evidence_authority_pair(
+    research_source_verifier=RESEARCH_SOURCE_AUTHORITY.verifier,
+    testnet_audit_verifier=TESTNET_AUDIT_AUTHORITY.verifier,
+)
 
 
 def _hash(marker: str) -> str:
@@ -100,6 +108,7 @@ def _evidence() -> AutomatedPromotionEvidence:
             execution_attestation_id=_hash("9"),
             live_epoch=4,
             risk_policy_epoch=2,
+            audit_hash=_hash("c"),
             scenarios=frozenset(
                 {
                     "duplicate_order",
@@ -133,10 +142,21 @@ def _receipt(
     selected = evidence or _evidence()
     return EVIDENCE_AUTHORITY.issuer.issue_automated(
         selected,
-        research_run_hash=_hash("b"),
-        research_scorecard_hash=selected.hashes.scorecard_hash,
-        registry_snapshot_hash=selected.hashes.registry_hash,
-        testnet_audit_hash=_hash("c"),
+        research_source=RESEARCH_SOURCE_AUTHORITY.issuer.issue(
+            dataset_hash=selected.hashes.dataset_hash,
+            strategy_hash=selected.hashes.strategy_hash,
+            risk_policy_hash=selected.hashes.risk_policy_hash,
+            research_run_hash=selected.hashes.backtest_hash,
+            research_scorecard_hash=selected.hashes.scorecard_hash,
+            registry_snapshot_hash=selected.hashes.registry_hash,
+        ),
+        testnet_audit=(
+            None
+            if selected.testnet is None
+            else TESTNET_AUDIT_AUTHORITY.issuer.issue(
+                audit_hash=selected.testnet.audit_hash,
+            )
+        ),
     )
 
 
@@ -192,6 +212,41 @@ def test_persisted_desired_activation_rehydrates_a_recreated_scheduler(
     assert recreated_scheduler.active.activation_hash == activated.activation_hash
     assert repository.contains_decision(decision)
     assert repository.contains_activation_hash(activated.activation_hash)
+
+
+def test_persisted_snapshot_preserves_the_complete_source_graph(
+    repository: SqlAlchemyPromotionRepository,
+) -> None:
+    lock = LiveLock.locked(live_epoch=4, risk_policy_epoch=2)
+    lock.bind_attestation(_hash("9"))
+    evidence = _evidence()
+    service = PromotionService(
+        lock,
+        AutomationScheduler(),
+        repository,
+        evidence_verifier=EVIDENCE_AUTHORITY.verifier,
+    )
+
+    decision = service.evaluate_automated(
+        _receipt(evidence),
+        target=PromotionStage.TESTNET_CANDIDATE,
+        now=NOW,
+    )
+
+    with repository._sessions() as session:  # noqa: SLF001
+        row = session.get(PromotionEvidenceSnapshotRow, decision.evidence_hash)
+        assert row is not None
+        snapshot = json.loads(row.canonical_json)
+    assert evidence.testnet is not None
+    assert snapshot["hashes"]["dataset_hash"] == evidence.hashes.dataset_hash
+    assert snapshot["hashes"]["strategy_hash"] == evidence.hashes.strategy_hash
+    assert snapshot["hashes"]["risk_policy_hash"] == (
+        evidence.hashes.risk_policy_hash
+    )
+    assert snapshot["hashes"]["backtest_hash"] == evidence.hashes.backtest_hash
+    assert snapshot["hashes"]["scorecard_hash"] == evidence.hashes.scorecard_hash
+    assert snapshot["hashes"]["registry_hash"] == evidence.hashes.registry_hash
+    assert snapshot["testnet"]["audit_hash"] == evidence.testnet.audit_hash
 
 
 def test_repository_rejects_decision_without_bound_authoritative_evidence(

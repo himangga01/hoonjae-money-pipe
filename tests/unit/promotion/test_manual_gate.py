@@ -56,6 +56,7 @@ def _evidence() -> ManualPromotionEvidence:
             execution_attestation_id=_hash("9"),
             live_epoch=7,
             risk_policy_epoch=5,
+            audit_hash=_hash("b"),
             scenarios=REQUIRED_SCENARIOS,
         ),
         approval=ApprovalEvidence(approval_event_hash=_hash("a")),

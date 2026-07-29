@@ -467,6 +467,7 @@ def _testnet(payload: dict[str, object]) -> TestnetEvidence:
         ),
         live_epoch=_integer(payload.get("live_epoch")),
         risk_policy_epoch=_integer(payload.get("risk_policy_epoch")),
+        audit_hash=_required_string(payload, "audit_hash"),
         scenarios=frozenset(
             _string(value, "scenario")
             for value in _list(payload.get("scenarios", []), "scenarios")

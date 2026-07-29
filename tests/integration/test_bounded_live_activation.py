@@ -110,6 +110,7 @@ def _testnet() -> PromotionTestnetEvidence:
         execution_attestation_id=_hash("9"),
         live_epoch=4,
         risk_policy_epoch=2,
+        audit_hash=_hash("d"),
         scenarios=ManualPromotionGate.REQUIRED_SCENARIOS,
     )
 

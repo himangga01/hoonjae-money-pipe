@@ -101,6 +101,7 @@ def _manual_evidence(*, live_epoch: int = 3) -> ManualPromotionEvidence:
             execution_attestation_id=ATTESTATION,
             live_epoch=live_epoch,
             risk_policy_epoch=4,
+            audit_hash=_hash("c"),
             scenarios=ManualPromotionGate.REQUIRED_SCENARIOS,
         ),
         approval=ApprovalEvidence(_hash("b")),
