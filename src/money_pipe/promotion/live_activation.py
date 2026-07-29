@@ -40,6 +40,7 @@ from money_pipe.security.recovery import (
 )
 
 _LIVE_ACTIVATION_RECEIPT_SEAL: Final = object()
+_LIVE_ACTIVATION_COMMIT_PERMIT_SEAL: Final = object()
 
 
 class ActivationKind(StrEnum):
@@ -93,6 +94,152 @@ class BoundedLiveCandidate:
     prior_candidate_hash: str | None
     created_at: datetime
     live_authority_granted: bool = False
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class LiveActivationCommitPermit:
+    """Sealed exact-field authority for one durable candidate commit."""
+
+    candidate_hash: str
+    promotion_decision_hash: str
+    promotion_evidence_hash: str
+    worm_confirmation_ref: str
+    restore_evidence_hash: str
+    protection_attestation_hash: str
+    step_up_authorization_hash: str
+    prior_candidate_hash: str | None
+    _issuer_seal: object | None = field(default=None, repr=False, compare=False)
+
+    def __new__(cls, *args: object, **kwargs: object) -> Self:
+        del args, kwargs
+        raise PermissionError("live_activation_commit_permit_factory_required")
+
+    @classmethod
+    def _mint(
+        cls,
+        *,
+        seal: object,
+        issuer_seal: object,
+        candidate: BoundedLiveCandidate,
+    ) -> Self:
+        if seal is not _LIVE_ACTIVATION_COMMIT_PERMIT_SEAL:
+            raise PermissionError("live_activation_commit_permit_factory_required")
+        values = (
+            candidate.activation_hash,
+            candidate.promotion_decision_hash,
+            candidate.promotion_evidence_hash,
+            candidate.worm_confirmation_ref,
+            candidate.restore_evidence_hash,
+            candidate.protection_attestation_hash,
+            candidate.step_up_authorization_hash,
+        )
+        if any(not is_canonical_sha256_reference(value) for value in values):
+            raise ValueError("canonical_live_activation_commit_permit_required")
+        if (
+            candidate.prior_candidate_hash is not None
+            and not is_canonical_sha256_reference(candidate.prior_candidate_hash)
+        ):
+            raise ValueError("canonical_live_activation_commit_permit_required")
+        permit = object.__new__(cls)
+        for name, value in (
+            ("candidate_hash", candidate.activation_hash),
+            ("promotion_decision_hash", candidate.promotion_decision_hash),
+            ("promotion_evidence_hash", candidate.promotion_evidence_hash),
+            ("worm_confirmation_ref", candidate.worm_confirmation_ref),
+            ("restore_evidence_hash", candidate.restore_evidence_hash),
+            (
+                "protection_attestation_hash",
+                candidate.protection_attestation_hash,
+            ),
+            (
+                "step_up_authorization_hash",
+                candidate.step_up_authorization_hash,
+            ),
+            ("prior_candidate_hash", candidate.prior_candidate_hash),
+            ("_issuer_seal", issuer_seal),
+        ):
+            object.__setattr__(permit, name, value)
+        return permit
+
+
+class LiveActivationCommitPermitIssuer:
+    """Service-side issuer paired to exactly one durable repository verifier."""
+
+    __slots__ = ("_issuer_seal",)
+
+    def __init__(self, issuer_seal: object) -> None:
+        self._issuer_seal = issuer_seal
+
+    def issue(
+        self,
+        *,
+        candidate: BoundedLiveCandidate,
+    ) -> LiveActivationCommitPermit:
+        return LiveActivationCommitPermit._mint(
+            seal=_LIVE_ACTIVATION_COMMIT_PERMIT_SEAL,
+            issuer_seal=self._issuer_seal,
+            candidate=candidate,
+        )
+
+
+class LiveActivationCommitPermitVerifier:
+    """Repository-side verifier for one exact composition-scoped permit."""
+
+    __slots__ = ("_issuer_seal",)
+
+    def __init__(self, issuer_seal: object) -> None:
+        self._issuer_seal = issuer_seal
+
+    def verify(
+        self,
+        permit: object,
+        *,
+        candidate: BoundedLiveCandidate,
+    ) -> LiveActivationCommitPermit:
+        expected = (
+            candidate.activation_hash,
+            candidate.promotion_decision_hash,
+            candidate.promotion_evidence_hash,
+            candidate.worm_confirmation_ref,
+            candidate.restore_evidence_hash,
+            candidate.protection_attestation_hash,
+            candidate.step_up_authorization_hash,
+            candidate.prior_candidate_hash,
+        )
+        actual = (
+            getattr(permit, "candidate_hash", None),
+            getattr(permit, "promotion_decision_hash", None),
+            getattr(permit, "promotion_evidence_hash", None),
+            getattr(permit, "worm_confirmation_ref", None),
+            getattr(permit, "restore_evidence_hash", None),
+            getattr(permit, "protection_attestation_hash", None),
+            getattr(permit, "step_up_authorization_hash", None),
+            getattr(permit, "prior_candidate_hash", None),
+        )
+        if (
+            type(permit) is not LiveActivationCommitPermit
+            or getattr(permit, "_issuer_seal", None) is not self._issuer_seal
+            or actual != expected
+        ):
+            raise PermissionError(
+                "trusted_live_activation_commit_permit_required"
+            )
+        return permit
+
+
+@dataclass(frozen=True, slots=True)
+class LiveActivationCommitPermitPair:
+    issuer: LiveActivationCommitPermitIssuer
+    verifier: LiveActivationCommitPermitVerifier
+
+
+def create_live_activation_commit_permit_pair() -> LiveActivationCommitPermitPair:
+    """Create one service/repository commit-authority pair."""
+    issuer_seal = object()
+    return LiveActivationCommitPermitPair(
+        issuer=LiveActivationCommitPermitIssuer(issuer_seal),
+        verifier=LiveActivationCommitPermitVerifier(issuer_seal),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -231,6 +378,8 @@ class DurableLiveActivationRepository(Protocol):
         self,
         candidate: BoundedLiveCandidate,
         *,
+        authorization: StepUpAuthorization,
+        commit_permit: LiveActivationCommitPermit,
         authorization_challenge_hash: str,
     ) -> LiveActivationPersistenceReceipt | None:
         """Atomically consume step-up, bind prior candidate, and persist candidate."""
@@ -245,6 +394,7 @@ class LiveActivationService:
     __slots__ = (
         "_activation_repository",
         "_anchors",
+        "_commit_permit_issuer",
         "_live_lock",
         "_promotion_repository",
         "_receipt_verifier",
@@ -258,12 +408,14 @@ class LiveActivationService:
         anchors: AnchorCoordinator | None = None,
         activation_repository: DurableLiveActivationRepository | None = None,
         receipt_verifier: LiveActivationReceiptVerifier | None = None,
+        commit_permit_issuer: LiveActivationCommitPermitIssuer | None = None,
     ) -> None:
         self._live_lock = live_lock
         self._promotion_repository = promotion_repository
         self._anchors = anchors
         self._activation_repository = activation_repository
         self._receipt_verifier = receipt_verifier
+        self._commit_permit_issuer = commit_permit_issuer
 
     @property
     def current_candidate(self) -> BoundedLiveCandidate | None:
@@ -335,6 +487,14 @@ class LiveActivationService:
         assert protection.attestation_hash is not None
 
         try:
+            authorization = require_step_up_authorization(
+                authorization,
+                live_lock=self._live_lock,
+            )
+        except StepUpError:
+            return self._reject(("trusted_step_up_authorization_required",))
+
+        try:
             assert self._anchors is not None
             self._anchors.require_current(permit, AnchorAction.LIVE_EXTERNAL_CHANGE)
         except WormAnchorError:
@@ -385,11 +545,16 @@ class LiveActivationService:
         )
         repository = self._activation_repository
         verifier = self._receipt_verifier
+        commit_permit_issuer = self._commit_permit_issuer
         assert repository is not None
         assert verifier is not None
+        assert commit_permit_issuer is not None
         try:
+            commit_permit = commit_permit_issuer.issue(candidate=candidate)
             receipt = repository.commit_candidate_once(
                 candidate,
+                authorization=authorization,
+                commit_permit=commit_permit,
                 authorization_challenge_hash=authorization.challenge_hash,
             )
         except Exception:
@@ -432,7 +597,12 @@ class LiveActivationService:
         missing: list[str] = []
         repository = self._activation_repository
         verifier = self._receipt_verifier
-        if repository is None or verifier is None:
+        commit_permit_issuer = self._commit_permit_issuer
+        if (
+            repository is None
+            or verifier is None
+            or commit_permit_issuer is None
+        ):
             missing.append("durable_live_activation_repository_required")
         decision = request.promotion_decision
         if decision is None:

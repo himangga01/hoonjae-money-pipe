@@ -9,6 +9,7 @@ from sqlalchemy import (
     CheckConstraint,
     DateTime,
     ForeignKey,
+    ForeignKeyConstraint,
     Index,
     Integer,
     LargeBinary,
@@ -1013,6 +1014,197 @@ class PromotionSecurityStateRow(Base):
     )
 
 
+class LiveActivationCandidateRow(Base):
+    """Immutable LIVE candidate retained with its exact one-use authorization."""
+
+    __tablename__ = "live_activation_candidate"
+
+    activation_hash: Mapped[str] = mapped_column(HASH, primary_key=True)
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    hashed_account: Mapped[str] = mapped_column(HASH, nullable=False)
+    candidate_json: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    promotion_decision_hash: Mapped[str] = mapped_column(
+        HASH,
+        ForeignKey(
+            "durable_promotion_decision.decision_hash",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    authorization_challenge_hash: Mapped[str] = mapped_column(
+        HASH,
+        nullable=False,
+    )
+    prior_candidate_hash: Mapped[str | None] = mapped_column(HASH, nullable=True)
+    live_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    risk_policy_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "authorization_challenge_hash",
+            name="uq_live_activation_candidate_step_up",
+        ),
+        UniqueConstraint(
+            "environment",
+            "hashed_account",
+            "activation_hash",
+            name="uq_live_activation_candidate_account",
+        ),
+        UniqueConstraint(
+            "environment",
+            "hashed_account",
+            "authorization_challenge_hash",
+            "activation_hash",
+            name="uq_live_activation_candidate_consumption_binding",
+        ),
+        ForeignKeyConstraint(
+            (
+                "environment",
+                "hashed_account",
+                "prior_candidate_hash",
+            ),
+            (
+                "live_activation_candidate.environment",
+                "live_activation_candidate.hashed_account",
+                "live_activation_candidate.activation_hash",
+            ),
+            name="fk_live_activation_candidate_prior_account",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("environment = 'LIVE'", name="live_only"),
+        CheckConstraint(
+            "kind IN ('AUTOMATED', 'MANUAL')",
+            name="activation_kind",
+        ),
+        CheckConstraint(
+            "live_epoch >= 0 AND risk_policy_epoch >= 0",
+            name="nonnegative_epochs",
+        ),
+    )
+
+
+class LiveActivationCurrentRow(Base):
+    """One account-scoped projection of the current durable LIVE candidate."""
+
+    __tablename__ = "live_activation_current"
+
+    live_activation_current_id: Mapped[str] = mapped_column(ID, primary_key=True)
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    hashed_account: Mapped[str] = mapped_column(HASH, nullable=False)
+    activation_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    version: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "environment",
+            "hashed_account",
+            name="uq_live_activation_current_account",
+        ),
+        UniqueConstraint(
+            "activation_hash",
+            name="uq_live_activation_current_activation",
+        ),
+        ForeignKeyConstraint(
+            ("environment", "hashed_account", "activation_hash"),
+            (
+                "live_activation_candidate.environment",
+                "live_activation_candidate.hashed_account",
+                "live_activation_candidate.activation_hash",
+            ),
+            name="fk_live_activation_current_candidate_account",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("environment = 'LIVE'", name="live_only"),
+        CheckConstraint("version >= 0", name="nonnegative_version"),
+    )
+
+
+class LiveActivationStepUpConsumptionRow(Base):
+    """Globally one-use step-up challenge committed with one LIVE candidate."""
+
+    __tablename__ = "live_activation_step_up_consumption"
+
+    authorization_challenge_hash: Mapped[str] = mapped_column(
+        HASH,
+        primary_key=True,
+    )
+    activation_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    environment: Mapped[str] = mapped_column(String(16), nullable=False)
+    hashed_account: Mapped[str] = mapped_column(HASH, nullable=False)
+    consumed_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "activation_hash",
+            name="uq_live_activation_step_up_candidate",
+        ),
+        ForeignKeyConstraint(
+            (
+                "environment",
+                "hashed_account",
+                "authorization_challenge_hash",
+                "activation_hash",
+            ),
+            (
+                "live_activation_candidate.environment",
+                "live_activation_candidate.hashed_account",
+                "live_activation_candidate.authorization_challenge_hash",
+                "live_activation_candidate.activation_hash",
+            ),
+            name="fk_live_activation_step_up_candidate_binding",
+            ondelete="RESTRICT",
+        ),
+        CheckConstraint("environment = 'LIVE'", name="live_only"),
+    )
+
+
+class ControlStepUpConsumptionRow(Base):
+    """Account-locked challenge and callback consumption for control mutations."""
+
+    __tablename__ = "control_step_up_consumption"
+
+    challenge_ref: Mapped[str] = mapped_column(HASH, primary_key=True)
+    callback_ref_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    promotion_security_state_id: Mapped[str] = mapped_column(
+        ID,
+        ForeignKey(
+            "promotion_security_state.promotion_security_state_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    execution_control_id: Mapped[str] = mapped_column(
+        ID,
+        ForeignKey(
+            "execution_control.execution_control_id",
+            ondelete="RESTRICT",
+        ),
+        nullable=False,
+    )
+    operation: Mapped[str] = mapped_column(String(32), nullable=False)
+    incident_epoch: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    audit_head: Mapped[str] = mapped_column(HASH, nullable=False)
+    event_watermark: Mapped[str] = mapped_column(HASH, nullable=False)
+    context_hash: Mapped[str] = mapped_column(HASH, nullable=False)
+    verified_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+    consumed_at: Mapped[datetime] = mapped_column(UTC_TIME, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint(
+            "callback_ref_hash",
+            name="uq_control_step_up_consumption_callback",
+        ),
+        CheckConstraint(
+            "operation IN ('RESUME', 'EMERGENCY_FLATTEN', 'LIVE_UNLOCK')",
+            name="operation",
+        ),
+        CheckConstraint("incident_epoch >= 0", name="nonnegative_incident_epoch"),
+    )
+
+
 class HoldoutConsumptionRow(Base):
     """Append-only one-time holdout reveal bound to all promotion identities."""
 
@@ -1308,6 +1500,7 @@ CORE_TABLE_NAMES = frozenset(
         "automation_desired_state",
         "automation_lifecycle",
         "automation_transition",
+        "control_step_up_consumption",
         "dataset_snapshot",
         "durable_promotion_decision",
         "execution_control",
@@ -1317,6 +1510,9 @@ CORE_TABLE_NAMES = frozenset(
         "exit_attempt",
         "fill",
         "holdout_consumption",
+        "live_activation_candidate",
+        "live_activation_current",
+        "live_activation_step_up_consumption",
         "manual_confirmation",
         "order_intent",
         "order_leg",

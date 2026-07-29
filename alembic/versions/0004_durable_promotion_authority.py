@@ -94,6 +94,148 @@ UPGRADE_SQL = (
     )
     """,
     """
+    CREATE TABLE live_activation_candidate (
+        activation_hash VARCHAR(71) NOT NULL,
+        environment VARCHAR(16) NOT NULL,
+        hashed_account VARCHAR(71) NOT NULL,
+        candidate_json TEXT NOT NULL,
+        kind VARCHAR(16) NOT NULL,
+        promotion_decision_hash VARCHAR(71) NOT NULL,
+        authorization_challenge_hash VARCHAR(71) NOT NULL,
+        prior_candidate_hash VARCHAR(71),
+        live_epoch BIGINT NOT NULL,
+        risk_policy_epoch BIGINT NOT NULL,
+        created_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        CONSTRAINT pk_live_activation_candidate PRIMARY KEY (activation_hash),
+        CONSTRAINT uq_live_activation_candidate_step_up
+            UNIQUE (authorization_challenge_hash),
+        CONSTRAINT uq_live_activation_candidate_account
+            UNIQUE (environment, hashed_account, activation_hash),
+        CONSTRAINT uq_live_activation_candidate_consumption_binding
+            UNIQUE (
+                environment,
+                hashed_account,
+                authorization_challenge_hash,
+                activation_hash
+            ),
+        CONSTRAINT fk_live_activation_candidate_decision
+            FOREIGN KEY (promotion_decision_hash)
+            REFERENCES durable_promotion_decision (decision_hash)
+            ON DELETE RESTRICT,
+        CONSTRAINT fk_live_activation_candidate_prior_account
+            FOREIGN KEY (
+                environment,
+                hashed_account,
+                prior_candidate_hash
+            )
+            REFERENCES live_activation_candidate (
+                environment,
+                hashed_account,
+                activation_hash
+            )
+            ON DELETE RESTRICT,
+        CONSTRAINT ck_live_activation_candidate_live_only
+            CHECK (environment = 'LIVE'),
+        CONSTRAINT ck_live_activation_candidate_activation_kind
+            CHECK (kind IN ('AUTOMATED', 'MANUAL')),
+        CONSTRAINT ck_live_activation_candidate_nonnegative_epochs
+            CHECK (live_epoch >= 0 AND risk_policy_epoch >= 0)
+    )
+    """,
+    """
+    CREATE TABLE live_activation_current (
+        live_activation_current_id UUID NOT NULL,
+        environment VARCHAR(16) NOT NULL,
+        hashed_account VARCHAR(71) NOT NULL,
+        activation_hash VARCHAR(71) NOT NULL,
+        version BIGINT NOT NULL,
+        updated_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        CONSTRAINT pk_live_activation_current
+            PRIMARY KEY (live_activation_current_id),
+        CONSTRAINT uq_live_activation_current_account
+            UNIQUE (environment, hashed_account),
+        CONSTRAINT uq_live_activation_current_activation
+            UNIQUE (activation_hash),
+        CONSTRAINT fk_live_activation_current_candidate_account
+            FOREIGN KEY (environment, hashed_account, activation_hash)
+            REFERENCES live_activation_candidate (
+                environment,
+                hashed_account,
+                activation_hash
+            )
+            ON DELETE RESTRICT,
+        CONSTRAINT ck_live_activation_current_live_only
+            CHECK (environment = 'LIVE'),
+        CONSTRAINT ck_live_activation_current_nonnegative_version
+            CHECK (version >= 0)
+    )
+    """,
+    """
+    CREATE TABLE live_activation_step_up_consumption (
+        authorization_challenge_hash VARCHAR(71) NOT NULL,
+        activation_hash VARCHAR(71) NOT NULL,
+        environment VARCHAR(16) NOT NULL,
+        hashed_account VARCHAR(71) NOT NULL,
+        consumed_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        CONSTRAINT pk_live_activation_step_up_consumption
+            PRIMARY KEY (authorization_challenge_hash),
+        CONSTRAINT uq_live_activation_step_up_candidate
+            UNIQUE (activation_hash),
+        CONSTRAINT fk_live_activation_step_up_candidate_binding
+            FOREIGN KEY (
+                environment,
+                hashed_account,
+                authorization_challenge_hash,
+                activation_hash
+            )
+            REFERENCES live_activation_candidate (
+                environment,
+                hashed_account,
+                authorization_challenge_hash,
+                activation_hash
+            )
+            ON DELETE RESTRICT,
+        CONSTRAINT ck_live_activation_step_up_live_only
+            CHECK (environment = 'LIVE')
+    )
+    """,
+    """
+    CREATE TABLE control_step_up_consumption (
+        challenge_ref VARCHAR(71) NOT NULL,
+        callback_ref_hash VARCHAR(71) NOT NULL,
+        promotion_security_state_id UUID NOT NULL,
+        execution_control_id UUID NOT NULL,
+        operation VARCHAR(32) NOT NULL,
+        incident_epoch BIGINT NOT NULL,
+        audit_head VARCHAR(71) NOT NULL,
+        event_watermark VARCHAR(71) NOT NULL,
+        context_hash VARCHAR(71) NOT NULL,
+        verified_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        consumed_at TIMESTAMP WITH TIME ZONE NOT NULL,
+        CONSTRAINT pk_control_step_up_consumption PRIMARY KEY (challenge_ref),
+        CONSTRAINT uq_control_step_up_consumption_callback
+            UNIQUE (callback_ref_hash),
+        CONSTRAINT fk_control_step_up_consumption_state
+            FOREIGN KEY (promotion_security_state_id)
+            REFERENCES promotion_security_state (promotion_security_state_id)
+            ON DELETE RESTRICT,
+        CONSTRAINT fk_control_step_up_consumption_control
+            FOREIGN KEY (execution_control_id)
+            REFERENCES execution_control (execution_control_id)
+            ON DELETE RESTRICT,
+        CONSTRAINT ck_control_step_up_consumption_operation
+            CHECK (
+                operation IN (
+                    'RESUME',
+                    'EMERGENCY_FLATTEN',
+                    'LIVE_UNLOCK'
+                )
+            ),
+        CONSTRAINT ck_control_step_up_consumption_incident_epoch
+            CHECK (incident_epoch >= 0)
+    )
+    """,
+    """
     CREATE TABLE automation_activation (
         activation_hash VARCHAR(71) NOT NULL,
         artifact_hash VARCHAR(71) NOT NULL,
@@ -183,6 +325,10 @@ DOWNGRADE_TABLES = (
     "automation_lifecycle",
     "automation_transition",
     "automation_activation",
+    "control_step_up_consumption",
+    "live_activation_current",
+    "live_activation_step_up_consumption",
+    "live_activation_candidate",
     "durable_promotion_decision",
     "promotion_evidence_snapshot",
     "promotion_security_state",

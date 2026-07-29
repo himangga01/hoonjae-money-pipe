@@ -29,6 +29,7 @@ from money_pipe.promotion.evidence import (
     RegistryEvidence,
     SafetyIncidentCounts,
     TestnetEvidence as PromotionTestnetEvidence,
+    content_hash,
 )
 from money_pipe.promotion.gates import (
     AutomatedPromotionGate,
@@ -39,10 +40,13 @@ from money_pipe.promotion.live_activation import (
     ActivationKind,
     BoundedLiveCandidate,
     BoundedLiveActivationRequest,
+    LiveActivationCommitPermit,
+    LiveActivationCommitPermitVerifier,
     LiveActivationPersistenceReceipt,
     LiveActivationReceiptIssuer,
     LiveActivationService,
     LiveActivationStatus,
+    create_live_activation_commit_permit_pair,
     create_live_activation_receipt_pair,
 )
 from money_pipe.promotion.live_lock import (
@@ -62,6 +66,7 @@ from money_pipe.promotion.service import (
 )
 from money_pipe.promotion.step_up import (
     PromotionStepUpTarget,
+    StepUpAuthorization,
     StepUpOperation,
     StepUpService,
     TotpVerification,
@@ -230,17 +235,28 @@ class _ExposurePause:
 @dataclass(slots=True)
 class _DurableActivationRepository:
     issuer: LiveActivationReceiptIssuer
+    commit_permit_verifier: LiveActivationCommitPermitVerifier
     decisions: list[object]
     candidate: BoundedLiveCandidate | None
     receipt: LiveActivationPersistenceReceipt | None
     consumed_challenges: set[str]
+    committed_authorizations: list[StepUpAuthorization]
 
     @classmethod
     def create(
         cls,
         issuer: LiveActivationReceiptIssuer,
+        commit_permit_verifier: LiveActivationCommitPermitVerifier,
     ) -> "_DurableActivationRepository":
-        return cls(issuer, [], None, None, set())
+        return cls(
+            issuer,
+            commit_permit_verifier,
+            [],
+            None,
+            None,
+            set(),
+            [],
+        )
 
     def contains_decision(self, decision: object) -> bool:
         return decision in self.decisions
@@ -256,8 +272,11 @@ class _DurableActivationRepository:
         self,
         candidate: BoundedLiveCandidate,
         *,
+        authorization: StepUpAuthorization,
+        commit_permit: LiveActivationCommitPermit,
         authorization_challenge_hash: str,
     ) -> LiveActivationPersistenceReceipt | None:
+        self.commit_permit_verifier.verify(commit_permit, candidate=candidate)
         current_hash = (
             None if self.candidate is None else self.candidate.activation_hash
         )
@@ -266,6 +285,7 @@ class _DurableActivationRepository:
             or candidate.prior_candidate_hash != current_hash
         ):
             return None
+        self.committed_authorizations.append(authorization)
         self.consumed_challenges.add(authorization_challenge_hash)
         self.candidate = candidate
         self.receipt = self.issuer.issue(
@@ -296,7 +316,11 @@ def _harness() -> _Harness:
         worm=InMemoryWormPort(),
     )
     receipts = create_live_activation_receipt_pair()
-    activation_repository = _DurableActivationRepository.create(receipts.issuer)
+    commit_permits = create_live_activation_commit_permit_pair()
+    activation_repository = _DurableActivationRepository.create(
+        receipts.issuer,
+        commit_permits.verifier,
+    )
     return _Harness(
         live_lock=live_lock,
         repository=repository,
@@ -308,6 +332,7 @@ def _harness() -> _Harness:
             anchors=anchors,
             activation_repository=activation_repository,
             receipt_verifier=receipts.verifier,
+            commit_permit_issuer=commit_permits.issuer,
         ),
         step_up=StepUpService(
             _TotpProvider(),
@@ -440,6 +465,118 @@ def test_complete_automated_evidence_creates_only_a_non_submitting_candidate() -
                 risk_policy_epoch=2,
                 approval_event_hash=_hash("a"),
             )
+        )
+
+
+def test_repository_receives_exact_verified_authorization_and_tuple_hash() -> None:
+    harness = _harness()
+    request = _request(harness)
+
+    result = harness.service.request_candidate(request, now=NOW)
+
+    assert result.status is LiveActivationStatus.CANDIDATE
+    assert result.candidate is not None
+    assert request.step_up_target is not None
+    assert request.step_up_authorization is not None
+    assert harness.activation_repository.committed_authorizations == [
+        request.step_up_authorization
+    ]
+    committed = harness.activation_repository.committed_authorizations[0]
+    assert committed is request.step_up_authorization
+    assert committed.target_hash == request.step_up_target.target_hash
+    assert result.candidate.step_up_authorization_hash == content_hash(
+        (
+            committed.challenge_hash,
+            committed.operation,
+            committed.target_hash,
+            committed.verified_at.isoformat(),
+        )
+    )
+
+
+def test_commit_permit_cannot_be_directly_forged() -> None:
+    with pytest.raises(
+        PermissionError,
+        match="live_activation_commit_permit_factory_required",
+    ):
+        LiveActivationCommitPermit(
+            candidate_hash=_hash("1"),
+            promotion_decision_hash=_hash("2"),
+            promotion_evidence_hash=_hash("3"),
+            worm_confirmation_ref=_hash("4"),
+            restore_evidence_hash=_hash("5"),
+            protection_attestation_hash=_hash("6"),
+            step_up_authorization_hash=_hash("7"),
+            prior_candidate_hash=None,
+        )
+
+
+def test_repository_rejects_foreign_commit_permit() -> None:
+    harness = _harness()
+    request = _request(harness)
+    result = harness.service.request_candidate(request, now=NOW)
+    assert result.candidate is not None
+    assert request.step_up_authorization is not None
+
+    candidate = result.candidate
+    foreign = create_live_activation_commit_permit_pair()
+    foreign_permit = foreign.issuer.issue(candidate=candidate)
+    with pytest.raises(
+        PermissionError,
+        match="trusted_live_activation_commit_permit_required",
+    ):
+        harness.activation_repository.commit_candidate_once(
+            candidate,
+            authorization=request.step_up_authorization,
+            commit_permit=foreign_permit,
+            authorization_challenge_hash=request.step_up_authorization.challenge_hash,
+        )
+
+
+@pytest.mark.parametrize(
+    ("field_name", "mismatched_value"),
+    [
+        ("activation_hash", _hash("0")),
+        ("promotion_decision_hash", _hash("1")),
+        ("promotion_evidence_hash", _hash("2")),
+        ("worm_confirmation_ref", _hash("3")),
+        ("restore_evidence_hash", _hash("4")),
+        ("protection_attestation_hash", _hash("5")),
+        ("step_up_authorization_hash", _hash("6")),
+        ("prior_candidate_hash", _hash("7")),
+    ],
+)
+def test_repository_rejects_commit_permit_field_mismatch(
+    field_name: str,
+    mismatched_value: str,
+) -> None:
+    harness = _harness()
+    request = _request(harness)
+    result = harness.service.request_candidate(request, now=NOW)
+    assert result.candidate is not None
+    assert request.step_up_authorization is not None
+
+    candidate = result.candidate
+    local_pair = create_live_activation_commit_permit_pair()
+    local_receipts = create_live_activation_receipt_pair()
+    local_repository = _DurableActivationRepository.create(
+        local_receipts.issuer,
+        local_pair.verifier,
+    )
+    mismatched_candidate = replace(
+        candidate,
+        **{field_name: mismatched_value},
+    )
+    mismatched_permit = local_pair.issuer.issue(candidate=candidate)
+    with pytest.raises(
+        PermissionError,
+        match="trusted_live_activation_commit_permit_required",
+    ):
+        local_repository.commit_candidate_once(
+            mismatched_candidate,
+            authorization=request.step_up_authorization,
+            commit_permit=mismatched_permit,
+            authorization_challenge_hash=request.step_up_authorization.challenge_hash,
         )
 
 
