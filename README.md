@@ -58,11 +58,22 @@ live 구성과 ASTR `0.32` 이상치 및 불완전한 승격 증거는 종료 �
 - 실제 PostgreSQL 18, 전체 pytest/coverage, Ruff, mypy, 실제 Gate/Telegram, 실제 PITR 복원은
   `NOT_RUN`이다. PITR 스크립트는 준비 `SCAFFOLD`일 뿐이며 실제 Gate 테스트넷에서 SPOT stop
   market payload의 `price="0"` 동작도 검증하지 않았다.
-- 전체 Markdown lint는 최종 문서 병합 뒤 재실행해 24개 파일, 0 issues로 통과했다.
+- 과거 기준선 `3ae46f9`에서 전체 Markdown lint를 재실행해 24개 파일, 0 issues로 통과했다.
+  이후 문서와 현재 원격 `main`의 Markdown lint는 다시 실행하지 않았으므로 T099 범위의
+  `NOT_RUN` 상태다.
 - 실행되지 않은 항목을 통과나 운영 준비 완료로 표현하지 않는다.
+
+### 다른 PC에서 이어가기
+
+[다른 PC 작업 재개 인수인계](docs/handoff/2026-08-21-other-pc-continuation.md)에 복제·브랜치 전환,
+도구 버전, 문서 읽기 순서, 미완료 작업과 로컬 전용 WIP 경계를 정리했다. 원격 기본 브랜치는 현재
+`001-personal-crypto-trading`이므로, 새 PC에서는 최신 원격 상태를 받은 뒤 `main`으로 명시적으로
+전환한다. 실거래 잠금과 비밀 정책은 PC가 바뀌어도 그대로 적용된다.
 
 ### 현재 문서
 
+- [다른 PC 작업 재개 인수인계](docs/handoff/2026-08-21-other-pc-continuation.md)
+- [프로젝트 작업 내역 및 남은 작업](docs/status/2026-08-21-project-work-summary-and-remaining-tasks.md)
 - [프로젝트 헌장](.specify/memory/constitution.md)
 - [기능 명세](specs/001-personal-crypto-trading/spec.md)
 - [구현 계획](specs/001-personal-crypto-trading/plan.md)
@@ -115,7 +126,7 @@ validation:
     - execution_suite
     - gate_and_telegram_contract_suite
     - manual_order_reconciliation
-    - markdown_lint
+    - markdown_lint_at_bound_commit
   recorded_results:
     protection_target_persistence_passed: 17
     execution_passed: 480
@@ -149,6 +160,8 @@ protection_dispatch:
   real_testnet_spot_stop_price_zero_verified: false
 workflow: [constitution, specification, approval, plan, tasks, implementation, verification]
 primary_docs:
+  other_pc_handoff: docs/handoff/2026-08-21-other-pc-continuation.md
+  project_status: docs/status/2026-08-21-project-work-summary-and-remaining-tasks.md
   constitution: .specify/memory/constitution.md
   specification: specs/001-personal-crypto-trading/spec.md
   plan: specs/001-personal-crypto-trading/plan.md

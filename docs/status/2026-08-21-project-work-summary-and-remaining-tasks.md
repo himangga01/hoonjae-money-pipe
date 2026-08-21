@@ -2,9 +2,13 @@
 
 **정리 기준일**: 2026-08-21 KST
 
-**대상 브랜치**: `001-personal-crypto-trading`
+**상태 스냅샷 작성 브랜치**: `001-personal-crypto-trading`
 
-**코드 기준점**: `aa693a8` (`docs: record two-pass implementation review`)
+**다른 PC 재개 브랜치**: `main`
+
+**제품 코드 기준점**: `aa693a8` (`docs: record two-pass implementation review`)
+
+**이번 갱신 직전 Git 기준점**: `ef90753799fbd49f6d1b8f751db4835b6a41561f`
 
 **상태 원칙**: 구현, 로컬 지정 검증, 외부 운영 검증과 실거래 승격을 서로 다른 상태로 기록한다.
 
@@ -14,7 +18,9 @@
 
 | 항목 | 현재 상태 |
 | --- | --- |
-| Git 커밋 | 이 문서 작성 전 75개, 승인 명세 기준점 `54f79c1` 이후 73개 |
+| 기록 기준 | 제품 코드 `aa693a8`; 이번 갱신 직전 문서 배포 `ef90753` |
+| 공유 브랜치 | 로컬·원격 `main`과 `001-personal-crypto-trading`이 재검토 시 `ef90753`로 일치 |
+| 원격 기본 브랜치 | `001-personal-crypto-trading`; 다른 PC에서는 `main`으로 명시적 전환 필요 |
 | 작업 목록 | 99개 중 94개 완료, 5개 미완료 |
 | Python 파일 | 제품 코드 117개, 테스트 코드 90개 |
 | DB 마이그레이션 | Alembic 6개 (`0001`~`0006`) |
@@ -29,7 +35,20 @@
 
 현재 작업트리에는 사용자 소유 변경
 `tests/integration/postgres/test_atomic_outbox.py`가 있다. 이 파일의 변경은 아직 커밋되지 않았으며,
-이번 상태 문서의 완료 판정이나 커밋 범위에 포함하지 않는다.
+이번 상태 문서의 완료 판정이나 커밋 범위에 포함하지 않는다. 재검토 시 diff는 376 additions,
+21 deletions이며 테스트를 실행하지 않았다. 이 미커밋 변경은 clone·fetch·pull로 다른 PC에 전달되지
+않는다.
+
+### 다른 PC 인계 상태
+
+- 재개 기준은 최신 `origin/main`이며, [다른 PC 작업 재개 인수인계](../handoff/2026-08-21-other-pc-continuation.md)에
+  복제·환경·문서 순서와 안전 경계를 정리했다.
+- 원격 기본 브랜치는 현재 `001-personal-crypto-trading`이다. 일반 clone 뒤 `git switch main`과
+  `git pull --ff-only origin main`을 명시적으로 수행한다.
+- 이 문서의 75개 커밋 이력은 제품 코드 기준점 `aa693a8`까지의 역사적 목록이다. 새 PC의 실제
+  시작 커밋은 `git rev-parse origin/main`으로 확인한다.
+- 현재 PC의 PostgreSQL 테스트 WIP는 별도 승인된 commit 또는 patch 전달 없이는 새 PC에 없다.
+- 이번 인수인계 문서화에서는 테스트·lint·외부 서비스를 실행하지 않았다.
 
 ### 지금까지 완료한 작업
 
@@ -244,6 +263,8 @@ snapshot:
   commits_before_summary: 75
   commits_after_approved_spec_baseline: 73
   approved_spec_baseline: 54f79c1
+  snapshot_only: true
+  does_not_assert_destination_worktree_state: true
   tasks:
     total: 99
     completed: 94
@@ -328,7 +349,23 @@ verification:
     markdown_lint: NOT_RUN
 workspace:
   preserved_user_change: tests/integration/postgres/test_atomic_outbox.py
+  diff_insertions: 376
+  diff_deletions: 21
   included_in_summary_commit: false
+  available_after_clone: false
+  tests_run_for_change: false
+handoff:
+  continuation_branch: main
+  documentation_parent: ef90753799fbd49f6d1b8f751db4835b6a41561f
+  refs_synchronized_at_review:
+    - main
+    - 001-personal-crypto-trading
+    - origin/main
+    - origin/001-personal-crypto-trading
+  remote_default_branch: 001-personal-crypto-trading
+  explicit_switch_to_main_required: true
+  authoritative_tip_query: git_rev_parse_origin_main
+  document: docs/handoff/2026-08-21-other-pc-continuation.md
 governance:
   source_of_truth: .specify/memory/constitution.md
   secrets_or_private_ids_added: false

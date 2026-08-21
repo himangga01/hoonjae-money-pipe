@@ -159,8 +159,8 @@
 - [x] T079 [P] `tests/chaos/test_database_and_backup_boundaries.py`에 DB outage, disk-full abstraction, stale replica, live-locked restore와 audit-gap 상태 테스트를 구현한다. [RR-008, RR-010, SC-013]
 - [x] T080 [P] `tests/security/test_authorization_matrix.py`에 forged update, edited/channel/business, callback replay, stale TOTP와 secret scan 전체 행렬을 구현한다. [SC-001, SC-010, SC-011]
 - [x] T081 `docs/operations/testnet-runbook.md`와 `docs/operations/recovery-runbook.md`에 한국어 우선 testnet·장애·백업·재조정 절차와 영문 구조를 작성한다.
-- [x] T082 `specs/001-personal-crypto-trading/quickstart.md`의 1-7단계 로컬 명령을 실행하고 실제 결과·skip 이유를 `docs/evidence/2026-07-12-local-verification.md`에 중간 기록한다.
-- [x] T083 `README.md`에 설치·offline 검증·testnet-only 실행·live 잠금 상태를 갱신하고 전체 Markdown lint를 통과시킨다.
+- [x] T082 `specs/001-personal-crypto-trading/quickstart.md`에 대해 실행된 로컬 범위와 `NOT_RUN` 외부 범위·skip 이유를 구분해 `docs/evidence/2026-07-12-local-verification.md`에 중간 기록한다.
+- [x] T083 `README.md`에 설치·offline 검증·testnet-only 실행·live 잠금 상태를 갱신하고 `3ae46f9` 기준 historical Markdown lint를 통과시킨다. 현재 트리의 재실행은 T099에 남긴다.
 - [ ] T084 T001-T083 범위의 `uv lock --check`, Ruff, mypy, pytest와 replay를 실행해 Phase 8 전 회귀 기준선을 기록한다. **미완료 경계**: 전체 pytest/coverage, Ruff와 mypy는 `NOT_RUN`이다.
 
 ## 8단계: 헌장 필수 운영 증거와 live activation workflow
@@ -247,6 +247,11 @@ incomplete_tasks:
   - T084_full_regression
   - T090_real_pitr_restore_automation_and_drill
   - T099_final_verification_and_review
+historical_evidence_scope:
+  bound_commit: 3ae46f9
+  markdown_lint_files: 24
+  markdown_lint_issues: 0
+  applies_to_current_tree: false
 parallel_groups:
   - [T022, T024, T025, T026, T027]
   - [T051, T052, T054, T055, T056]
